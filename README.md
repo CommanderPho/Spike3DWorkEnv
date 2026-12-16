@@ -13,8 +13,8 @@ git submodule update --init --recursive
 Or run from repo root: `./SCRIPTS/pull_all_subworkspaces.ps1` or `./SCRIPTS/pull_all_subworkspaces.sh`.
 
 ```bash
-git subtree pull --prefix=NeuroPy remote-NeuroPy feature/safe-advance --squash
-$env:GIT_LFS_SKIP_SMUDGE = "1"; git subtree pull --prefix=pyPhoCoreHelpers remote-pyPhoCoreHelpers release/pho-diba-2025-paper --squash
+git subtree pull --prefix=NeuroPy remote-NeuroPy develop --squash
+$env:GIT_LFS_SKIP_SMUDGE = "1"; git subtree pull --prefix=pyPhoCoreHelpers remote-pyPhoCoreHelpers develop --squash
 $env:GIT_LFS_SKIP_SMUDGE = "1"; git subtree pull --prefix=pyPhoPlaceCellAnalysis remote-pyPhoPlaceCellAnalysis develop --squash
 git subtree pull --prefix=Spike3D remote-Spike3D master --squash
 ```

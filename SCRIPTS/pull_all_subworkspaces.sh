@@ -59,8 +59,8 @@ pull_one() {
   fi
 }
 
-pull_one "NeuroPy" "remote-NeuroPy" "feature/safe-advance" "0"
-pull_one "pyPhoCoreHelpers" "remote-pyPhoCoreHelpers" "release/pho-diba-2025-paper" "1"
+pull_one "NeuroPy" "remote-NeuroPy" "develop" "0"
+pull_one "pyPhoCoreHelpers" "remote-pyPhoCoreHelpers" "develop" "1"
 pull_one "pyPhoPlaceCellAnalysis" "remote-pyPhoPlaceCellAnalysis" "develop" "1"
 pull_one "Spike3D" "remote-Spike3D" "master" "0"
 
