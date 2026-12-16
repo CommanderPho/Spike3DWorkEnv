@@ -1,5 +1,5 @@
 from __future__ import annotations # prevents having to specify types for typehinting as strings
-from typing import TYPE_CHECKING, Union
+from typing import TYPE_CHECKING, Dict, List, Tuple, Optional, Callable, Union, Any
 
 if TYPE_CHECKING:
     ## typehinting only imports here
@@ -11,6 +11,7 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 from neuropy.utils.efficient_interval_search import OverlappingIntervalsFallbackBehavior, determine_event_interval_identity, determine_event_interval_is_included # numba acceleration
+from neuropy.utils.mixins.metadata_helpers import DataframeMetadataProtocol
 
 
 class StartStopTimesMixin:
@@ -69,9 +70,9 @@ class TimeSlicedMixin:
 
 class TimeColumnAliasesProtocol:
     """ allows time columns to be access by aliases for interoperatability """
-    _time_column_name_synonyms = {"start":{'begin','start_t'},
+    _time_column_name_synonyms = {"start":['begin','start_t'],
         "stop":['end','stop_t'],
-        "label":['name', 'id', 'flat_replay_idx']
+        "label":['name', 'id', 'flat_replay_idx'],
     }
 
     @classmethod
@@ -81,7 +82,7 @@ class TimeColumnAliasesProtocol:
         Usage:
             from neuropy.utils.mixins.time_slicing import TimeColumnAliasesProtocol
 
-            start_col_name: str = TimeColumnAliasesProtocol.find_first_extant_suitable_columns_name(df, col_connonical_name='start', required_columns_synonym_dict={"start":{'begin','start_t','ripple_start_t'}, "stop":['end','stop_t']}, should_raise_exception_on_fail=False)
+            start_col_name: str = TimeColumnAliasesProtocol.find_first_extant_suitable_columns_name(df, col_connonical_name='start', required_columns_synonym_dict={"start":['begin','start_t','ripple_start_t'], "stop":['end','stop_t']}, should_raise_exception_on_fail=False)
 
         """
         if required_columns_synonym_dict is None:
@@ -95,12 +96,13 @@ class TimeColumnAliasesProtocol:
         ## otherwise try synonyms for that column
         assert col_connonical_name in required_columns_synonym_dict, f"col_connonical_name: '{col_connonical_name}' is missing from required_columns_synonym_dict: {required_columns_synonym_dict}"
         synonym_columns_list = required_columns_synonym_dict[col_connonical_name]
-        
+        assert not isinstance(synonym_columns_list, set), f"synonym_columns_list: {synonym_columns_list} is a set, which will have lost its order so if this is important in the calling context, convert it to a list to avoid unexpected results!!"
+
         # try to rename based on synonyms
         for a_synonym in synonym_columns_list:
-            if a_synonym in df.columns:
+            if (a_synonym in df.columns):
                 return a_synonym # return the found column synonym
-                    
+
         ## must be in there by the time that you're done.
         if should_raise_exception_on_fail:
             raise AttributeError(f"Failed to find synonym for the col_connonical_name: '{col_connonical_name}'.")
@@ -113,7 +115,7 @@ class TimeColumnAliasesProtocol:
         """ if the required columns (as specified in _time_column_name_synonyms's keys are missing, search for synonyms and replace the synonym columns with the preferred column name.
 
         Usage:
-            obj = cls.renaming_synonym_columns_if_needed(obj, required_columns_synonym_dict={"start":{'begin','start_t'}, "stop":['end','stop_t']})
+            obj = cls.renaming_synonym_columns_if_needed(obj, required_columns_synonym_dict={"start":['begin','start_t'], "stop":['end','stop_t']})
 
         """
         if required_columns_synonym_dict is None:
@@ -135,15 +137,96 @@ class TimeColumnAliasesProtocol:
         return df # important! Must return the modified obj to be assigned (since its columns were altered by renaming
 
 
+    # @function_attributes(short_name=None, tags=['fix', 'time_variable_name', 'kdiba', 't_rel_seconds'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-10-06 13:59', related_items=[])
+    @classmethod
+    def fixup_time_column(cls, df: pd.DataFrame, time_col_names = ['t', 't_rel_seconds', 't_seconds'], target_time_col_name: str = 't', backup_target_time_col_name: str = '_t_BAK', debug_print: bool = False) -> pd.DataFrame:
+        """ sets the 't' column (which has been defined as the default `active_spikes_df.spikes.time_variable_name` for compatibility with Bapun data to the values in the 't_rel_seconds' column.
+        This is proper for KDiba-type sessions.
 
+        time_col_names = ['t', 't_rel_seconds', 't_seconds'] ## this order needs to be right so 't_rel_seconds' is chosen over 't_seconds'
+        target_time_col_name: str = 't'
+        backup_target_time_col_name: str = '_t_BAK'
+
+        Usage:
+            from neuropy.utils.mixins.time_slicing import TimeColumnAliasesProtocol
+
+            active_spikes_df = deepcopy(curr_active_pipeline.sess.spikes_df)
+            active_spikes_df.spikes.set_time_variable_name('t_rel_seconds')
+            print(f'\tactive_spikes_df.spikes.time_variable_name: {active_spikes_df.spikes.time_variable_name}')
+            active_spikes_df
+
+            ## this order needs to be right so 't_rel_seconds' is chosen over 't_seconds'
+            active_spikes_df: pd.DataFrame = TimeColumnAliasesProtocol.fixup_time_column(df=active_spikes_df)
+            active_spikes_df
+
+
+        """
+        from pyphocorehelpers.indexing_helpers import reorder_columns, reorder_columns_relative
+        
+
+        non_target_time_col_names = [k for k in time_col_names if k != target_time_col_name]
+        needs_fix: bool = (backup_target_time_col_name not in df.columns) #  or (active_spikes_df['t_rel_seconds'] != active_spikes_df['t'])
+
+        if df.attrs is None:
+            df.attrs = {}
+
+        time_column_alias_renaming_operation: Optional[Dict] = df.attrs.get('time_column_alias_renaming_operation', None)
+        if time_column_alias_renaming_operation is not None:
+            _prev_target_time_col_name = time_column_alias_renaming_operation.get('target_time_col_name', None)
+            # _prev_target_time_col_name = time_column_alias_renaming_operation.get('target_time_col_name', None)
+            needs_fix = needs_fix or (_prev_target_time_col_name != target_time_col_name)
+        else:
+            time_column_alias_renaming_operation = {} ## empty
+
+        if needs_fix:
+            if debug_print:
+                print(f'\tnon_target_time_col_names: {non_target_time_col_names}')
+
+            if (backup_target_time_col_name not in df.columns):
+                ## only allow once:
+                if debug_print:
+                    print(f'\trenaming "t" -> "_t_BAK"...')
+                # active_spikes_df = active_spikes_df.rename(columns={'t': backup_target_time_col_name}, inplace=False) ## rename 't' to '_t_BAK'
+                df.rename(columns={'t': backup_target_time_col_name}, inplace=True) ## rename 't' to '_t_BAK'
+
+            source_time_col_name: str = cls.find_first_extant_suitable_columns_name(df, col_connonical_name=target_time_col_name, required_columns_synonym_dict={target_time_col_name:non_target_time_col_names}, should_raise_exception_on_fail=False)
+            if debug_print:
+                print(f'source_time_col_name: "{source_time_col_name}"')
+
+            if debug_print:
+                print(f'\tcopying active_spikes_df["{target_time_col_name}"] = active_spikes_df["{source_time_col_name}"]...')
+            df[target_time_col_name] = df[source_time_col_name] # active_spikes_df['t'] = active_spikes_df['t_rel_seconds']
+            
+            if debug_print:
+                print(f'\tactive_spikes_df.columns: {list(df.columns)}')
+            # active_spikes_df = active_spikes_df.drop(columns=non_target_time_col_names, inplace=False) ## drop the old columns
+            df.drop(columns=non_target_time_col_names, inplace=True) ## drop the old columns
+            ## Move the "height" columns to the end
+            df = reorder_columns_relative(df, column_names=['t'], relative_mode='start')
+            
+            if debug_print:
+                print(f'\tactive_spikes_df.columns: {list(df.columns)}')
+            df.spikes.set_time_variable_name(target_time_col_name) ## assumes it has everything needed for '.spikes' access
+            if debug_print:
+                print(f'\tactive_spikes_df.spikes.time_variable_name: {df.spikes.time_variable_name}')
+            time_column_alias_renaming_operation['target_time_col_name'] = target_time_col_name
+            time_column_alias_renaming_operation['backup_target_time_col_name'] = backup_target_time_col_name
+            time_column_alias_renaming_operation['source_time_col_name'] = source_time_col_name
+            df.attrs['time_column_alias_renaming_operation'] = time_column_alias_renaming_operation
+
+        else:
+            if debug_print:
+                print(f'\tno time column fix needed')
+
+        return df
 
 
 @pd.api.extensions.register_dataframe_accessor("time_slicer")
-class TimeSliceAccessor(TimeColumnAliasesProtocol, TimeSlicableObjectProtocol):
+class TimeSliceAccessor(TimeColumnAliasesProtocol, TimeSlicableObjectProtocol, DataframeMetadataProtocol):
     """ Allows general epochs represented as Pandas DataFrames to be easily time-sliced and manipulated along with their accompanying data without making a custom class. """
 
     def __init__(self, pandas_obj):
-        pandas_obj = self.renaming_synonym_columns_if_needed(pandas_obj, required_columns_synonym_dict={"start":{'begin','start_t'}, "stop":['end','stop_t']}) # @IgnoreException 
+        pandas_obj = self.renaming_synonym_columns_if_needed(pandas_obj, required_columns_synonym_dict={"start":['begin','start_t'], "stop":['end','stop_t']}) # @IgnoreException 
         self._validate(pandas_obj)
         self._obj = pandas_obj
 
@@ -164,14 +247,15 @@ class TimeSliceAccessor(TimeColumnAliasesProtocol, TimeSlicableObjectProtocol):
         included_df = included_df[included_indicies].reset_index(drop=True)
         return included_df
     
-            
+
 
 
 # ==================================================================================================================== #
 # General TimePointEventAccessor                                                                                       #
 # ==================================================================================================================== #
+
 @pd.api.extensions.register_dataframe_accessor("time_point_event")
-class TimePointEventAccessor(TimeColumnAliasesProtocol, TimeSlicableObjectProtocol):
+class TimePointEventAccessor(TimeColumnAliasesProtocol, TimeSlicableObjectProtocol, DataframeMetadataProtocol):
     """ Allows general events (marked by a single point in time) represented as Pandas DataFrames to be easily time-sliced and manipulated along with their accompanying data without making a custom class.
     
     Generalized from SpikesAccessor on 2025-01-15 14:51 - refactored instantaneous-event functionality out into `TimePointEventAccessor` accessible via `a_df.time_point_event.adding_epochs_identity_column(....)`
@@ -236,6 +320,7 @@ class TimePointEventAccessor(TimeColumnAliasesProtocol, TimeSlicableObjectProtoc
         bin_labels = time_window_edges_binning_info.bin_indicies[1:] # edge bin indicies: [0,     1,     2, ..., 11878, 11879, 11880][1:] -> [ 1,     2, ..., 11878, 11879, 11880]
         self._obj['binned_time'] = pd.cut(self._obj[override_time_variable_name].to_numpy(), bins=time_window_edges, include_lowest=True, labels=bin_labels) # same shape as the input data (time_binned_self._obj: (69142,))
         return self._obj
+
 
     def adding_epochs_identity_column(self, epochs_df: pd.DataFrame, epoch_id_key_name:str='temp_epoch_id', epoch_label_column_name=None, override_time_variable_name=None,
                                       no_interval_fill_value=-1, should_replace_existing_column=False, drop_non_epoch_events: bool=False, overlap_behavior: OverlappingIntervalsFallbackBehavior=OverlappingIntervalsFallbackBehavior.ASSERT_FAIL):
@@ -463,33 +548,35 @@ class TimePointEventAccessor(TimeColumnAliasesProtocol, TimeSlicableObjectProtoc
 
 
 
-
-
-
-def _compute_time_point_event_arbitrary_provided_epoch_ids(spk_df, provided_epochs_df, epoch_label_column_name=None, no_interval_fill_value=np.nan, override_time_variable_name=None, overlap_behavior=OverlappingIntervalsFallbackBehavior.ASSERT_FAIL, debug_print=False):
-    """ Computes the appropriate IDs from provided_epochs_df for each spikes to be added as an identities column to spikes_df
+# # @function_attributes(short_name=None, tags=['UNUSED'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-09-02 14:47', related_items=[])
+# def _compute_time_point_event_arbitrary_provided_epoch_ids(spk_df, provided_epochs_df, epoch_label_column_name=None, no_interval_fill_value=np.nan, override_time_variable_name=None, overlap_behavior=OverlappingIntervalsFallbackBehavior.ASSERT_FAIL, debug_print=False):
+#     """ Computes the appropriate IDs from provided_epochs_df for each spikes to be added as an identities column to spikes_df
     
-    overlap_behavior: OverlappingIntervalsFallbackBehavior - If ASSERT_FAIL, an AssertionError will be thrown in the case that any of the intervals in provided_epochs_df overlap each other. Otherwise, if FALLBACK_TO_SLOW_SEARCH, a much slower search will be performed that will still work.
-    
-    Example:
-        # np.shape(spk_times_arr): (16318817,), p.shape(pbe_start_stop_arr): (10960, 2), p.shape(pbe_identity_label): (10960,)
-        spike_pbe_identity_arr # Elapsed Time (seconds) = 90.92654037475586, 93.46184754371643, 90.16610431671143 
-    """
-    # spk_times_arr = spk_df.t_seconds.to_numpy()
-    # active_time_variable_name: str = (override_time_variable_name or spk_df.spikes.time_variable_name) # by default use spk_df.spikes.time_variable_name, but an optional override can be provided (to ensure compatibility with PBEs)
-    active_time_variable_name: str = (override_time_variable_name or spk_df.time_point_event.time_variable_name) # by default use spk_df.spikes.time_variable_name, but an optional override can be provided (to ensure compatibility with PBEs)
+#     overlap_behavior: OverlappingIntervalsFallbackBehavior - If ASSERT_FAIL, an AssertionError will be thrown in the case that any of the intervals in provided_epochs_df overlap each other. Otherwise, if FALLBACK_TO_SLOW_SEARCH, a much slower search will be performed that will still work.
 
-    spk_times_arr = spk_df[active_time_variable_name].to_numpy()
-    curr_epochs_start_stop_arr = provided_epochs_df[['start','stop']].to_numpy()
-    if epoch_label_column_name is None:
-        curr_epoch_identity_labels = provided_epochs_df.index.to_numpy() # currently using the index instead of the label.
-    else:
-        assert epoch_label_column_name in provided_epochs_df.columns, f"if epoch_label_column_name is specified (not None) than the column {epoch_label_column_name} must exist in the provided_epochs_df, but provided_epochs_df.columns: {list(provided_epochs_df.columns)}!"
-        selected_spikes = active_spikes_df.groupby(['Probe_Epoch_id', 'aclu'])[active_spikes_df.spikes.time_variable_name].first() # first spikes
+
+#     #TODO 2026-09-02 14:48: - [ ] NOTE: commented out just because it was unused.
+
+#     Example:
+#         # np.shape(spk_times_arr): (16318817,), p.shape(pbe_start_stop_arr): (10960, 2), p.shape(pbe_identity_label): (10960,)
+#         spike_pbe_identity_arr # Elapsed Time (seconds) = 90.92654037475586, 93.46184754371643, 90.16610431671143 
+#     """
+#     active_time_variable_name: str = (override_time_variable_name or spk_df.spikes.time_variable_name) # by default use spk_df.spikes.time_variable_name, but an optional override can be provided (to ensure compatibility with PBEs)
+#     # active_time_variable_name: str = (override_time_variable_name or spk_df.time_point_event.time_variable_name) # #TODO 2026-09-02 14:41: - [ ] BUG - overriden for Bapun sessions I believe but broke KDiba sessions (each epoch had zero spikes)
+#     if (active_time_variable_name not in spk_df.columns) and (spk_df.time_point_event.time_variable_name in spk_df.columns):
+#         active_time_variable_name = spk_df.time_point_event.time_variable_name
+
+#     spk_times_arr = spk_df[active_time_variable_name].to_numpy()
+#     curr_epochs_start_stop_arr = provided_epochs_df[['start','stop']].to_numpy()
+#     if epoch_label_column_name is None:
+#         curr_epoch_identity_labels = provided_epochs_df.index.to_numpy() # currently using the index instead of the label.
+#     else:
+#         assert epoch_label_column_name in provided_epochs_df.columns, f"if epoch_label_column_name is specified (not None) than the column {epoch_label_column_name} must exist in the provided_epochs_df, but provided_epochs_df.columns: {list(provided_epochs_df.columns)}!"
+#         selected_spikes = active_spikes_df.groupby(['Probe_Epoch_id', 'aclu'])[active_spikes_df.spikes.time_variable_name].first() # first spikes
     
-    spike_epoch_identity_arr = determine_event_interval_identity(spk_df, epochs_df, epoch_label_column_name=epoch_label_column_name, override_time_variable_name=override_time_variable_name, no_interval_fill_value=no_interval_fill_value, overlap_behavior=overlap_behavior)
-    spk_df[epoch_id_key_name] = spike_epoch_identity_arr
-    return spk_df
+#     spike_epoch_identity_arr = determine_event_interval_identity(spk_df, epochs_df, epoch_label_column_name=epoch_label_column_name, override_time_variable_name=override_time_variable_name, no_interval_fill_value=no_interval_fill_value, overlap_behavior=overlap_behavior)
+#     spk_df[epoch_id_key_name] = spike_epoch_identity_arr
+#     return spk_df
 
 
     
@@ -513,6 +600,11 @@ def _compute_spike_arbitrary_provided_epoch_ids(spk_df, provided_epochs_df, epoc
     
     # spk_times_arr = spk_df.t_seconds.to_numpy()
     active_time_variable_name: str = (override_time_variable_name or spk_df.spikes.time_variable_name) # by default use spk_df.spikes.time_variable_name, but an optional override can be provided (to ensure compatibility with PBEs)
+    # active_time_variable_name: str = (override_time_variable_name or spk_df.time_point_event.time_variable_name) # #TODO 2026-09-02 14:41: - [ ] BUG - overriden for Bapun sessions I believe but broke KDiba sessions (each epoch had zero spikes)
+    if (active_time_variable_name not in spk_df.columns) and (spk_df.time_point_event.time_variable_name in spk_df.columns):
+        active_time_variable_name = spk_df.time_point_event.time_variable_name
+
+    # assert (active_time_variable_name in spk_df.columns), f"active_time_variable_name: '{active_time_variable_name}' not in spk_df.columns: {list(spk_df.columns)}"
     spk_times_arr = spk_df[active_time_variable_name].to_numpy()
     curr_epochs_start_stop_arr = provided_epochs_df[['start','stop']].to_numpy()
     if epoch_label_column_name is None:

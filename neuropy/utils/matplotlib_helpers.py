@@ -260,15 +260,17 @@ def _determine_best_placefield_2D_layout(xbin, ybin, included_unit_indicies, sub
         
     return nfigures, num_pages, included_combined_indicies_pages, page_grid_sizes, data_aspect_ratio, page_figure_sizes
 
-def _scale_current_placefield_to_acceptable_range(image, occupancy, drop_below_threshold: float=0.0000001):
+def _scale_current_placefield_to_acceptable_range(image, occupancy, drop_below_threshold: float=0.0000001, normalize: bool=True):
     """ Universally used to prepare the pfmap to be displayed (across every plot time)
     
-    Regardless of `occupancy` and `drop_below_threshold`, the image is rescaled to fill its dynamic range by its maximum (meaning the output will be normalized between zero and one).
+    When `normalize=True` (default), the image is rescaled to fill its dynamic range by its maximum (output in [0, 1]).
+    When `normalize=False`, raw values are kept (e.g. spike counts or Hz) so matplotlib cursor readouts report real units; imshow still auto-scales color via vmin/vmax.
     `occupancy` is not used unless `drop_below_threshold` is non-None
     
 
     Input:
         drop_below_threshold: if None, no indicies are dropped. Otherwise, values of occupancy less than the threshold specified are used to build a mask, which is subtracted from the returned image (the image is NaN'ed out in these places).
+        normalize: if True, divide by nanmax so values are in [0, 1]. If False, only apply occupancy masking.
 
     Known Uses:
             NeuroPy.neuropy.plotting.ratemaps.plot_single_tuning_map_2D(...)
@@ -278,7 +280,9 @@ def _scale_current_placefield_to_acceptable_range(image, occupancy, drop_below_t
     """
     # Pre-filter the data:
     with np.errstate(divide='ignore', invalid='ignore'):
-        image = np.array(image.copy()) / np.nanmax(image) # note scaling by maximum here!
+        image = np.array(image.copy())
+        if normalize:
+            image = image / np.nanmax(image) # note scaling by maximum here!
         if (drop_below_threshold is not None) and (occupancy is not None):
             image[np.where(occupancy < drop_below_threshold)] = np.nan # null out the occupancy
         return image # return the modified and masked image
@@ -478,14 +482,18 @@ def add_inner_title(ax, title, loc, strokewidth=3, stroke_foreground='w', stroke
         **{k: kwargs.pop(k) for k in text_pop_key_name_list if k in kwargs}
     )
 
+    # Allow callers (e.g. OverlayLabels with borderpad=0) to override; default matches prior hardcode.
+    borderpad = kwargs.pop('borderpad', 0.5)
+    pad = kwargs.pop('pad', 0.)
+
     # Create the AnchoredText object with the specified properties
     if use_AnchoredCustomText:
-        at = AnchoredCustomText(title, loc=loc, prop=text_prop_kwargs, pad=0., borderpad=0.5, frameon=False, **kwargs)
+        at = AnchoredCustomText(title, loc=loc, prop=text_prop_kwargs, pad=pad, borderpad=borderpad, frameon=False, **kwargs)
     else:
         ## cannot have custom_value_formatter
         custom_value_formatter = kwargs.pop('custom_value_formatter', None)
         assert custom_value_formatter is None, f"custom_value_formatter should be None for non-custom anchored text but custom_value_formatter: {custom_value_formatter}"
-        at = AnchoredText(title, loc=loc, prop=text_prop_kwargs, pad=0., borderpad=0.5, frameon=False, **kwargs)
+        at = AnchoredText(title, loc=loc, prop=text_prop_kwargs, pad=pad, borderpad=borderpad, frameon=False, **kwargs)
 
     ax.add_artist(at)
 
@@ -815,6 +823,7 @@ def build_or_reuse_figure(fignum=1, fig=None, fig_idx:int=0, **kwargs):
         fig = extant_fig
     return fig
 
+
 def scale_title_label(ax, curr_title_obj, curr_im, debug_print=False):
     """ Scales some matplotlib-based figures titles to be reasonable. I remember that this was important and hard to make, but don't actually remember what it does as of 2022-10-24. It needs to be moved in to somewhere else.
     
@@ -1017,11 +1026,37 @@ class FormattedFigureText:
         footer_text_obj = flexitext((text_formatter.left_margin*0.1), (text_formatter.bottom_margin*0.25), text_formatter._build_footer_string(active_context=active_context), va="top", xycoords="figure fraction")
 
 
+    Usage 2:
+        import matplotlib.pyplot as plt
+        from track_linearization import plot_graph_as_1D
+        from neuropy.utils.matplotlib_helpers import FormattedFigureText
+
+
+        fig, ax = plt.subplots(figsize=(14, 4))
+        plot_graph_as_1D(w_maze.track, edge_order=w_maze.edge_order, ax=ax)
+
+        # `flexitext` version:
+        text_formatter = FormattedFigureText(fig=fig)
+        # plt.title('')
+        # plt.suptitle('')
+        # text_formatter.setup_margins(fig)
+
+        # ## Need to extract the track name ('maze1') for the title in this plot. 
+        # track_name = active_context.get_description(subset_includelist=['filter_name'], separator=' | ') # 'maze1'
+        # # TODO: do we want to convert this into "long" or "short"?
+        # header_text_obj = flexitext(text_formatter.left_margin, text_formatter.top_margin, f'<size:22><weight:bold>{track_name}</> replay|laps <weight:bold>firing rate</></>', va="bottom", xycoords="figure fraction")
+        # footer_text_obj = flexitext((text_formatter.left_margin*0.1), (text_formatter.bottom_margin*0.25), text_formatter._build_footer_string(active_context=active_context), va="top", xycoords="figure fraction")
+        text_formatter.set_title("W-Track Linearized (1D View)")
+        # ax.set_title("W-Track Linearized (1D View)")
+        ax.set_xlabel("Linear position (cm)")
+        plt.tight_layout()
+        plt.show()
 
     """
     # fig.subplots_adjust(top=top_margin, left=left_margin, bottom=bottom_margin)
 
     margins: FigureMargins = field(factory=FigureMargins)
+    fig: Optional[Any] = field(default=None)
 
     @property
     def top_margin(self):
@@ -1053,7 +1088,7 @@ class FormattedFigureText:
 
 
     @classmethod
-    def init_from_margins(cls, top_margin=None, left_margin=None, right_margin=None, bottom_margin=None) -> "FormattedFigureText":
+    def init_from_margins(cls, top_margin=None, left_margin=None, right_margin=None, bottom_margin=None, fig=None) -> "FormattedFigureText":
         """ allows initializing while overriding specific margins 
         
         text_formatter = FormattedFigureText.init_from_margins(left_margin=0.01)
@@ -1067,7 +1102,7 @@ class FormattedFigureText:
                 
         
         """
-        _obj = cls()
+        _obj = cls(fig=fig)
         if top_margin is not None:
             _obj.top_margin = top_margin
         if left_margin is not None:
@@ -1104,6 +1139,8 @@ class FormattedFigureText:
 
     def setup_margins(self, fig, **kwargs):
         top_margin, left_margin, right_margin, bottom_margin = kwargs.get('top_margin', self.top_margin), kwargs.get('left_margin', self.left_margin), kwargs.get('right_margin', self.right_margin), kwargs.get('bottom_margin', self.bottom_margin)
+        if self.fig is None:
+            self.fig = fig ## store a reference to this fig
 
         layout_engine = fig.get_layout_engine()
         if (layout_engine is None) or (fig.get_layout_engine().adjust_compatible):
@@ -1126,6 +1163,37 @@ class FormattedFigureText:
         title_text_obj = flexitext(left_margin, top_margin, 'long ($L$)|short($S$) firing rate indices', va="bottom", xycoords="figure fraction")
         footer_text_obj = flexitext((self.left_margin*0.1), (self.bottom_margin*0.25), self._build_footer_string(active_context=active_context), va="top", xycoords="figure fraction")
         return title_text_obj, footer_text_obj
+
+
+    # ==================================================================================================================================================================================================================================================================================== #
+    # more programmatic methods                                                                                                                                                                                                                                                            #
+    # ==================================================================================================================================================================================================================================================================================== #
+    def set_title(self, title: Optional[str]=None, fig=None, **kwargs):
+        if fig is None:
+            assert self.fig is not None
+            fig = self.fig
+
+        self.clear_basic_titles(fig=fig)
+        self.setup_margins(fig, **kwargs)
+        # Add flexitext
+        top_margin, left_margin, bottom_margin = kwargs.get('top_margin', self.top_margin), kwargs.get('left_margin', self.left_margin), kwargs.get('bottom_margin', self.bottom_margin)
+        title_text_obj = flexitext(left_margin, top_margin, title, va="bottom", xycoords="figure fraction")
+        return title_text_obj
+
+    def set_footer(self, footer_str: Optional[str]=None, active_context: Optional[IdentifyingContext]=None, fig=None, **kwargs):
+        if fig is None:
+            assert self.fig is not None
+            fig = self.fig
+        self.setup_margins(fig, **kwargs)
+        # Add flexitext
+        top_margin, left_margin, bottom_margin = kwargs.get('top_margin', self.top_margin), kwargs.get('left_margin', self.left_margin), kwargs.get('bottom_margin', self.bottom_margin)
+        if footer_str is None:
+            footer_str = self._build_footer_string(active_context=active_context)
+
+        footer_text_obj = flexitext((self.left_margin*0.1), (self.bottom_margin*0.25), footer_str, va="top", xycoords="figure fraction")
+        return footer_text_obj
+
+
 
 
     @classmethod
@@ -1160,7 +1228,16 @@ class FormattedFigureText:
 
 
 def plot_position_curves_figure(position_obj, include_velocity=True, include_accel=False, figsize=(24, 10), axes_list=None):
-    """ Renders a figure with a position curve and optionally its higher-order derivatives """
+    """ Renders a figure with a position curve and optionally its higher-order derivatives
+
+    Usage:
+        from neuropy.utils.matplotlib_helpers import plot_position_curves_figure
+
+        sess.position.compute_speed_info() ## make sure we have velocity
+        fig, out_axes_list = plot_position_curves_figure(sess.position)
+
+
+    """
     num_subplots = 1
     out_axes_list = []
     if include_velocity:
@@ -1736,7 +1813,7 @@ def interactive_select_grid_bin_bounds_2D(curr_active_pipeline, epoch_name='maze
     """
     # from neuropy.utils.matplotlib_helpers import add_rectangular_selector # interactive_select_grid_bin_bounds_2D
     computation_result = curr_active_pipeline.computation_results[epoch_name]
-    grid_bin_bounds = computation_result.computation_config['pf_params'].grid_bin_bounds
+    grid_bin_bounds = kwargs.pop('grid_bin_bounds', computation_result.computation_config['pf_params'].grid_bin_bounds)
     epoch_context = curr_active_pipeline.filtered_contexts[epoch_name]
                     
     fig, ax = computation_result.computed_data.pf2D.plot_occupancy(identifier_details_list=[epoch_name], active_context=epoch_context) 
@@ -1858,10 +1935,21 @@ def perform_update_title_subtitle(fig=None, ax=None, title_string:Optional[str]=
     return footer_text_obj
 
 
+_ORIGINAL_PLT_SHOW: Optional[Callable] = None
+
+
+def _matplotlib_configuration_suppressed_show(*args, **kwargs):
+    """Stub installed by non-interactive `matplotlib_configuration_update` so plt.show() is a no-op with a warning."""
+    print(f'plt.show() was overriden by a call to `matplotlib_configuration_update(...)`')
+
+
 def matplotlib_configuration_update(is_interactive:bool, backend:Optional[str]=None):
     """Non-Context manager version for configuring Matplotlib interactivity, backend, and toolbar.
     
     The context-manager version notabily doesn't work for making the figures visible, I think because when it leaves the context handler the variables assigned within go away and thus the references to the Figures are lost.
+
+    `is_interactive=False` stubs `plt.show` (prints a warning). `is_interactive=True` restores the real `plt.show`
+    captured before any stub, so toggling back to interactive undoes a prior non-interactive update without needing the restore callback.
     
     # Example usage:
 
@@ -1888,6 +1976,7 @@ def matplotlib_configuration_update(is_interactive:bool, backend:Optional[str]=N
             plt.title('Interactive Mode with Qt5Agg Backend')
             plt.show()  # Display the plot interactively (interactive mode)
     """
+    global _ORIGINAL_PLT_SHOW
     if backend is None:
         if is_interactive:
             backend='Qt5Agg'
@@ -1899,8 +1988,12 @@ def matplotlib_configuration_update(is_interactive:bool, backend:Optional[str]=N
     prev_backend = matplotlib.get_backend()
     # Backup the current interactive mode
     prev_interactivity = plt.isinteractive()
-    # Backup the current plt.show command:
+    # Backup the current plt.show command; also remember the true original before any stub
     prev_plt_show_command = getattr(plt, "show")
+    _prev_show_module = getattr(prev_plt_show_command, '__module__', '') or ''
+    # Only capture a real matplotlib show — never our stub or a leftover legacy lambda override
+    if (_ORIGINAL_PLT_SHOW is None) and ('matplotlib' in _prev_show_module):
+        _ORIGINAL_PLT_SHOW = prev_plt_show_command
 
     def _restore_previous_settings_callback():
         """ restore previous settings when done.
@@ -1936,7 +2029,15 @@ def matplotlib_configuration_update(is_interactive:bool, backend:Optional[str]=N
         if not is_interactive:
             # Non-blocking
             # setattr(plt, "show", lambda: None)
-            setattr(plt, "show", lambda: print(f'plt.show() was overriden by a call to `matplotlib_configuration_update(...)`'))
+            setattr(plt, "show", _matplotlib_configuration_suppressed_show)
+        else:
+            # Undo any prior non-interactive show stub so plt.show() works again
+            if _ORIGINAL_PLT_SHOW is None:
+                # Kernel may already have a stub from before this fix; recover via active backend
+                def _recovered_plt_show(*args, **kwargs):
+                    return plt._get_backend_mod().show(*args, **kwargs)
+                _ORIGINAL_PLT_SHOW = _recovered_plt_show
+            setattr(plt, "show", _ORIGINAL_PLT_SHOW)
 
     except BaseException as e:
         # Exception occurred while switching the backend

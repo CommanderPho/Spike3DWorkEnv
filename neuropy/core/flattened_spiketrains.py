@@ -15,10 +15,11 @@ from copy import deepcopy
 
 
 from neuropy.core.neuron_identities import NeuronExtendedIdentity, NeuronType
-from neuropy.utils.mixins.binning_helpers import BinningInfo # for add_binned_time_column
+from neuropy.utils.mixins.binning_helpers import BinnedPositionComputingMixin, BinningInfo  # for add_binned_time_column
+
 from neuropy.utils.mixins.print_helpers import ProgressMessagePrinter
 from .datawriter import DataWriter
-from neuropy.utils.mixins.time_slicing import StartStopTimesMixin, TimeSlicableObjectProtocol, TimeSlicableIndiciesMixin, TimeSlicedMixin, TimePointEventAccessor
+from neuropy.utils.mixins.time_slicing import StartStopTimesMixin, TimeSlicableObjectProtocol, TimeSlicableIndiciesMixin, TimeSlicedMixin, TimePointEventAccessor, TimeColumnAliasesProtocol
 from neuropy.utils.mixins.unit_slicing import NeuronUnitSlicableObjectProtocol
 from neuropy.utils.mixins.concatenatable import ConcatenationInitializable
 from neuropy.utils.mixins.AttrsClassHelpers import AttrsBasedClassHelperMixin, serialized_field, serialized_attribute_field, non_serialized_field
@@ -29,7 +30,7 @@ _REQUIRE_FLAT_SPIKE_INDEX_COLUMN: bool = False
 
 
 @pd.api.extensions.register_dataframe_accessor("spikes")
-class SpikesAccessor(TimeSlicedMixin, TimePointEventAccessor):
+class SpikesAccessor(BinnedPositionComputingMixin, TimeSlicedMixin, TimePointEventAccessor):
     """ Part of the December 2021 Rewrite of the neuropy.core classes to be Pandas DataFrame based and easily manipulatable """
     __time_variable_name = 't_rel_seconds' # currently hardcoded
     
@@ -140,7 +141,8 @@ class SpikesAccessor(TimeSlicedMixin, TimePointEventAccessor):
         
     def get_unit_spiketrains(self, included_neuron_ids=None) -> NDArray:
         """ returns an array of the spiketrains (an array of the times that each spike occured) for each unit """
-        return np.asarray([a_unit_spikes_df[self.time_variable_name].to_numpy() for a_unit_spikes_df in self.get_split_by_unit(included_neuron_ids=included_neuron_ids)])
+        # dtype=object: units have unequal spike counts; modern numpy rejects ragged asarray without object dtype
+        return np.asarray([a_unit_spikes_df[self.time_variable_name].to_numpy() for a_unit_spikes_df in self.get_split_by_unit(included_neuron_ids=included_neuron_ids)], dtype=object)
         
     def sliced_by_neuron_type(self, query_neuron_type) -> pd.DataFrame:
         """ returns a copy of self._obj filtered by the specified query_neuron_type, only returning neurons that match.
@@ -230,6 +232,17 @@ class SpikesAccessor(TimeSlicedMixin, TimePointEventAccessor):
                 self._obj[a_var_name] = np.interp(self._obj[spike_timestamp_column_name], position_sampled_times, a_var_arr)
         return self._obj
     
+    
+    def adding_binned_position_columns(self, xbin_edges=None, ybin_edges=None, active_computation_config=None, debug_print:bool=False, **kwargs) -> pd.DataFrame:
+        """ adds a one or more binned position columns (depending on whether 2D position is available) - given the `xbin_edges` and (optionally `ybin_edges`) or a `active_computation_config` config provided 
+        `active_computation_config` is not used/needed if the appropriate xbin_edges/ybin_edges are provided.
+        Internally uses: `cls.perform_add_binned_position_columns(...)`
+        """
+        self._obj = self.perform_add_binned_position_columns(pos_df=self._obj, xbin_edges=xbin_edges, ybin_edges=ybin_edges, active_computation_config=active_computation_config, debug_print=debug_print, **kwargs)
+        return self._obj
+
+
+
     def add_same_cell_ISI_column(self):
         """ Compute the inter-spike-intervals (ISIs) for each cell/unit separately. Meaning the list should be the difference from the current spike to the last spike of the previous unit.
             spikes: curr_active_pipeline.sess.spikes_df
@@ -313,6 +326,7 @@ class SpikesAccessor(TimeSlicedMixin, TimePointEventAccessor):
             print("\t done updating 'fragile_linear_neuron_IDX' and 'neuron_IDX'.")
         return self._obj
 
+
     def add_binned_time_column(self, time_window_edges: NDArray, time_window_edges_binning_info:BinningInfo, debug_print:bool=False): ## CONFORMANCE: TimePointEventAccessor
         """ adds a 'binned_time' column to spikes_df given the time_window_edges and time_window_edges_binning_info provided 
         
@@ -326,6 +340,34 @@ class SpikesAccessor(TimeSlicedMixin, TimePointEventAccessor):
         bin_labels = time_window_edges_binning_info.bin_indicies[1:] # edge bin indicies: [0,     1,     2, ..., 11878, 11879, 11880][1:] -> [ 1,     2, ..., 11878, 11879, 11880]
         self._obj['binned_time'] = pd.cut(self._obj[spike_timestamp_column_name].to_numpy(), bins=time_window_edges, include_lowest=True, labels=bin_labels) # same shape as the input data (time_binned_self._obj: (69142,))
         return self._obj
+
+    # ==================================================================================================================================================================================================================================================================================== #
+    # TimeColumnAliasesProtocol conformances/override                                                                                                                                                                                                                                      #
+    # ==================================================================================================================================================================================================================================================================================== #
+    def fixing_time_column(self, time_col_names = ['t', 't_rel_seconds', 't_seconds'], target_time_col_name: str = 't', backup_target_time_col_name: str = '_t_BAK', debug_print: bool = False, **kwargs) -> pd.DataFrame:
+        """ sets the 't' column (which has been defined as the default `active_spikes_df.spikes.time_variable_name` for compatibility with Bapun data to the values in the 't_rel_seconds' column.
+        This is proper for KDiba-type sessions.
+
+        time_col_names = ['t', 't_rel_seconds', 't_seconds'] ## this order needs to be right so 't_rel_seconds' is chosen over 't_seconds'
+        target_time_col_name: str = 't'
+        backup_target_time_col_name: str = '_t_BAK'
+
+        Usage:
+            from neuropy.utils.mixins.time_slicing import TimeColumnAliasesProtocol
+            from neuropy.core.flattened_spiketrains import SpikesAccessor
+
+            active_spikes_df = deepcopy(curr_active_pipeline.sess.spikes_df)
+            active_spikes_df.spikes.set_time_variable_name('t_rel_seconds')
+            print(f'\tactive_spikes_df.spikes.time_variable_name: {active_spikes_df.spikes.time_variable_name}')
+            active_spikes_df
+            active_spikes_df: pd.DataFrame = active_spikes_df.spikes.fixing_time_column()
+            active_spikes_df
+
+        """
+        return TimeColumnAliasesProtocol.fixup_time_column(df=self._obj, time_col_names=time_col_names, target_time_col_name=target_time_col_name, backup_target_time_col_name=backup_target_time_col_name,
+                                                            debug_print=debug_print, **kwargs)
+
+
 
 
     # @function_attributes(short_name=None, tags=['time-binning'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2025-03-10 10:13', related_items=[])
@@ -350,47 +392,65 @@ class SpikesAccessor(TimeSlicedMixin, TimePointEventAccessor):
         ])
         # unit_specific_time_binned_spike_counts # .shape (n_aclus, n_time_bins)
         return unit_specific_time_binned_spike_counts, included_neuron_ids
-    
+
+
+    def compute_unit_time_binned_spike_counts_from_window_intervals(self, window_start_edges: NDArray, window_stop_edges: NDArray, included_neuron_ids: Optional[NDArray[ND.Shape["N_ACLUS"], ND.Int]]=None) -> Tuple[NDArray[ND.Shape["N_ACLUS, N_TIME_BINS"], ND.Int], NDArray[ND.Shape["N_ACLUS"], ND.Int]]:
+        """Per-window spike counts for possibly overlapping intervals [start[j], stop[j]), matching epochs_spkcount / _sliding_epoch_window_spike_counts semantics (searchsorted)."""
+        starts = np.asarray(window_start_edges, dtype=np.float64)
+        stops = np.asarray(window_stop_edges, dtype=np.float64)
+        assert starts.shape == stops.shape and starts.ndim == 1, f"window starts/stops must be 1-D and equal length, got {starts.shape}, {stops.shape}"
+        spike_timestamp_column_name: str = self.time_variable_name
+        spikes_df: pd.DataFrame = deepcopy(self._obj)
+        if included_neuron_ids is None:
+            included_neuron_ids = np.unique(spikes_df['aclu'])
+        n_aclus = len(included_neuron_ids)
+        n_w = int(starts.shape[0])
+        out = np.zeros((n_aclus, n_w), dtype=np.int32)
+        for ui, uid in enumerate(included_neuron_ids):
+            t = spikes_df.loc[spikes_df['aclu'] == uid, spike_timestamp_column_name].to_numpy(dtype=np.float64, copy=False)
+            if t.size == 0:
+                continue
+            t.sort()
+            out[ui] = np.searchsorted(t, stops, side='right') - np.searchsorted(t, starts, side='left')
+        return out, included_neuron_ids
+
+
+    def _apply_time_bin_activity_mask_from_counts(self, unit_specific_time_binned_spike_counts: NDArray, min_num_spikes_per_bin_to_be_considered_active: int, min_num_unique_active_neurons_per_time_bin: int) -> Tuple[NDArray[ND.Shape["N_TIME_BINS"], Any], NDArray[ND.Shape["N_TIME_BINS"], Any], NDArray[ND.Shape["1, N_TIME_BINS, 4"], np.uint8]]:
+        total_spikes_per_time_bin = np.sum(unit_specific_time_binned_spike_counts, axis=0)
+        unique_active_cells_per_time_bin = np.sum((unit_specific_time_binned_spike_counts >= min_num_spikes_per_bin_to_be_considered_active), axis=0)
+        is_time_bin_active: NDArray = (unique_active_cells_per_time_bin >= min_num_unique_active_neurons_per_time_bin)
+        inactive_mask: NDArray = ~is_time_bin_active
+        mask_rgba: NDArray = np.zeros((1, len(is_time_bin_active), 4), dtype=np.uint8)
+        mask_rgba[0, inactive_mask, :] = [0, 0, 0, 200]
+        return is_time_bin_active, inactive_mask, mask_rgba
+
         
-        
+    # @function_attributes(short_name=None, tags=['unit-spike-counts', 'mask', 'time-bin', 'spikes'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2025-03-04 10:09', related_items=[])
+    def compute_unit_time_binned_spike_counts_and_mask_from_window_intervals(self, window_start_edges: NDArray, window_stop_edges: NDArray, included_neuron_ids: Optional[NDArray[ND.Shape["N_ACLUS"], ND.Int]]=None, min_num_spikes_per_bin_to_be_considered_active:int=1, min_num_unique_active_neurons_per_time_bin:int=3) -> Tuple[NDArray[ND.Shape["N_ACLUS, N_TIME_BINS"], ND.Int], NDArray[ND.Shape["N_ACLUS"], ND.Int], Tuple[NDArray[ND.Shape["N_TIME_BINS"], Any], NDArray[ND.Shape["N_TIME_BINS"], Any], NDArray[ND.Shape["1, N_TIME_BINS, 4"], np.uint8]]]:
+        """Same thresholds as compute_unit_time_binned_spike_counts_and_mask but for sliding / overlapping temporal windows (parallel start/stop arrays)."""
+        unit_specific_time_binned_spike_counts, included_neuron_ids = self.compute_unit_time_binned_spike_counts_from_window_intervals(window_start_edges=window_start_edges, window_stop_edges=window_stop_edges, included_neuron_ids=included_neuron_ids)
+        is_time_bin_active, inactive_mask, mask_rgba = self._apply_time_bin_activity_mask_from_counts(unit_specific_time_binned_spike_counts, min_num_spikes_per_bin_to_be_considered_active, min_num_unique_active_neurons_per_time_bin)
+        return unit_specific_time_binned_spike_counts, included_neuron_ids, (is_time_bin_active, inactive_mask, mask_rgba)
+
+
     # @function_attributes(short_name=None, tags=['unit-spike-counts', 'mask', 'time-bin', 'spikes'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2025-03-04 10:09', related_items=[])
     def compute_unit_time_binned_spike_counts_and_mask(self, time_bin_edges: NDArray[ND.Shape["N_TIME_BINS"], Any], included_neuron_ids: Optional[NDArray[ND.Shape["N_ACLUS"], ND.Int]]=None, min_num_spikes_per_bin_to_be_considered_active:int=1, min_num_unique_active_neurons_per_time_bin:int=3) -> Tuple[NDArray[ND.Shape["N_ACLUS, N_TIME_BINS"], ND.Int], NDArray[ND.Shape["N_ACLUS"], ND.Int], Tuple[NDArray[ND.Shape["N_TIME_BINS"], Any], NDArray[ND.Shape["N_TIME_BINS"], Any], NDArray[ND.Shape["1, N_TIME_BINS, 4"], np.uint8]]]:
         """ Computes the number of neurons in each spike time bin (specified by time_bin_edges) and threshold based on some criteria
 
         Usage:    
-            from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import compute_unit_time_binned_spike_counts_and_mask
-            
             time_bin_edges: NDArray = deepcopy(results1D.continuous_results['global'].time_bin_edges[0])
-            spikes_df: pd.DataFrame = deepcopy(get_proper_global_spikes_df(curr_active_pipeline))
+            spikes_df: pd.DataFrame = ...
             unit_specific_time_binned_spike_counts, unique_units, (is_time_bin_active, inactive_mask, mask_rgba) = spikes_df.spikes.compute_unit_time_binned_spike_counts_and_mask(time_bin_edges=time_bin_edges)
-            
+
+        For overlapping sliding windows use compute_unit_time_binned_spike_counts_and_mask_from_window_intervals instead.
         """
         spikes_df: pd.DataFrame = deepcopy(self._obj)
         if included_neuron_ids is None:
             unique_units: NDArray[ND.Shape["N_ACLUS"], ND.Int] = np.unique(spikes_df['aclu']) # sorted
             included_neuron_ids = unique_units
         
-        unit_specific_time_binned_spike_counts, included_neuron_ids = self.compute_unit_time_binned_spike_counts(time_bin_edges=time_bin_edges, included_neuron_ids=included_neuron_ids)        
-        # unit_specific_time_binned_spike_counts # .shape (n_aclus, n_time_bins)
-        total_spikes_per_time_bin = np.sum(unit_specific_time_binned_spike_counts, axis=0)
-        unique_active_cells_per_time_bin = np.sum((unit_specific_time_binned_spike_counts >= min_num_spikes_per_bin_to_be_considered_active), axis=0)
-
-        ## OUTPUTS: total_spikes_per_time_bin, unique_active_cells_per_time_bin
-        # require 3 neurons to fire in a timebin for it to be considered active.
-
-        is_time_bin_active: NDArray[ND.Shape["N_TIME_BINS"], Any] = (unique_active_cells_per_time_bin >= min_num_unique_active_neurons_per_time_bin)
-
-        ## OUTPUTS: is_time_bin_active - a bool that specifies whether each time bin is active (included) or not. If it's not, it should be masked out with a dark black box or something
-
-        ## OUTPUTS: total_spikes_per_time_bin, unique_active_cells_per_time_bin
-        
-        ## INPUTS: is_time_bin_active
-        # Create mask of inactive time bins
-        inactive_mask: NDArray[ND.Shape["N_TIME_BINS"], Any]  = ~is_time_bin_active
-        mask_rgba: NDArray[ND.Shape["1, N_TIME_BINS, 4"], np.uint8] = np.zeros((1, len(is_time_bin_active), 4), dtype=np.uint8)
-        mask_rgba[0, inactive_mask, :] = [0, 0, 0, 200]  # Black with 80% opacity for inactive bins
-
-        ## OUTPUTS: mask_rgba
+        unit_specific_time_binned_spike_counts, included_neuron_ids = self.compute_unit_time_binned_spike_counts(time_bin_edges=time_bin_edges, included_neuron_ids=included_neuron_ids)
+        is_time_bin_active, inactive_mask, mask_rgba = self._apply_time_bin_activity_mask_from_counts(unit_specific_time_binned_spike_counts, min_num_spikes_per_bin_to_be_considered_active, min_num_unique_active_neurons_per_time_bin)
         return unit_specific_time_binned_spike_counts, included_neuron_ids, (is_time_bin_active, inactive_mask, mask_rgba)
 
 

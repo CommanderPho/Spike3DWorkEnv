@@ -1,7 +1,7 @@
 import re # used in try_extract_date_from_session_name
 import param
 from pathlib import Path
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, Optional, Tuple, Union
 import numpy as np
 import pandas as pd
 from attrs import define, field, Factory, astuple, asdict, fields
@@ -96,6 +96,9 @@ class HardcodedProcessingParameters(HDF_SerializationMixin, AttrsBasedClassHelpe
     grid_bin_bounds: Optional[List] = non_serialized_field(default=Factory(list))
     lap_estimation_parameters: Optional[Dict] = non_serialized_field(default=Factory(dict))
     linearization_parameters: Optional[Dict] = non_serialized_field(default=Factory(dict))
+    spatial_dimensionality: Optional[int] = non_serialized_field(default=None)
+    skip_1d_placefields: bool = non_serialized_field(default=False)
+    skip_1d_decoders: bool = non_serialized_field(default=False)
     
     # HDFMixin Conformances ______________________________________________________________________________________________ #
     def to_hdf(self, file_path, key: str, **kwargs):
@@ -292,7 +295,7 @@ class DataSessionFormatBaseRegisteredClass(metaclass=DataSessionFormatRegistryHo
         raise NotImplementedError(f'Needs overriding in inheriting class, no values provided by default. Minimal override is just returning `HardcodedProcessingParameters()` but consider where this error is occuring and how it is used.')
         # """ A proper override looks like this:
         
-        # 	return IdentifyingContext.matching({ #  Dict[IdentifyingContext, HardcodedProcessingParameters] 
+        # 	the_dict = { #  Dict[IdentifyingContext, HardcodedProcessingParameters] 
         # 		IdentifyingContext(format_name= 'bapun', animal= 'RatN', session_name= 'Day4OpenField'): HardcodedProcessingParameters(decoder_building_session_names=['roam', 'sprinkle', 'maze_GLOBAL'],
         # 																															global_session_name='maze_GLOBAL',
         # 																															),
@@ -303,10 +306,42 @@ class DataSessionFormatBaseRegisteredClass(metaclass=DataSessionFormatRegistryHo
         # 		IdentifyingContext(format_name= 'bapun'): HardcodedProcessingParameters(decoder_building_session_names=['maze1', 'maze2', 'maze_GLOBAL'],
         # 			global_session_name='maze_GLOBAL',
         # 		),									
-        # 	}, criteria=session_context.get_subset(subset_includelist=session_context._get_session_context_keys()).to_dict())
+        # 	}
+        # 	best_match = IdentifyingContext.matching(the_dict, criteria=session_context.get_subset(subset_includelist=cls._session_basepath_to_context_parsing_keys).to_dict())
+        # 	return list(best_match.values())[0] ## return the first match
         
         # """
         # return HardcodedProcessingParameters()
+
+
+    @classmethod
+    def get_spatial_dimensionality(cls, sess) -> int:
+        try:
+            hardcoded_params = cls._get_session_specific_parameters(session_context=sess.get_context())
+            if hardcoded_params.spatial_dimensionality is not None:
+                return int(hardcoded_params.spatial_dimensionality)
+        except (NotImplementedError, AttributeError, TypeError):
+            pass
+        return int(sess.position.ndim)
+
+
+    @classmethod
+    def uses_3d_placefields_only(cls, sess) -> bool:
+        """True only when HardcodedProcessingParameters explicitly request 3D-only placefields/decoders.
+
+        Does NOT treat bare `position.ndim == 3` as 3D-placefields-only (Bapun open-field often has z).
+        """
+        try:
+            session_context = sess.get_context() if hasattr(sess, 'get_context') else None
+            hardcoded_params = cls._get_session_specific_parameters(session_context=session_context)
+        except (NotImplementedError, AttributeError, TypeError):
+            return False
+        if hardcoded_params is None:
+            return False
+        if getattr(hardcoded_params, 'skip_1d_placefields', False) or getattr(hardcoded_params, 'skip_1d_decoders', False):
+            return True
+        spatial_dimensionality = getattr(hardcoded_params, 'spatial_dimensionality', None)
+        return spatial_dimensionality is not None and int(spatial_dimensionality) == 3
 
 
     @classmethod
@@ -386,7 +421,7 @@ class DataSessionFormatBaseRegisteredClass(metaclass=DataSessionFormatRegistryHo
         """
         # Find the only .xml file to obtain the session name 
         xml_files = sorted(basedir.glob("*.xml"))
-        assert len(xml_files) > 0, "Missing required .xml file!"
+        assert len(xml_files) > 0, f"Missing required .xml file in basedir: '{basedir.as_posix()}'!"
         assert len(xml_files) == 1, f"Found more than one .xml file. Found files: {xml_files}"
         file_prefix = xml_files[0].with_suffix("") # gets the session name (basically) without the .xml extension. (R:\data\Bapun\Day5TwoNovel\RatS-Day5TwoNovel-2020-12-04_07-55-09)   
         file_basename = xml_files[0].stem # file_basename: (RatS-Day5TwoNovel-2020-12-04_07-55-09)
@@ -531,7 +566,7 @@ class DataSessionFormatBaseRegisteredClass(metaclass=DataSessionFormatRegistryHo
         return KnownDataSessionTypeProperties(load_function=(lambda a_base_dir: cls.get_session(basedir=a_base_dir, override_parameters_flat_keypaths_dict=override_parameters_flat_keypaths_dict)), basedir=basepath)
         
     @classmethod
-    def build_session(cls, basedir, override_parameters_flat_keypaths_dict=None):
+    def build_session(cls, basedir, override_parameters_flat_keypaths_dict=None, enable_continue_on_required_path_failure: bool=False):
         basedir = Path(basedir)
         session_name = cls.get_session_name(basedir) # 'RatS-Day5TwoNovel-2020-12-04_07-55-09'
         session_context = cls.parse_session_basepath_to_context(basedir) 
@@ -539,10 +574,14 @@ class DataSessionFormatBaseRegisteredClass(metaclass=DataSessionFormatRegistryHo
         format_name = cls.get_session_format_name()
             
         # get the default preprocessing parameters:
-        preprocessing_parameters = cls.build_default_preprocessing_parameters(override_parameters_flat_keypaths_dict=override_parameters_flat_keypaths_dict)
+        preprocessing_parameters = cls.build_default_preprocessing_parameters(override_parameters_flat_keypaths_dict=override_parameters_flat_keypaths_dict, session_context=session_context)
 
-        session_config = SessionConfig(basedir, format_name=format_name, session_spec=session_spec, session_name=session_name, session_context=session_context, preprocessing_parameters=preprocessing_parameters)
-        assert session_config.is_resolved, "active_sess_config could not be resolved!"
+        session_config = SessionConfig(basedir, format_name=format_name, session_spec=session_spec, session_name=session_name, session_context=session_context, preprocessing_parameters=preprocessing_parameters, enable_continue_on_required_path_failure=enable_continue_on_required_path_failure)
+        if not enable_continue_on_required_path_failure:
+            assert session_config.is_resolved, "active_sess_config could not be resolved!"
+        else:
+            print(f'ERROR: active_sess_config could not be resolved! BUT since `enable_continue_on_required_path_failure == True` continuing on anyway...')
+
         session_obj = DataSession(session_config)
         return session_obj
     
@@ -557,6 +596,8 @@ class DataSessionFormatBaseRegisteredClass(metaclass=DataSessionFormatRegistryHo
             loaded_file_record_list.append(_test_xml_file_path)
         except IndexError as e:
             # No XML file can be found, so instead check for a dynamically provided rec_info
+            if debug_print:
+                print(f'No XML file in resolved required filespecs; falling back to _fallback_recinfo.')
             session = cls._fallback_recinfo(None, session)
             # raise e
                 
@@ -588,12 +629,16 @@ class DataSessionFormatBaseRegisteredClass(metaclass=DataSessionFormatRegistryHo
     #######################################################
             
     @classmethod
-    def compute_position_grid_bin_size(cls, x, y, num_bins=(64,64), debug_print=False):
+    def compute_position_grid_bin_size(cls, x, y, z=None, num_bins=(64, 64), debug_print=False):
         """ Compute Required Bin size given a desired number of bins in each dimension
         Usage:
             active_grid_bin = compute_position_grid_bin_size(curr_kdiba_pipeline.sess.position.x, curr_kdiba_pipeline.sess.position.y, num_bins=(64, 64)
         """
-        out_grid_bin_size, out_bins, out_bins_infos = compute_position_grid_size(x, y, num_bins=num_bins)
+        if z is not None:
+            num_bins_3 = num_bins if len(num_bins) >= 3 else (num_bins[0], num_bins[1], num_bins[0])
+            out_grid_bin_size, out_bins, out_bins_infos = compute_position_grid_size(x, y, z, num_bins=num_bins_3)
+        else:
+            out_grid_bin_size, out_bins, out_bins_infos = compute_position_grid_size(x, y, num_bins=num_bins)
         active_grid_bin = tuple(out_grid_bin_size)
         if debug_print:
             print(f'active_grid_bin: {active_grid_bin}') # (3.776841861770752, 1.043326930905373)
@@ -621,7 +666,8 @@ class DataSessionFormatBaseRegisteredClass(metaclass=DataSessionFormatRegistryHo
                     lin_pos = session.position.linear_pos
                 else:
                     lin_pos = None
-                spikes_df = FlattenedSpiketrains.interpolate_spike_positions(spikes_df, session.position.time, session.position.x, session.position.y, position_linear_pos=lin_pos, position_speeds=session.position.speed, spike_timestamp_column_name=time_variable_name)
+                position_additional_variables_dict = {'z': session.position.z} if getattr(session.position, 'ndim', 0) == 3 else {}
+                spikes_df = FlattenedSpiketrains.interpolate_spike_positions(spikes_df, session.position.time, session.position.x, session.position.y, position_linear_pos=lin_pos, position_speeds=session.position.speed, spike_timestamp_column_name=time_variable_name, **position_additional_variables_dict)
                 session.flattened_spiketrains = FlattenedSpiketrains(spikes_df, time_variable_name=time_variable_name, t_start=0.0)
             
             session.flattened_spiketrains.filename = session.filePrefix.with_suffix(active_file_suffix)

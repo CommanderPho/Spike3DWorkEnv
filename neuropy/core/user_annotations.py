@@ -84,7 +84,7 @@ class UserAnnotationsManager(HDFMixin, AttrsBasedClassHelperMixin):
             # annotation_man.annotations[a_ctx.overwriting_context(user_annotation='session_cell_exclusivity')] = a_val
 
 
-    @function_attributes(short_name=None, tags=['XxC','LxC', 'SxC'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2023-10-05 16:18', related_items=[])
+    # @function_attributes(short_name=None, tags=['XxC','LxC', 'SxC'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2023-10-05 16:18', related_items=[])
     def add_neuron_exclusivity_column(self, neuron_indexed_df: pd.DataFrame, included_session_contexts: List[IdentifyingContext], neuron_uid_column_name: str = 'neuron_uid', neuron_added_XdC_column_name: str = 'XxC_status'):
         """ adds 'XxC_status' column to the `neuron_indexed_df`: the user-labeled cell exclusivity (LxC/SxC/Shared) status {'LxC', 'SxC', 'Shared'}
         
@@ -817,8 +817,18 @@ class UserAnnotationsManager(HDFMixin, AttrsBasedClassHelperMixin):
         # ==================================================================================================================== #
         user_annotations[IdentifyingContext(format_name='bapun',animal='RatN', session_name='Day4OpenField')] = dict(unit_grid_bin_bounds=(((0.0, 1.0), (0.0, 1.0))), cm_grid_bin_bounds=(((-120.0, 120.0), (-120.0, 120.0))))
         # user_annotations[IdentifyingContext(format_name='bapun',animal='RatN', session_name='Day4OpenField')].update(track_start_t=8.9677370000004, track_end_t=1139.771152)
+        
+        user_annotations[IdentifyingContext(format_name='bapun',animal='RatK', session_name='Day4OpenField')] = dict(unit_grid_bin_bounds=(((0.0, 1.0), (0.0, 1.0))), cm_grid_bin_bounds=(((-120.0, 120.0), (-120.0, 120.0)))) ## ADDED 2026-05-06 -- not sure if used for Bapun-type sessions
+        user_annotations[IdentifyingContext(format_name='bapun',animal='RatU', session_name='Day5OpenFieldSD')] = dict(unit_grid_bin_bounds=(((0.0, 1.0), (0.0, 1.0))), cm_grid_bin_bounds=(((0.0, 142.0), (0.0, 30.0)))) ## ADDED 2026-05-06 -- not sure if used for Bapun-type sessions
 
+        user_annotations[IdentifyingContext(format_name='bapun',animal='RatS', session_name='Day1Openfield')] = dict(unit_grid_bin_bounds=(((0.0, 1.0), (0.0, 1.0))), cm_grid_bin_bounds=(((-120.0, 120.0), (-120.0, 120.0)))) ## ADDED 2026-06-03 -- not sure if used for Bapun-type sessions
+        user_annotations[IdentifyingContext(format_name='bapun',animal='RatS', session_name='Day4Openfield')] = dict(unit_grid_bin_bounds=(((0.0, 1.0), (0.0, 1.0))), cm_grid_bin_bounds=(((-120.0, 120.0), (-120.0, 120.0)))) ## ADDED 2026-06-03 -- not sure if used for Bapun-type sessions
 
+        #TODO 2026-06-23 05:27: - [ ] Noted haven't added for RatJ_Day3TwoNovel session, but as mentioned above not sure it's needed
+        user_annotations[IdentifyingContext(format_name='bapun',animal='RatJ', session_name='Day3TwoNovel')] = dict(unit_grid_bin_bounds=(((0.0, 1.0), (0.0, 1.0))), cm_grid_bin_bounds=(((-435.0, 320.0), (-508.0, 430.0)))) ## ADDED 2026-06-21 -- not sure if used for Bapun-type sessions
+        user_annotations[IdentifyingContext(format_name='bapun',animal='RatU', session_name='Day3TwoNovel')] = dict(unit_grid_bin_bounds=(((0.0, 1.0), (0.0, 1.0))), cm_grid_bin_bounds=(((-120.0, 120.0), (-100.0, 120.0)))) ## ADDED 2026-06-21 -- not sure if used for Bapun-type sessions
+
+        user_annotations[IdentifyingContext(format_name='bapun',animal='RatK', session_name='Day3TwoNovel')] = dict(unit_grid_bin_bounds=(((0.0, 1.0), (0.0, 1.0))), cm_grid_bin_bounds=(((-120.0, 120.0), (-100.0, 120.0)))) ## ADDED 2026-06-21 -- not sure if used for Bapun-type sessions
 
         # ==================================================================================================================== #
         # 2024-11-05 16:05 Produced programmatically from exported matlab csv                                                 #
@@ -904,23 +914,45 @@ class UserAnnotationsManager(HDFMixin, AttrsBasedClassHelperMixin):
             
         """
         bad_sessions = cls.get_hardcoded_bad_sessions()
+        # good_sessions = [
+        #     # IdentifyingContext(format_name='kdiba',animal='gor01',exper_name='one',session_name='2006-6-07_11-26-53'), # ONLY ONE SHORT LAP
+        #     IdentifyingContext(format_name='kdiba',animal='gor01',exper_name='one',session_name='2006-6-08_14-26-15'), # prev completed
+        #     IdentifyingContext(format_name='kdiba',animal='gor01',exper_name='one',session_name='2006-6-09_1-22-43'), # prev completed
+        #     IdentifyingContext(format_name='kdiba',animal='gor01',exper_name='one',session_name='2006-6-12_15-55-31'), # prev completed
+        #     IdentifyingContext(format_name='kdiba',animal='gor01',exper_name='two',session_name='2006-6-07_16-40-19'), # prev completed
+        #     # IdentifyingContext(format_name='kdiba',animal='gor01',exper_name='two',session_name='2006-6-08_21-16-25'), # 2024-10-04 - has long placefields outside of the possible bounds on the short track for some reason?!?!
+        #     # IdentifyingContext(format_name='kdiba',animal='gor01',exper_name='two',session_name='2006-6-09_22-24-40'), # 2024-10-04 - has long placefields outside of the possible bounds on the short track for some reason?!?!
+        #     IdentifyingContext(format_name='kdiba',animal='gor01',exper_name='two',session_name='2006-6-12_16-53-46'),
+        #     # IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='one',session_name='2006-4-09_17-29-30'),
+        #     # IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='one',session_name='2006-4-10_12-25-50'), # 2025-08-22 - Decided to discard because the positions are shifted between 'x' and 'lin_pos', and that manifests on the pf peaks.
+        #     IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='two',session_name='2006-4-09_16-40-54'),
+        #     # IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='two',session_name='2006-4-10_12-58-3'), # 2025-08-22 - Decided that this session is bad. The context decoder returns short for nearly all non-lap period pre-delta, and additionally there aren't many replays.
+        #     # IdentifyingContext(format_name='kdiba',animal='pin01',exper_name='one',session_name='11-02_19-28-0'), # 2024-10-04 - has long placefields outside of the possible bounds on the short track for some reason?!?! Has horrible noise.
+        #     IdentifyingContext(format_name='kdiba',animal='pin01',exper_name='one',session_name='11-03_12-3-25'),
+        #     # IdentifyingContext(format_name='kdiba',animal='pin01',exper_name='one',session_name='fet11-01_12-58-54'), # 2024-10-04 - very bad position tracking data (jumping around everywhere at high frequency)
+        # ]
+
+        #TODO 2026-09-14 17:00: - [ ] Re-enabled several good sessions: ['2006-6-08_21-16-25', '2006-6-09_22-24-40', '2006-4-10_12-58-3', 'fet11-01_12-58-54', '11-02_17-46-44']
         good_sessions = [
             # IdentifyingContext(format_name='kdiba',animal='gor01',exper_name='one',session_name='2006-6-07_11-26-53'), # ONLY ONE SHORT LAP
             IdentifyingContext(format_name='kdiba',animal='gor01',exper_name='one',session_name='2006-6-08_14-26-15'), # prev completed
             IdentifyingContext(format_name='kdiba',animal='gor01',exper_name='one',session_name='2006-6-09_1-22-43'), # prev completed
             IdentifyingContext(format_name='kdiba',animal='gor01',exper_name='one',session_name='2006-6-12_15-55-31'), # prev completed
             IdentifyingContext(format_name='kdiba',animal='gor01',exper_name='two',session_name='2006-6-07_16-40-19'), # prev completed
-            # IdentifyingContext(format_name='kdiba',animal='gor01',exper_name='two',session_name='2006-6-08_21-16-25'), # 2024-10-04 - has long placefields outside of the possible bounds on the short track for some reason?!?!
-            # IdentifyingContext(format_name='kdiba',animal='gor01',exper_name='two',session_name='2006-6-09_22-24-40'), # 2024-10-04 - has long placefields outside of the possible bounds on the short track for some reason?!?!
+            IdentifyingContext(format_name='kdiba',animal='gor01',exper_name='two',session_name='2006-6-08_21-16-25'), #TODO 2026-09-14 16:53: - [ ] Added back in
+            IdentifyingContext(format_name='kdiba',animal='gor01',exper_name='two',session_name='2006-6-09_22-24-40'), #TODO 2026-09-14 16:53: - [ ] Added back in
             IdentifyingContext(format_name='kdiba',animal='gor01',exper_name='two',session_name='2006-6-12_16-53-46'),
-            # IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='one',session_name='2006-4-09_17-29-30'),
-            # IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='one',session_name='2006-4-10_12-25-50'), # 2025-08-22 - Decided to discard because the positions are shifted between 'x' and 'lin_pos', and that manifests on the pf peaks.
+            IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='one',session_name='2006-4-09_17-29-30'), #TODO 2026-11-04 00:42: - [ ] Added back in
+            IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='one',session_name='2006-4-10_12-25-50'), # 2025-08-22 - Decided to discard because the positions are shifted between 'x' and 'lin_pos', and that manifests on the pf peaks. #TODO 2026-11-04 00:42: - [ ] Added back in
             IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='two',session_name='2006-4-09_16-40-54'),
-            # IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='two',session_name='2006-4-10_12-58-3'), # 2025-08-22 - Decided that this session is bad. The context decoder returns short for nearly all non-lap period pre-delta, and additionally there aren't many replays.
-            # IdentifyingContext(format_name='kdiba',animal='pin01',exper_name='one',session_name='11-02_19-28-0'), # 2024-10-04 - has long placefields outside of the possible bounds on the short track for some reason?!?! Has horrible noise.
+            IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='two',session_name='2006-4-10_12-58-3'), #TODO 2026-09-14 16:53: - [ ] Added back in
+            IdentifyingContext(format_name='kdiba',animal='pin01',exper_name='one',session_name='11-02_17-46-44'), #TODO 2026-09-14 16:53: - [ ] Added back in. #TODO 2026-11-20 16:37: - [ ] Was still missing
+            IdentifyingContext(format_name='kdiba',animal='pin01',exper_name='one',session_name='11-02_19-28-0'), #TODO 2026-09-14 16:53: - [ ] Added back in. #TODO 2026-11-20 16:40: - [ ] Was still active in bad_sessions (silently filtered out of good)
             IdentifyingContext(format_name='kdiba',animal='pin01',exper_name='one',session_name='11-03_12-3-25'),
-            # IdentifyingContext(format_name='kdiba',animal='pin01',exper_name='one',session_name='fet11-01_12-58-54'), # 2024-10-04 - very bad position tracking data (jumping around everywhere at high frequency)
+            IdentifyingContext(format_name='kdiba',animal='pin01',exper_name='one',session_name='fet11-01_12-58-54'), #TODO 2026-09-14 16:53: - [ ] Added back in
         ]
+
+
         return [v for v in good_sessions if (v not in bad_sessions)]
 
 
@@ -942,12 +974,64 @@ class UserAnnotationsManager(HDFMixin, AttrsBasedClassHelperMixin):
             
         
         """
+        # bad_session_contexts: List[IdentifyingContext] = [
+        #     IdentifyingContext(format_name='kdiba',animal='gor01',exper_name='one',session_name='2006-6-07_11-26-53'), # ONLY ONE SHORT LAP
+        #     IdentifyingContext(format_name='kdiba',animal='gor01',exper_name='two',session_name='2006-6-08_21-16-25'), # 2024-10-04 - has long placefields outside of the possible bounds on the short track for some reason?!?!
+        #     IdentifyingContext(format_name='kdiba',animal='gor01',exper_name='two',session_name='2006-6-09_22-24-40'), # 2024-10-04 - has long placefields outside of the possible bounds on the short track for some reason?!?!
+        #     IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='one',session_name='2006-4-10_12-25-50'), # 2025-08-22 - Decided to discard because the positions are shifted between 'x' and 'lin_pos', and that manifests on the pf peaks.
+        #     IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='two',session_name='2006-4-10_12-58-3'), # 2025-08-22 - Decided that this session is bad. The context decoder returns short for nearly all non-lap period pre-delta, and additionally there aren't many replays.
+        #     IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='one',session_name='2006-4-10_21-2-40'),
+        #     IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='one',session_name='2006-4-11_15-16-59'),
+        #     IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='one',session_name='2006-4-12_14-39-31'),
+        #     IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='one',session_name='2006-4-12_17-53-55'),
+        #     IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='one',session_name='2006-4-16_15-12-23'),
+        #     IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='two',session_name='2006-4-16_18-47-52'),
+        #     IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='one',session_name='2006-4-19_16-48-9'),
+        #     IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='one',session_name='2006-4-21_10-24-35'),
+        #     IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='one',session_name='2006-4-25_14-28-51'),
+        #     IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='one',session_name='2006-4-25_17-17-6'),
+        #     IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='one',session_name='2006-4-26_13-22-13'),
+        #     IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='one',session_name='2006-4-28_12-17-27'),
+        #     IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='one',session_name='2006-4-28_16-48-29'),
+        #     IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='one',session_name='2006-4-09_17-29-30'), #TODO 2025-07-16 17:36: - [ ] Failed Wave1 - FailedWave3 -- DO NOT USE
+        #     IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='two',session_name='2006-4-10_19-11-57'),
+        #     IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='two',session_name='2006-4-12_14-59-23'),
+        #     IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='two',session_name='2006-4-18_15-38-2'),
+        #     IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='two',session_name='2006-4-25_17-33-28'),
+        #     IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='two',session_name='2006-4-27_18-21-57'),
+        #     IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='two',session_name='2006-4-28_17-6-14'),
+        #     IdentifyingContext(format_name='kdiba',animal='pin01',exper_name='one',session_name='11-02_17-46-44'), # 2024-10-01 - bad laps, Bad Laps "3"/"4" - don't see lap 1/2
+        #     IdentifyingContext(format_name='kdiba',animal='pin01',exper_name='one',session_name='11-02_19-28-0'), # 2024-10-04 - has long placefields outside of the possible bounds on the short track for some reason?!?!
+        #     IdentifyingContext(format_name='kdiba',animal='pin01',exper_name='one',session_name='11-19_12-35-59'),
+        #     IdentifyingContext(format_name='kdiba',animal='pin01',exper_name='one',session_name='11-19_13-2-0'),
+        #     IdentifyingContext(format_name='kdiba',animal='pin01',exper_name='one',session_name='11-19_13-55-7'),
+        #     IdentifyingContext(format_name='kdiba',animal='pin01',exper_name='one',session_name='fet11-03_11-0-53'),
+        #     IdentifyingContext(format_name='kdiba',animal='pin01',exper_name='one',session_name='fet11-01_12-58-54'), # 2024-10-04 - very bad position tracking data (jumping around everywhere at high frequency)
+        #     IdentifyingContext(format_name='kdiba',animal='pin01',exper_name='one',session_name='redundant'),
+        #     IdentifyingContext(format_name='kdiba',animal='pin01',exper_name='one',session_name='showclus'),
+        #     IdentifyingContext(format_name='kdiba',animal='pin01',exper_name='one',session_name='sleep'),
+        #     IdentifyingContext(format_name='kdiba',animal='pin01',exper_name='one',session_name='tmaze')
+        # ]
+
+
+        # ==================================================================================================================================================================================================================================================================================== #
+        # TODO 2026-09-14 16:52: - [ ] Removed a few sessions previously marked bad                                                                                                                                                                                                            #
+        # ==================================================================================================================================================================================================================================================================================== #
+        # prev_bad_now_included_session_contexts = ['2006-6-08_21-16-25', '2006-6-09_22-24-40', '2006-4-10_12-58-3', 'fet11-01_12-58-54', '11-02_17-46-44']
+        # prev_bad_now_included_session_contexts = [
+        #     IdentifyingContext(format_name='kdiba',animal='gor01',exper_name='two',session_name='2006-6-08_21-16-25'), # 2024-10-04 - has long placefields outside of the possible bounds on the short track for some reason?!?!
+        #     IdentifyingContext(format_name='kdiba',animal='gor01',exper_name='two',session_name='2006-6-09_22-24-40'), # 2024-10-04 - has long placefields outside of the possible bounds on the short track for some reason?!?!
+        #     IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='two',session_name='2006-4-10_12-58-3'), # 2025-08-22 - Decided that this session is bad. The context decoder returns short for nearly all non-lap period pre-delta, and additionally there aren't many replays.
+        #     IdentifyingContext(format_name='kdiba',animal='pin01',exper_name='one',session_name='fet11-01_12-58-54'),
+        #     IdentifyingContext(format_name='kdiba',animal='pin01',exper_name='one',session_name='11-02_17-46-44'), # 2024-10-01 - bad laps, Bad Laps "3"/"4" - don't see lap 1/2
+        # ]
+
         bad_session_contexts: List[IdentifyingContext] = [
             IdentifyingContext(format_name='kdiba',animal='gor01',exper_name='one',session_name='2006-6-07_11-26-53'), # ONLY ONE SHORT LAP
-            IdentifyingContext(format_name='kdiba',animal='gor01',exper_name='two',session_name='2006-6-08_21-16-25'), # 2024-10-04 - has long placefields outside of the possible bounds on the short track for some reason?!?!
-            IdentifyingContext(format_name='kdiba',animal='gor01',exper_name='two',session_name='2006-6-09_22-24-40'), # 2024-10-04 - has long placefields outside of the possible bounds on the short track for some reason?!?!
-            IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='one',session_name='2006-4-10_12-25-50'), # 2025-08-22 - Decided to discard because the positions are shifted between 'x' and 'lin_pos', and that manifests on the pf peaks.
-            IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='two',session_name='2006-4-10_12-58-3'), # 2025-08-22 - Decided that this session is bad. The context decoder returns short for nearly all non-lap period pre-delta, and additionally there aren't many replays.
+            # IdentifyingContext(format_name='kdiba',animal='gor01',exper_name='two',session_name='2006-6-08_21-16-25'), #TODO 2026-09-14 16:53: - [ ] Added back in
+            # IdentifyingContext(format_name='kdiba',animal='gor01',exper_name='two',session_name='2006-6-09_22-24-40'), #TODO 2026-09-14 16:53: - [ ] Added back in
+            # IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='one',session_name='2006-4-10_12-25-50'), # 2025-08-22 - Decided to discard because the positions are shifted between 'x' and 'lin_pos', and that manifests on the pf peaks. #TODO 2026-11-04 00:42: - [ ] Added back in
+            # IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='two',session_name='2006-4-10_12-58-3'), #TODO 2026-09-14 16:53: - [ ] Added back in
             IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='one',session_name='2006-4-10_21-2-40'),
             IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='one',session_name='2006-4-11_15-16-59'),
             IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='one',session_name='2006-4-12_14-39-31'),
@@ -961,20 +1045,20 @@ class UserAnnotationsManager(HDFMixin, AttrsBasedClassHelperMixin):
             IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='one',session_name='2006-4-26_13-22-13'),
             IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='one',session_name='2006-4-28_12-17-27'),
             IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='one',session_name='2006-4-28_16-48-29'),
-            IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='one',session_name='2006-4-09_17-29-30'), #TODO 2025-07-16 17:36: - [ ] Failed Wave1 - FailedWave3 -- DO NOT USE
+            # IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='one',session_name='2006-4-09_17-29-30'), #TODO 2025-07-16 17:36: - [ ] Failed Wave1 - FailedWave3 -- DO NOT USE #TODO 2026-11-04 00:42: - [ ] Added back in
             IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='two',session_name='2006-4-10_19-11-57'),
             IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='two',session_name='2006-4-12_14-59-23'),
             IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='two',session_name='2006-4-18_15-38-2'),
             IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='two',session_name='2006-4-25_17-33-28'),
             IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='two',session_name='2006-4-27_18-21-57'),
             IdentifyingContext(format_name='kdiba',animal='vvp01',exper_name='two',session_name='2006-4-28_17-6-14'),
-            IdentifyingContext(format_name='kdiba',animal='pin01',exper_name='one',session_name='11-02_17-46-44'), # 2024-10-01 - bad laps, Bad Laps "3"/"4" - don't see lap 1/2
-            IdentifyingContext(format_name='kdiba',animal='pin01',exper_name='one',session_name='11-02_19-28-0'), # 2024-10-04 - has long placefields outside of the possible bounds on the short track for some reason?!?!
+            # IdentifyingContext(format_name='kdiba',animal='pin01',exper_name='one',session_name='11-02_17-46-44'), #TODO 2026-09-14 16:53: - [ ] Added back in
+            # IdentifyingContext(format_name='kdiba',animal='pin01',exper_name='one',session_name='11-02_19-28-0'), # 2024-10-04 - has long placefields outside of the possible bounds on the short track for some reason?!?! #TODO 2026-11-20 16:40: - [ ] Added back in (was still active in bad despite being listed in good)
             IdentifyingContext(format_name='kdiba',animal='pin01',exper_name='one',session_name='11-19_12-35-59'),
             IdentifyingContext(format_name='kdiba',animal='pin01',exper_name='one',session_name='11-19_13-2-0'),
             IdentifyingContext(format_name='kdiba',animal='pin01',exper_name='one',session_name='11-19_13-55-7'),
             IdentifyingContext(format_name='kdiba',animal='pin01',exper_name='one',session_name='fet11-03_11-0-53'),
-            IdentifyingContext(format_name='kdiba',animal='pin01',exper_name='one',session_name='fet11-01_12-58-54'), # 2024-10-04 - very bad position tracking data (jumping around everywhere at high frequency)
+            # IdentifyingContext(format_name='kdiba',animal='pin01',exper_name='one',session_name='fet11-01_12-58-54'), #TODO 2026-09-14 16:53: - [ ] Added back in
             IdentifyingContext(format_name='kdiba',animal='pin01',exper_name='one',session_name='redundant'),
             IdentifyingContext(format_name='kdiba',animal='pin01',exper_name='one',session_name='showclus'),
             IdentifyingContext(format_name='kdiba',animal='pin01',exper_name='one',session_name='sleep'),
@@ -1169,7 +1253,7 @@ class UserAnnotationsManager(HDFMixin, AttrsBasedClassHelperMixin):
     # Helper/Utility Functions                                                                                             #
     # ==================================================================================================================== #
         
-    @function_attributes(short_name=None, tags=['utility', 'importer', 'batch', 'matlab_mat_file', 'multi-session', 'grid_bin_bounds'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2024-04-10 07:41', related_items=[])
+    # @function_attributes(short_name=None, tags=['utility', 'importer', 'batch', 'matlab_mat_file', 'multi-session', 'grid_bin_bounds'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2024-04-10 07:41', related_items=[])
     @classmethod
     def batch_build_user_annotation_grid_bin_bounds_from_exported_position_info_mat_files(cls, search_parent_path: Path, platform_side_length: float = 22.0, print_user_annotations_lines_to_add:bool=True, debug_print=False):
         """ finds all *.position_info.mat files recurrsively in the search_parent_path, then try to load them and parse their parent directory as a session to build an IdentifyingContext that can be used as a key in UserAnnotations.
@@ -1331,4 +1415,88 @@ class UserAnnotationsManager(HDFMixin, AttrsBasedClassHelperMixin):
 
     #     return from_mat_lims_grid_bin_bounds
 
+    # @function_attributes(short_name=None, tags=['figure-5', 'track', 'track-bounds', 'grid-bin-bounds'], input_requires=[], output_provides=[], uses=[], used_by=['pyphoplacecellanalysis.SpecificResults.PhoDiba2023Paper.Figure5'], creation_date='2026-12-04 03:49', related_items=[])
+    @classmethod
+    def build_session_track_bounds_and_xbin_centers(cls, loaded_configs: Dict[Any, Dict], xbin_centers_by_session: Optional[Dict[str, np.ndarray]] = None, fig5_occupancy_df: Optional[pd.DataFrame] = None, platform_side_length: float = 22.0) -> pd.DataFrame: # Tuple[pd.DataFrame, Dict[str, np.ndarray]]:
+        """Build per-session endcap/platform bounds + decoder xbin_centers (cm) from position_info mat configs.
 
+        Used in: pyphoplacecellanalysis.SpecificResults.PhoDiba2023Paper.Figure5
+
+        Returns:
+            (session_track_bounds_df, session_xbin_centers)
+
+        Usage:
+
+            from neuropy.core.user_annotations import UserAnnotationsManager
+
+            ## Get track bounds
+            _out_user_annotations_add_code_lines, loaded_configs = UserAnnotationsManager.batch_build_user_annotation_grid_bin_bounds_from_exported_position_info_mat_files(search_parent_path=Path(r'W:\\Data\\Kdiba'), print_user_annotations_lines_to_add=False, debug_print=False)
+            # OUTPUTS: loaded_configs
+            ## INPUTS: loaded_configs; optional `_xbin_centers_by_session` / `_fig5_occ_df`
+            # session_track_bounds_df, session_xbin_centers = UserAnnotationsManager.build_session_track_bounds_and_xbin_centers(
+            session_track_bounds_df = UserAnnotationsManager.build_session_track_bounds_and_xbin_centers(
+                loaded_configs=loaded_configs,
+                # xbin_centers_by_session=globals().get('_xbin_centers_by_session'),
+                # fig5_occupancy_df=globals().get('_fig5_occ_df'),
+            )
+            ## OUTPUTS: session_track_bounds_df, session_xbin_centers
+            session_track_bounds_df
+
+        """
+        from pyphoplacecellanalysis.Pho2D.track_shape_drawing import NotableTrackPositions
+
+        ## 1) Build a tidy table of endcap / track bounds (cm = lin_pos space)
+        rows = []
+        for path, cfg in loaded_configs.items():
+            sess = cfg['session_context'].get_description(separator='_')
+            limits = cfg['loaded_track_limits']
+            long_xlim = np.asarray(limits['long_xlim'], dtype=float)
+            short_xlim = np.asarray(limits['short_xlim'], dtype=float)
+
+            (long_notable_x, short_notable_x), _ = NotableTrackPositions.init_x_and_y_notable_positions(
+                long_xlim=long_xlim, long_ylim=limits['long_ylim'],
+                short_xlim=short_xlim, short_ylim=limits['short_ylim'],
+                platform_side_length=platform_side_length,
+            )
+            # long_notable_x = (outer_L, inner_L, inner_R, outer_R)
+            rows.append({
+                'session': sess,
+                'path': str(path),
+                'long_outer_L': float(long_notable_x.left_platform_outer),
+                'long_inner_L': float(long_notable_x.left_platform_inner),   # == long_xlim[0]
+                'long_inner_R': float(long_notable_x.right_platform_inner),  # == long_xlim[1]
+                'long_outer_R': float(long_notable_x.right_platform_outer),
+                'short_outer_L': float(short_notable_x.left_platform_outer),
+                'short_inner_L': float(short_notable_x.left_platform_inner),
+                'short_inner_R': float(short_notable_x.right_platform_inner),
+                'short_outer_R': float(short_notable_x.right_platform_outer),
+                'loaded_track_limits': deepcopy(limits),
+                'long_notable_x': tuple(long_notable_x),
+                'short_notable_x': tuple(short_notable_x),
+                'new_cm_grid_bin_bounds': cfg.get('new_cm_grid_bin_bounds'),
+            })
+        ## END for path, cfg in loaded_configs.items()...
+
+        session_track_bounds_df = pd.DataFrame(rows).sort_values('session').reset_index(drop=True)
+
+        # ## 2) Per-session decoder xbin_centers (cm) — same keys as session_track_bounds_df['session']
+        # _src_xbin_centers_by_session = dict(xbin_centers_by_session or {})
+        # if len(_src_xbin_centers_by_session) == 0:
+        #     if (fig5_occupancy_df is not None) and (len(fig5_occupancy_df) > 0) and ('xbin_center' in fig5_occupancy_df.columns):
+        #         _src_xbin_centers_by_session = Figure5.xbin_centers_by_session_from_occupancy_df(fig5_occupancy_df)
+        # ## END if len(_src_xbin_centers_by_session) == 0...
+
+        # session_xbin_centers: Dict[str, np.ndarray] = {}
+        # for sess in session_track_bounds_df['session'].tolist():
+        #     centers = _src_xbin_centers_by_session.get(sess)
+        #     if centers is None:
+        #         print(f'WARN: no xbin_centers for session "{sess}"')
+        #         continue
+        #     session_xbin_centers[sess] = np.asarray(centers, dtype=float)
+        # ## END for sess in session_track_bounds_df['session'].tolist()...
+
+        # session_track_bounds_df['xbin_centers'] = session_track_bounds_df['session'].map(session_xbin_centers)
+        # print(f'session_xbin_centers: {len(session_xbin_centers)}/{len(session_track_bounds_df)} sessions')
+        # return session_track_bounds_df, session_xbin_centers
+
+        return session_track_bounds_df
