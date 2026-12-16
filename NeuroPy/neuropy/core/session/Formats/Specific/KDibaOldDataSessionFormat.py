@@ -4,7 +4,6 @@ import pandas as pd
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 from pathlib import Path
-from neuropy.analyses.placefields import PlacefieldComputationParameters
 from neuropy.core.epoch import NamedTimerange
 from neuropy.core.session.Formats.BaseDataSessionFormats import DataSessionFormatBaseRegisteredClass, find_local_session_paths
 from neuropy.core.session.KnownDataSessionTypeProperties import KnownDataSessionTypeProperties
@@ -14,11 +13,8 @@ from neuropy.core.session.Formats.SessionSpecifications import SessionFolderSpec
 # For specific load functions:
 from neuropy.core import DataWriter, NeuronType, Neurons, BinnedSpiketrain, Mua, ProbeGroup, Position, Epoch, Signal, Laps, FlattenedSpiketrains
 from neuropy.core.laps import LapsAccessor
-from neuropy.utils.load_exported import import_mat_file
 from neuropy.utils.mixins.print_helpers import ProgressMessagePrinter, SimplePrintable, OrderedMeta
 
-from neuropy.analyses.laps import estimate_session_laps, build_lap_computation_epochs # for estimation_session_laps
-from neuropy.utils.efficient_interval_search import get_non_overlapping_epochs, drop_overlapping # Used for adding laps in KDiba mode
 from neuropy.utils.dynamic_container import DynamicContainer
 from neuropy.utils.result_context import IdentifyingContext
 from neuropy.core.user_annotations import UserAnnotationsManager
@@ -136,12 +132,21 @@ class KDibaOldDataSessionFormatRegisteredClass(DataSessionFormatBaseRegisteredCl
          
         #TODO 2025-09-20 19:26: - [ ] Is this redudndant with preprocessing parameters?
         """
-        return IdentifyingContext.matching({ #  Dict[IdentifyingContext, HardcodedProcessingParameters] 
+        the_dict: Dict[IdentifyingContext, HardcodedProcessingParameters] = { #  
             ## Fallback defaults:
             IdentifyingContext(format_name= 'kdiba'): HardcodedProcessingParameters(decoder_building_session_names=['maze1', 'maze2', 'maze'],
                 global_session_name='maze',
             ),									
-        }, criteria=session_context.get_subset(subset_includelist=session_context._get_session_context_keys()).to_dict())
+        }
+
+        best_match = IdentifyingContext.matching(the_dict, criteria=session_context.get_subset(subset_includelist=cls._session_basepath_to_context_parsing_keys).to_dict())
+        if len(list(best_match.values())) > 0:
+            return list(best_match.values())[0] ## return the first match
+        else:
+            # Try more relaxed approach the best match (format-only fallback keys lack animal/exper/session)
+            best_match, max_num_matching_context_attributes = IdentifyingContext.find_best_matching_context(session_context.get_subset(subset_includelist=cls._session_basepath_to_context_parsing_keys), context_iterable=the_dict)
+            best_match_value = the_dict[best_match] ## the value of the best match
+            return best_match_value
 
 
     @classmethod
@@ -298,6 +303,8 @@ class KDibaOldDataSessionFormatRegisteredClass(DataSessionFormatBaseRegisteredCl
         Calls `build_lap_computation_epochs(...)`
 
         """
+        from neuropy.analyses.laps import build_lap_computation_epochs
+
         active_session_computation_configs = DataSessionFormatBaseRegisteredClass.build_default_computation_configs(sess, **kwargs)
         
         # Need one computation config for each lap (even/odd)
@@ -621,21 +628,23 @@ class KDibaOldDataSessionFormatRegisteredClass(DataSessionFormatBaseRegisteredCl
             for an_experiment_name in an_experiment_names_list:
                 local_session_parent_context = local_session_root_parent_context.adding_context(collision_prefix='animal', animal=animal_name, exper_name=an_experiment_name)
                 local_session_parent_path = local_session_root_parent_path.joinpath(local_session_parent_context.animal, local_session_parent_context.exper_name)
-                local_session_paths_list, local_session_names_list =  find_local_session_paths(local_session_parent_path, exclude_list=exclude_list, debug_print=debug_print)
+                if local_session_parent_path.exists():
+                    local_session_paths_list, local_session_names_list =  find_local_session_paths(local_session_parent_path, exclude_list=exclude_list, debug_print=debug_print)
 
-                if debug_print:
-                    print(f'local_session_paths_list: {local_session_paths_list}')
-                    print(f'local_session_names_list: {local_session_names_list}')
+                    if debug_print:
+                        print(f'local_session_paths_list: {local_session_paths_list}')
+                        print(f'local_session_names_list: {local_session_names_list}')
 
-                ## Build session contexts list:
-                local_session_contexts_list = [local_session_parent_context.adding_context(collision_prefix='sess', session_name=a_name) for a_name in local_session_names_list] # [IdentifyingContext<('kdiba', 'gor01', 'one', '2006-6-07_11-26-53')>, ..., IdentifyingContext<('kdiba', 'gor01', 'one', '2006-6-13_14-42-6')>]
+                    if (local_session_names_list is not None):
+                        ## Build session contexts list:
+                        local_session_contexts_list = [local_session_parent_context.adding_context(collision_prefix='sess', session_name=a_name) for a_name in local_session_names_list] # [IdentifyingContext<('kdiba', 'gor01', 'one', '2006-6-07_11-26-53')>, ..., IdentifyingContext<('kdiba', 'gor01', 'one', '2006-6-13_14-42-6')>]
 
-                # {a_ctx:a_path for a_ctx, a_path in zip(local_session_contexts_list, local_session_paths_list if a_ctx)}
-                output_session_basedir_dict.update(dict(zip(local_session_contexts_list, local_session_paths_list)))
+                        # {a_ctx:a_path for a_ctx, a_path in zip(local_session_contexts_list, local_session_paths_list if a_ctx)}
+                        output_session_basedir_dict.update(dict(zip(local_session_contexts_list, local_session_paths_list)))
 
-                # ## Initialize `session_batch_status` with the NOT_STARTED status if it doesn't already have a different status
-                # for curr_session_basedir, curr_session_context in zip(local_session_paths_list, local_session_contexts_list):
-                # 	# basedir might be different (e.g. on different platforms), but context should be the same
+                    # ## Initialize `session_batch_status` with the NOT_STARTED status if it doesn't already have a different status
+                    # for curr_session_basedir, curr_session_context in zip(local_session_paths_list, local_session_contexts_list):
+                    # 	# basedir might be different (e.g. on different platforms), but context should be the same
                     
 
         ## end for
@@ -1017,6 +1026,8 @@ class KDibaOldDataSessionFormatRegisteredClass(DataSessionFormatBaseRegisteredCl
         """ Loads the *.epochs_info.mat & *.position_info.mat files that are exported by Pho Hale's 2021-11-28 Matlab script
             Adds the Epoch and Position information to the session, and returns the updated Session object
         """
+        from neuropy.utils.load_exported import import_mat_file
+
         # Loads a IIdata.mat file that contains position and epoch information for the session
                 
         # parent_dir = Path(basepath).parent() # the directory above the individual session folder
@@ -1096,6 +1107,8 @@ class KDibaOldDataSessionFormatRegisteredClass(DataSessionFormatBaseRegisteredCl
     @classmethod
     def _default_kdiba_pho_exported_spikeII_load_mat(cls, sess, timestamp_scale_factor=1):
         """ loads the spikes from the .mat exported by the script: `IIDataMat_Export_ToPython_2022_08_01.m` """
+        from neuropy.utils.load_exported import import_mat_file
+
         spike_mat_file = Path(sess.basepath).joinpath('{}.spikes.mat'.format(sess.session_name))
         if not spike_mat_file.is_file():
             print('ERROR: file {} does not exist!'.format(spike_mat_file))
@@ -1137,6 +1150,8 @@ class KDibaOldDataSessionFormatRegisteredClass(DataSessionFormatBaseRegisteredCl
             sess, laps_df = __default_kdiba_spikeII_load_laps_vars(sess, time_variable_name=time_variable_name)
             laps_df
         """
+        from neuropy.utils.load_exported import import_mat_file
+
         ## Get laps in/out
         override_laps_df: Optional[pd.DataFrame] = UserAnnotationsManager.get_hardcoded_laps_override_dict().get(session.get_context(), None)
         if override_laps_df is not None:
@@ -1192,6 +1207,8 @@ class KDibaOldDataSessionFormatRegisteredClass(DataSessionFormatBaseRegisteredCl
             2023-04-26 - Added: ('file_version'), Removed: ('replay_epoch_ids', 'epoch_rel_replay_ids', 'replay_start_stop_rel_sec')
                 Translates to removing: ('epoch_id','rel_id') from replay dataframe
         """
+        from neuropy.utils.load_exported import import_mat_file
+
         ## Get Replay Events
         session_replay_mat_file_path = Path(session.basepath).joinpath('{}.replay_info.mat'.format(session.name))
         replay_mat_file = import_mat_file(mat_import_file=session_replay_mat_file_path)
@@ -1227,6 +1244,8 @@ class KDibaOldDataSessionFormatRegisteredClass(DataSessionFormatBaseRegisteredCl
 
     @classmethod
     def _default_kdiba_spikeII_load_mat(cls, sess, timestamp_scale_factor=(1/1E4)):
+        from neuropy.utils.load_exported import import_mat_file
+
         spike_mat_file = Path(sess.basepath).joinpath('{}.spikeII.mat'.format(sess.session_name))
         if not spike_mat_file.is_file():
             print('ERROR: file {} does not exist!'.format(spike_mat_file))
@@ -1405,6 +1424,8 @@ class KDibaOldDataSessionFormatRegisteredClass(DataSessionFormatBaseRegisteredCl
     @classmethod
     def _default_kdiba_RippleDatabase_load_mat(cls, session):
         """ UNUSED """
+        from neuropy.utils.load_exported import import_mat_file
+
         ## Get laps in/out
         session_ripple_mat_file_path = Path(session.basepath).joinpath('{}.RippleDatabase.mat'.format(session.name))
         ripple_mat_file = import_mat_file(mat_import_file=session_ripple_mat_file_path)

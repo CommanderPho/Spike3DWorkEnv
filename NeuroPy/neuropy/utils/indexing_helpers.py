@@ -1,5 +1,6 @@
 from copy import deepcopy
 from typing import Union, Tuple, List, Dict, Set, Any, Optional, OrderedDict  # for OrderedMeta
+import inspect
 import nptyping as ND
 from nptyping import NDArray
 from contextlib import contextmanager, ContextDecorator
@@ -559,7 +560,11 @@ def paired_incremental_sorting(neuron_IDs_lists, sortable_values_lists):
         # novel_sorted_neuron_ids = [aclu for aclu in a_sortable_neuron_id_dict.keys() if aclu not in union_accumulator] # doesn't sort them, passes them unsorted as-is
         novel_sorted_neuron_id_dicts = {aclu:sort_v for aclu, sort_v in a_sortable_neuron_id_dict.items() if aclu not in union_accumulator} # subset based on value not being in union_accumulator
         # Sort them now as needed:
-        novel_sorted_neuron_id_dicts = dict(sorted(novel_sorted_neuron_id_dicts.items(), key=lambda item: item[1]))
+        try:
+            novel_sorted_neuron_id_dicts = dict(sorted(novel_sorted_neuron_id_dicts.items(), key=lambda item: item[1]))
+        except (ValueError, TypeError):
+            ## Same ambiguity as paired_individual_sorting with 2D CoM / pseudo-2D keys
+            novel_sorted_neuron_id_dicts = dict(sorted(novel_sorted_neuron_id_dicts.items(), key=lambda item: tuple(np.asarray(item[1], dtype=float).ravel())))
         # Convert them into a list as expected now that they're sorted based on values:
         novel_sorted_neuron_ids	= list(novel_sorted_neuron_id_dicts.keys())
         curr_sorted_list = np.array([*prev_sorted_neuron_ids, *novel_sorted_neuron_ids])
@@ -856,6 +861,45 @@ def flatten_dict(d: Dict, parent_key='', sep='/') -> Dict:
     return items
 
 
+def dict_with_renamed_keys(a_dict: Dict, rename_key_mapping: Dict) -> Dict:
+    """Return a shallow copy of ``a_dict`` with selected keys renamed.
+
+    Keys not present in ``rename_key_mapping`` are copied unchanged. Values are
+    not copied again (same object references as in ``a_dict``). If two source keys
+    map to the same new name, the later entry in ``a_dict.items()`` wins.
+
+    Parameters
+    ----------
+    a_dict : dict
+        Source mapping.
+    rename_key_mapping : dict
+        Old key to new key. Unlisted keys are kept as-is.
+
+    Returns
+    -------
+    dict
+        New dict with renamed keys.
+
+    Usage
+    -----
+    from neuropy.utils.indexing_helpers import dict_with_renamed_keys
+
+    pre_predicate_df_dict = dict_with_renamed_keys(df_filter.pre_predicate_df_dict, rename_key_mapping={'filtered_all_sessions_ripple_df': 'all_sessions_ripple_df',
+                'filtered_all_sessions_ripple_time_bin_df': 'all_sessions_ripple_time_bin_df',
+                'filtered_all_sessions_laps_df': 'all_sessions_laps_df',
+                'filtered_all_sessions_laps_time_bin_df': 'all_sessions_laps_time_bin_df'},
+            )
+
+    """
+    return {rename_key_mapping.get(k, k): v for k, v in a_dict.items()}
+
+
+
+
+
+
+
+
 # Benedict Helpers ___________________________________________________________________________________________________ #
 def get_values_from_keypaths(data, keypaths):
     """ used with benedict-dicts to get nested values from a flat list of keypaths """
@@ -886,6 +930,53 @@ def update_nested_dict(data, updates):
         set_value_by_keypath(data, keypath, value)
         
             
+def transpose_nested_dict(a_dict: Dict[Any, Dict]) -> Dict[Any, Dict]:
+    """ For a nested dict, inverts the two outermost keys
+
+    Usage:
+        from neuropy.utils.indexing_helpers import transpose_nested_dict
+    
+    Example:
+        from neuropy.utils.indexing_helpers import transpose_nested_dict
+        test_dict = {'a': {'v0': 1337, 'v1': 1338},
+                    'b': {'v0': 1437, 'v1': 1438},
+                    'c': {'v0': 1537, 'v1': 1538}}
+
+        final_flipped_dict = transpose_nested_dict(test_dict)
+        final_flipped_dict
+            {'v0': {'a': 1337, 'b': 1437, 'c': 1537},
+            'v1': {'a': 1338, 'b': 1438, 'c': 1538}}
+ 
+    Advanced Example:
+        from neuropy.utils.indexing_helpers import transpose_nested_dict
+    
+        hist_animal_split_samples_df_dict: Dict[SeriesLetter, Dict[AnimalName, pd.DataFrame]] = {a_letter:a_df.pho.partition_df_dict('animal') for a_letter, a_df in hist_samples_df_dict.items()}
+        hist_animal_split_samples_df_dict
+
+        final_flipped_dict = transpose_nested_dict(hist_animal_split_samples_df_dict)
+        ## OUTPUT has the outer-two indicies swapped:
+        final_flipped_dict: Dict[AnimalName, Dict[SeriesLetter, pd.DataFrame]]
+        final_flipped_dict
+    
+    
+    """
+    inner_dict_keys = []
+    final_flipped_dict = {}
+    for outer_key, inner_dict in a_dict.items():
+        for inner_key, inner_value in inner_dict.items():
+            if inner_key not in inner_dict_keys:
+                inner_dict_keys.append(inner_key)
+                final_flipped_dict[inner_key] = {} ## create the inner-dict entry
+            ## either way, append the out-dict entry
+            if outer_key in final_flipped_dict[inner_key]:
+                raise ValueError(f'Error: final_flipped_dict[inner_key={inner_key}][outer_key={outer_key}] already exists!')
+            final_flipped_dict[inner_key][outer_key] = inner_value
+        # END for inner_ke..
+    ## END for outer_ke...
+    
+    return final_flipped_dict
+
+
 
 # ==================================================================================================================== #
 #region PandasDataFrameHelpers                                                                                               #
@@ -1274,6 +1365,81 @@ class PandasHelpers:
             out_concat_df = None # empty df would be better
         return out_concat_df
 
+
+    @classmethod
+    def safe_merge(cls, left: Union[pd.DataFrame, pd.Series], right: Union[pd.DataFrame, pd.Series], how: str = 'inner',
+                   on=None, left_on=None, right_on=None, left_index: bool = False, right_index: bool = False,
+                   sort: bool = False, suffixes=('_x', '_y'), copy: bool = True, indicator: Union[bool, str] = False, validate: Optional[str] = None, **kwargs) -> pd.DataFrame:
+        """ Drop-in replacement for :func:`pandas.merge` / :meth:`pandas.DataFrame.merge` that restores ``DataFrame.attrs``.
+
+        pandas ``merge`` constructs a new frame and drops ``attrs``. This wrapper forwards every ``pd.merge``
+        argument unchanged (same names, defaults, positional order, and errors), then sets:
+
+            result.attrs = {**right.attrs, **left.attrs}
+
+        so left-frame metadata wins on key collisions and right-only keys are filled in. Source objects are not mutated.
+
+        Parameters
+        ----------
+        left : DataFrame or named Series
+            Left operand (same as ``pd.merge``).
+        right : DataFrame or named Series
+            Right operand (same as ``pd.merge``). A named Series is treated as a one-column DataFrame.
+        how : {'left', 'right', 'outer', 'inner', 'cross'}, default 'inner'
+            Type of merge to be performed. Same as ``pd.merge``.
+        on : label or list, optional
+            Column or index level names to join on. Must exist in both. If None and not merging on
+            indexes, defaults to the intersection of columns.
+        left_on, right_on : label or list or array-like, optional
+            Join keys in the left / right operand. Arrays of the operand length are treated as columns.
+        left_index, right_index : bool, default False
+            Use the left / right index as join key(s).
+        sort : bool, default False
+            Sort join keys lexicographically. False preserves left-key order for inner/left joins.
+        suffixes : tuple of (str, str), default ('_x', '_y')
+            Suffixes for overlapping column names.
+        copy : bool, default True
+            Copy data from inputs. Forwarded only when this pandas version's ``pd.merge`` accepts ``copy``.
+        indicator : bool or str, default False
+            Add a ``_merge`` column (or the given name) with merge source: 'left_only', 'right_only', 'both'.
+        validate : str, optional
+            Check merge keys uniqueness: 'one_to_one', 'one_to_many', 'many_to_one', 'many_to_many'.
+        **kwargs
+            Any additional ``pd.merge`` keyword added in a newer pandas. Unknown names raise ``TypeError``
+            from pandas, matching ``pd.merge``.
+
+        Returns
+        -------
+        DataFrame
+            Merge result with preserved ``attrs``.
+
+        Usage
+        -----
+            from neuropy.utils.indexing_helpers import PandasHelpers
+
+            out_df = PandasHelpers.safe_merge(left, right, how='left', on=['session_name', 'label'])
+            out_df = PandasHelpers.safe_merge(left, right, 'left', 'key')  # same positional args as pd.merge
+            out_df = left.neuropy.safe_merge(right, how='left', on='key')  # DataFrame.merge-style
+        """
+        call_kwargs: Dict[str, Any] = dict(how=how, on=on, left_on=left_on, right_on=right_on, left_index=left_index, right_index=right_index, sort=sort, suffixes=suffixes, copy=copy, indicator=indicator, validate=validate)
+        call_kwargs.update(kwargs)
+        pd_merge_param_names = set(inspect.signature(pd.merge).parameters.keys())
+        mirrored_default_names = {'how', 'on', 'left_on', 'right_on', 'left_index', 'right_index', 'sort', 'suffixes', 'copy', 'indicator', 'validate'}
+        forwarded_kwargs: Dict[str, Any] = {}
+        for a_name, a_value in call_kwargs.items():
+            if (a_name in pd_merge_param_names) or (a_name not in mirrored_default_names):
+                forwarded_kwargs[a_name] = a_value
+        ## END for a_name, a_value in call_kwargs.items()...
+
+        left_attrs = deepcopy(dict(getattr(left, 'attrs', None) or {}))
+        right_attrs = deepcopy(dict(getattr(right, 'attrs', None) or {}))
+        incoming_attrs = deepcopy(right_attrs)
+        incoming_attrs.update(left_attrs)  # left wins on key collision
+        out_df: pd.DataFrame = pd.merge(left, right, **forwarded_kwargs)
+        out_df.attrs = incoming_attrs
+        return out_df
+
+
     @classmethod
     def convert_dataframe_columns_to_datatype_if_possible(cls, df: pd.DataFrame, datatype_str_column_names_list_dict, debug_print=False):
         """ If the columns specified in datatype_str_column_names_list_dict exist in the dataframe df, their type is changed to the key of the dict. See usage example below:
@@ -1326,7 +1492,7 @@ class PandasHelpers:
         subset_neurons_properties_df = lookup_properties_map_df[missing_spikes_df_columns] # get the subset dataframe with only the requested columns
         ## Merge the result:
         # df = pd.merge(subset_neurons_properties_df, df, on=join_column_name, how='outer', suffixes=('_neurons_properties', '_spikes_df'))
-        return pd.merge(df, subset_neurons_properties_df, on=join_column_name, how='left', suffixes=('_neurons_properties', '_spikes_df'), copy=False) # avoids copying if possible
+        return cls.safe_merge(df, subset_neurons_properties_df, on=join_column_name, how='left', suffixes=('_neurons_properties', '_spikes_df'), copy=False) # avoids copying if possible
 
     @classmethod
     def adding_additional_df_columns(cls, original_df: pd.DataFrame, additional_cols_df: pd.DataFrame) -> pd.DataFrame:
@@ -1526,6 +1692,17 @@ class NeuroPyDataframeAccessor:
         """ verify there is a column that identifies the spike's neuron, the type of cell of this neuron ('neuron_type'), and the timestamp at which each spike occured ('t'||'t_rel_seconds') """
         if not isinstance(obj, pd.DataFrame):
             raise ValueError(f"object must be a pandas Dataframe but is of type: {type(obj)}!\nobj: {obj}")
+
+
+    def safe_merge(self, right: Union[pd.DataFrame, pd.Series], how: str = 'inner',
+                   on=None, left_on=None, right_on=None, left_index: bool = False, right_index: bool = False,
+                   sort: bool = False, suffixes=('_x', '_y'), copy: bool = True, indicator: Union[bool, str] = False, validate: Optional[str] = None, **kwargs) -> pd.DataFrame:
+        """ Drop-in replacement for :meth:`pandas.DataFrame.merge` that preserves ``DataFrame.attrs``.
+
+        Same arguments and defaults as ``DataFrame.merge`` / ``pd.merge`` (minus ``left``, which is this frame).
+        See ``PandasHelpers.safe_merge`` for full parameter docs.
+        """
+        return PandasHelpers.safe_merge(self._df, right, how=how, on=on, left_on=left_on, right_on=right_on, left_index=left_index, right_index=right_index, sort=sort, suffixes=suffixes, copy=copy, indicator=indicator, validate=validate, **kwargs)
 
 
     def get_column_unique_values_dict(self, columns_include_subset: Optional[List[str]]=None) -> Dict[str, List]:
