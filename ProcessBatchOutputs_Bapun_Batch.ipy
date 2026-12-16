@@ -1,0 +1,707 @@
+# %%
+# Bapun-only batch driver (`format_name='bapun'`). Same CLI / chained-submit UX as ProcessBatchOutputs_qclus1246789_Only.ipy.
+# Do not mix KDIBA IdentifyingContext entries — ConcreteSessionFolder / basedirs require a single format_name per run.
+#
+# CALL EXAMPLES:
+#   ipython ProcessBatchOutputs_Bapun_Batch.ipy -- --date 2026-11-27 --computer GL --tbin 0.050 --phases 12
+#   ipython ProcessBatchOutputs_Bapun_Batch.ipy -- --date 2026-11-27 --computer GL --tbin 0.050 --phases 123
+#   ipython ProcessBatchOutputs_Bapun_Batch.ipy -- --date 2026-11-27 --computer GL --only export_bapun_train_test
+#   ipython ProcessBatchOutputs_Bapun_Batch.ipy -- --date 2026-11-27 --computer GL --tbin 0.050 --status
+#   ipython ProcessBatchOutputs_Bapun_Batch.ipy -- --date 2026-11-27 --computer Lab --phases 12
+#
+import os
+import sys
+import platform
+import time
+import argparse
+import re
+from copy import deepcopy
+from typing import List, Dict, Optional, Union, Callable, Tuple
+from pathlib import Path
+import numpy as np
+import pandas as pd
+from datetime import datetime
+
+_t0: float = time.perf_counter()
+_timing_log: List[tuple] = []
+
+def _time_checkpoint(label: str) -> None:
+    global _t0
+    elapsed = time.perf_counter() - _t0
+    _timing_log.append((label, elapsed))
+    print(f'[TIMING] {label}: {elapsed:.2f}s')
+    _t0 = time.perf_counter()
+
+def _print_timing_summary() -> None:
+    total = sum(e for _, e in _timing_log)
+    print(f'\n[TIMING SUMMARY] total={total:.2f}s across {len(_timing_log)} checkpoints:')
+    for label, elapsed in sorted(_timing_log, key=lambda x: -x[1]):
+        pct = 100.0 * elapsed / total if total else 0.0
+        print(f'  {elapsed:7.2f}s ({pct:5.1f}%)  {label}')
+    ## END for label, elapsed in sorted(_timing_log, key=lambda x: -x[1])...
+
+_time_checkpoint('IMPORTS: stdlib+numpy/pandas')
+
+# --status / --cancel before heavy imports (same UX as qclus batch; avoids ~80s import tax).
+_early_cli_parser = argparse.ArgumentParser(add_help=False)
+_early_cli_parser.add_argument('--status', action='store_true')
+_early_cli_parser.add_argument('--cancel', action='store_true')
+_early_cli_parser.add_argument('--date', type=str, default=datetime.now().strftime('%Y-%m-%d'))
+_early_cli_parser.add_argument('--computer', type=str, default='GL', choices=['Apogee', 'GL', 'Lab', 'rMBP'])
+_early_cli_parser.add_argument('--tbin', type=str, default='0.050')
+_early_cli_args, _ = _early_cli_parser.parse_known_args()
+if bool(_early_cli_args.status) and bool(_early_cli_args.cancel):
+    print('ERROR: --status and --cancel are mutually exclusive.')
+    raise SystemExit(1)
+if bool(_early_cli_args.status) or bool(_early_cli_args.cancel):
+    from pyphoplacecellanalysis.General.Batch.chained_submit_cli import (  # noqa: E402
+        ipython_friendly_exit,
+        parse_tbin_ms_token,
+        resolve_default_scripts_output_path,
+        run_matching_chained_submit_mode,
+    )
+    _early_mode: str = 'status' if bool(_early_cli_args.status) else 'cancel'
+    _early_batch_date: str = f'{_early_cli_args.date}_Bapun_{_early_cli_args.computer}'
+    _early_host_suffix: str = f'_Bapun_{_early_cli_args.computer}'
+    _early_tbin_ms: int = parse_tbin_ms_token(_early_cli_args.tbin, default_s=0.050)
+    _early_job_suffix: str = f'_bapun_q1246789_fr_1_tbin_{_early_tbin_ms}ms'
+    _early_scripts_output_path: Path = resolve_default_scripts_output_path()
+    print(f'cli --{_early_mode}: looking up chained submit under {_early_scripts_output_path} (host_suffix={_early_host_suffix!r}, job_suffix={_early_job_suffix!r}, batch_date_to_use={_early_batch_date!r})')
+    run_matching_chained_submit_mode(_early_scripts_output_path, host_suffix=_early_host_suffix, job_suffix=_early_job_suffix, mode=_early_mode, batch_date_to_use=_early_batch_date, execution_backend='slurm')  # type: ignore[arg-type]
+    _time_checkpoint(f'early:chained_{_early_mode}')
+    _print_timing_summary()
+    ipython_friendly_exit(0)
+## END if bool(_early_cli_args.status) or bool(_early_cli_args.cancel)...
+
+os.environ.setdefault('MPLBACKEND', 'Agg')
+if hasattr(os, 'getuid'):
+    os.environ.setdefault('MPLCONFIGDIR', f'/tmp/mpl-cache-{os.getuid()}')
+os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+
+from pyphocorehelpers.Filesystem.path_helpers import find_first_extant_path
+from pyphocorehelpers.print_helpers import get_now_rounded_time_str
+_time_checkpoint('IMPORTS: path_helpers')
+
+from neuropy.utils.result_context import IdentifyingContext
+from neuropy.core.session.Formats.Specific.BapunDataSessionFormat import BapunDataSessionFormatRegisteredClass
+_time_checkpoint('IMPORTS: session_formats:Bapun')
+
+from pyphoplacecellanalysis.General.Batch.concrete_session_folder import ConcreteSessionFolder
+from pyphoplacecellanalysis.General.Batch.pythonScriptTemplating import ProcessingScriptPhases, BatchScriptsCollection, generate_batch_single_session_scripts, build_windows_powershell_run_script, resolve_spike3d_batch_venv_paths, try_copy_to_clipboard, try_execute_shell_command
+from pyphoplacecellanalysis.General.Batch.pythonScriptTemplating import GreatlakesTurboToScratchHelpers
+from pyphoplacecellanalysis.General.Pipeline.NeuropyPipeline import build_decoding_time_bin_size_filename_suffix, parse_decoding_time_bin_size_str
+from pyphoplacecellanalysis.General.Batch.pythonScriptTemplating import build_session_phase_script_map, write_chained_submit_script, write_all_retry_from_phase_scripts, print_chain_status_hint, run_matching_chained_submit_mode
+_time_checkpoint('IMPORTS: pythonScriptTemplating')
+
+from pyphoplacecellanalysis.General.Batch.BatchJobCompletion.UserCompletionHelpers.batch_user_completion_helpers import MAIN_get_template_string
+from pyphoplacecellanalysis.General.Batch.BatchJobCompletion.UserCompletionHelpers.batch_user_completion_helpers import (
+    backup_previous_session_files_completion_function,
+    generalized_decode_epochs_dict_and_export_results_completion_function,
+    figures_plot_generalized_decode_epochs_dict_and_export_results_completion_function,
+    compute_and_export_bapun_train_test_decoder_error_distance_completion_function,
+    figures_plot_bapun_train_test_decoder_error_distance_completion_function,
+    compute_and_pickle_clusterless_decoder_completion_function,
+    compute_and_pickle_spyglass_clusterless_decoder_completion_function,
+    figures_plot_bapun_clusterless_train_test_decoder_error_distance_completion_function,
+    figures_plot_bapun_spyglass_clusterless_train_test_decoder_error_distance_completion_function,
+)
+_time_checkpoint('IMPORTS: batch_user_completion_helpers')
+
+
+def resolve_bapun_session_folder_and_root(curr_session_context: IdentifyingContext, known_global_data_root_parent_paths: List[Path], debug_print: bool = False) -> Tuple[Optional[Path], Optional[Path]]:
+    """Return (global_data_root_parent_path, session_basedir) for the first known root where the session folder exists."""
+    for candidate_root in known_global_data_root_parent_paths:
+        if not candidate_root.exists():
+            if debug_print:
+                print(f'  {curr_session_context}: skip root (missing): {candidate_root}')
+            continue
+        basedirs_dict = BapunDataSessionFormatRegisteredClass.build_session_basedirs_dict(candidate_root, debug_print=False)
+        session_basedir = basedirs_dict.get(curr_session_context)
+        if session_basedir is None:
+            if debug_print:
+                print(f'  {curr_session_context}: skip root {candidate_root} (not in build_session_basedirs_dict)')
+            continue
+        if session_basedir.is_dir():
+            if debug_print:
+                print(f'{curr_session_context}: using {candidate_root} -> {session_basedir}')
+            return candidate_root.resolve(), session_basedir.resolve()
+        if debug_print:
+            print(f'  {curr_session_context}: skip root {candidate_root} ({session_basedir} not a directory)')
+    ## END for candidate_root in known_global_data_root_parent_paths...
+    return None, None
+
+
+def build_bapun_concrete_session_folders_per_root(included_session_contexts: List[IdentifyingContext], known_global_data_root_parent_paths: List[Path], debug_print: bool = False) -> Tuple[List[ConcreteSessionFolder], Dict[IdentifyingContext, Path]]:
+    """Resolve each session's data root independently (fast -> slow). Skip sessions without an extant folder."""
+    good_session_concrete_folders: List[ConcreteSessionFolder] = []
+    session_global_data_root_parent_paths: Dict[IdentifyingContext, Path] = {}
+    print('Per-session global_data_root_parent_path resolution:')
+    for curr_session_context in included_session_contexts:
+        resolved_root, session_basedir = resolve_bapun_session_folder_and_root(curr_session_context, known_global_data_root_parent_paths, debug_print=debug_print)
+        if resolved_root is None or session_basedir is None:
+            if debug_print:
+                print(f'  {curr_session_context}: no extant folder on any known root')
+            continue
+        xml_files = list(session_basedir.glob('*.xml'))
+        if len(xml_files) == 0:
+            print(f'WARN: skipping {curr_session_context}: {session_basedir} (no .xml file)')
+            continue
+        good_session_concrete_folders.append(ConcreteSessionFolder(curr_session_context, session_basedir))
+        session_global_data_root_parent_paths[curr_session_context] = resolved_root
+        print(f'  {curr_session_context} -> {resolved_root}')
+    ## END for curr_session_context in included_session_contexts...
+    return good_session_concrete_folders, session_global_data_root_parent_paths
+
+
+# --date / --computer set BATCH_DATE_TO_USE; --tbin / --phases / --shuffles / --only used later
+_cli_parser = argparse.ArgumentParser(add_help=False)
+_cli_parser.add_argument('--date', type=str, default=datetime.now().strftime('%Y-%m-%d'), help='Batch day date YYYY-MM-DD used in BATCH_DATE_TO_USE. Default: today')
+_cli_parser.add_argument('--computer', type=str, default='GL', choices=['Apogee', 'GL', 'Lab', 'rMBP'], help='Host tag appended to BATCH_DATE_TO_USE. Default: GL')
+_cli_parser.add_argument('--tbin', type=str, default='0.050', help='Ripple/epoch decoding time bin size in seconds (e.g. 0.050) or ms token (e.g. 50ms). Default: 0.050')
+_cli_parser.add_argument('--laps-tbin', type=str, default='0.250', dest='laps_tbin', help='Laps / train-test decoding time bin size. Default: 0.250')
+_cli_parser.add_argument('--phases', type=str, default='12', help='Phase digits to generate: 0=clean, 1=continued, 2=final, 3=figure. Default: 12')
+_cli_parser.add_argument('--shuffles', type=int, default=1024, help='num_shuffles for shuffle analyses when enabled. Default: 1024')
+_cli_parser.add_argument('--only', type=str, default=None, help='Optional targeted-export recipe overlay. Recipes: export_bapun_train_test; pickle_clusterless; pickle_spyglass_clusterless; figures_bapun_train_test; figures_bapun_clusterless; figures_bapun_spyglass_clusterless')
+_cli_parser.add_argument('--status', action='store_true', help='Do not generate/submit: find newest matching submit_phase_chains_*.sh and run --status')
+_cli_parser.add_argument('--cancel', action='store_true', help='Do not generate/submit: find newest matching submit_phase_chains_*.sh and run --cancel')
+_cli_args, _ = _cli_parser.parse_known_args()
+if bool(_cli_args.status) and bool(_cli_args.cancel):
+    raise SystemExit('ERROR: --status and --cancel are mutually exclusive.')
+
+BATCH_DAY_DATE: str = _cli_args.date
+# Distinct from KDIBA `{date}_{computer}` so collected_outputs never collide:
+BATCH_DATE_TO_USE = f'{BATCH_DAY_DATE}_Bapun_{_cli_args.computer}'
+_batch_host_suffix: str = f'_Bapun_{_cli_args.computer}'
+print(f'cli --date={_cli_args.date!r} --computer={_cli_args.computer!r} -> BATCH_DATE_TO_USE={BATCH_DATE_TO_USE!r}')
+
+# ==================================================================================================================== #
+# GL Turbo->Scratch workaround (set FORCE_SCRATCH_WRITES=False / comment out when Turbo is R/W again)                   #
+# ==================================================================================================================== #
+FORCE_SCRATCH_WRITES: bool = True
+turbo_data_root, scratch_data_root, use_scratch_writes = GreatlakesTurboToScratchHelpers.detect_scratch_write_mode(force_scratch_writes=FORCE_SCRATCH_WRITES)
+print(f'FORCE_SCRATCH_WRITES: {FORCE_SCRATCH_WRITES}')
+print(f'turbo_data_root: {turbo_data_root}')
+print(f'scratch_data_root: {scratch_data_root}')
+print(f'use_scratch_writes: {use_scratch_writes}')
+
+if use_scratch_writes:
+    scripts_output_path, collected_outputs_path, scratch_write_root = GreatlakesTurboToScratchHelpers.build_scratch_output_paths()
+    assert turbo_data_root is not None and turbo_data_root.exists(), f"use_scratch_writes=True but turbo_data_root missing/unusable: {turbo_data_root}"
+    session_discovery_data_root: Path = turbo_data_root
+    global_data_root_parent_path = scratch_write_root
+else:
+    scratch_write_root = None
+    known_scripts_output_paths = [Path(v).resolve() for v in [
+        'K:/scratch/gen_scripts',
+        '/home/halechr/FastData/Output/gen_scripts',
+        '/nfs/turbo/umms-kdiba/Pho/Output/gen_scripts',
+        '/home/halechr/cloud/turbo/Data/Output/gen_scripts/',
+        Path(r'W:/Data/Output/gen_scripts'),
+        'output/gen_scripts/',
+    ]]
+    scripts_output_path = find_first_extant_path(known_scripts_output_paths)
+    collected_outputs_path = scripts_output_path.joinpath('../collected_outputs').resolve()
+    collected_outputs_path.mkdir(parents=True, exist_ok=True)
+    known_global_data_root_parent_paths = [Path(v).resolve() for v in [
+        Path(r'W:/Data'),
+        Path(r'/home/halechr/FastData'),
+        Path('/scratch/kdiba_root/kdiba99/halechr/Data'),
+        Path(r'/nfs/turbo/umms-kdiba/Data'),
+        Path('/Users/pho/data'),
+        Path(r'/media/halechr/MAX/Data'),
+        Path(r'/Volumes/MoverNew/data'),
+    ]]
+    global_data_root_parent_path = find_first_extant_path(known_global_data_root_parent_paths)
+    session_discovery_data_root = global_data_root_parent_path
+
+assert scripts_output_path.exists(), f"scripts_output_path: {scripts_output_path} does not exist!"
+print(f'scripts_output_path: {scripts_output_path}')
+assert collected_outputs_path.exists()
+print(f'collected_outputs_path: {collected_outputs_path}')
+if FORCE_SCRATCH_WRITES:
+    GreatlakesTurboToScratchHelpers.assert_output_paths_not_on_turbo(scripts_output_path, collected_outputs_path)
+_time_checkpoint('paths:scripts+collected_outputs')
+
+# %% [markdown]
+# ## Build Processing Scripts:
+
+# %%
+# Per-phase completion lists (replace, never None). No kdiba_session_post_fixup.
+phase_any_run_custom_user_completion_functions_dict_dict = {
+    ProcessingScriptPhases.clean_run: {
+        'backup_previous_session_files_completion_function': backup_previous_session_files_completion_function,
+    },
+    ProcessingScriptPhases.continued_run: {
+        'backup_previous_session_files_completion_function': backup_previous_session_files_completion_function,
+        'generalized_decode_epochs_dict_and_export_results_completion_function': generalized_decode_epochs_dict_and_export_results_completion_function,
+        'compute_and_export_bapun_train_test_decoder_error_distance_completion_function': compute_and_export_bapun_train_test_decoder_error_distance_completion_function,
+        'compute_and_pickle_clusterless_decoder_completion_function': compute_and_pickle_clusterless_decoder_completion_function,
+        'compute_and_pickle_spyglass_clusterless_decoder_completion_function': compute_and_pickle_spyglass_clusterless_decoder_completion_function,
+    },
+    ProcessingScriptPhases.final_run: {
+        'generalized_decode_epochs_dict_and_export_results_completion_function': generalized_decode_epochs_dict_and_export_results_completion_function,
+        'compute_and_export_bapun_train_test_decoder_error_distance_completion_function': compute_and_export_bapun_train_test_decoder_error_distance_completion_function,
+        'compute_and_pickle_clusterless_decoder_completion_function': compute_and_pickle_clusterless_decoder_completion_function,
+        'compute_and_pickle_spyglass_clusterless_decoder_completion_function': compute_and_pickle_spyglass_clusterless_decoder_completion_function,
+    },
+    ProcessingScriptPhases.figure_run: {
+        'figures_plot_generalized_decode_epochs_dict_and_export_results_completion_function': figures_plot_generalized_decode_epochs_dict_and_export_results_completion_function,
+        'figures_plot_bapun_train_test_decoder_error_distance_completion_function': figures_plot_bapun_train_test_decoder_error_distance_completion_function,
+        'figures_plot_bapun_clusterless_train_test_decoder_error_distance_completion_function': figures_plot_bapun_clusterless_train_test_decoder_error_distance_completion_function,
+        'figures_plot_bapun_spyglass_clusterless_train_test_decoder_error_distance_completion_function': figures_plot_bapun_spyglass_clusterless_train_test_decoder_error_distance_completion_function,
+    },
+}
+
+_ONLY_MODE_SLURM_DEFAULTS: Dict = dict(slurm_time='6:00:00', slurm_mem='40000m', should_use_largemem=False)
+_ONLY_MODE_RECIPES: Dict[str, Dict] = {
+    'export_bapun_train_test': {
+        'completion_fn_name': 'compute_and_export_bapun_train_test_decoder_error_distance_completion_function',
+        'completion_fn': compute_and_export_bapun_train_test_decoder_error_distance_completion_function,
+        'phases': [ProcessingScriptPhases.final_run],
+        'extended_computations_include_includelist': [],
+        'extra_extended_computations_include_includelist': [],
+        'should_freeze_pipeline_updates': False,
+        'force_recompute_override_computations_includelist': [],
+        'completion_fn_override_kwargs': dict(training_data_portion=9.0/10.0, save_csv=True, evaluate_context_decoder=True, debug_print=False),
+        'description': 'final_run + compute_and_export_bapun_train_test_decoder_error_distance_completion_function only (train/test + context decoder CSVs)',
+    },
+    'pickle_clusterless': {
+        'completion_fn_name': 'compute_and_pickle_clusterless_decoder_completion_function',
+        'completion_fn': compute_and_pickle_clusterless_decoder_completion_function,
+        'phases': [ProcessingScriptPhases.final_run],
+        'extended_computations_include_includelist': [],
+        'extra_extended_computations_include_includelist': [],
+        'should_freeze_pipeline_updates': False,
+        'force_recompute_override_computations_includelist': [],
+        'description': 'final_run + compute_and_pickle_clusterless_decoder_completion_function only',
+    },
+    'pickle_spyglass_clusterless': {
+        'completion_fn_name': 'compute_and_pickle_spyglass_clusterless_decoder_completion_function',
+        'completion_fn': compute_and_pickle_spyglass_clusterless_decoder_completion_function,
+        'phases': [ProcessingScriptPhases.final_run],
+        'extended_computations_include_includelist': ['position_decoding_spyglass_clusterless'],
+        'extra_extended_computations_include_includelist': [],
+        'should_freeze_pipeline_updates': False,
+        'force_recompute_override_computations_includelist': [],
+        'completion_fn_override_kwargs': dict(pickle_spyglass_clusterless_decoder=True, force_recompute=True, debug_print=False),
+        'description': 'final_run + spyglass clusterless pickle (+ position_decoding_spyglass_clusterless prereq)',
+    },
+    'figures_bapun_train_test': {
+        'completion_fn_name': 'figures_plot_bapun_train_test_decoder_error_distance_completion_function',
+        'completion_fn': figures_plot_bapun_train_test_decoder_error_distance_completion_function,
+        'phases': [ProcessingScriptPhases.figure_run],
+        'extended_computations_include_includelist': [],
+        'extra_extended_computations_include_includelist': [],
+        'should_freeze_pipeline_updates': True,
+        'force_recompute_override_computations_includelist': [],
+        'description': 'figure_run + figures_plot_bapun_train_test_decoder_error_distance_completion_function only',
+    },
+    'figures_bapun_clusterless': {
+        'completion_fn_name': 'figures_plot_bapun_clusterless_train_test_decoder_error_distance_completion_function',
+        'completion_fn': figures_plot_bapun_clusterless_train_test_decoder_error_distance_completion_function,
+        'phases': [ProcessingScriptPhases.figure_run],
+        'extended_computations_include_includelist': [],
+        'extra_extended_computations_include_includelist': [],
+        'should_freeze_pipeline_updates': True,
+        'force_recompute_override_computations_includelist': [],
+        'description': 'figure_run + figures_plot_bapun_clusterless_train_test_decoder_error_distance_completion_function only',
+    },
+    'figures_bapun_spyglass_clusterless': {
+        'completion_fn_name': 'figures_plot_bapun_spyglass_clusterless_train_test_decoder_error_distance_completion_function',
+        'completion_fn': figures_plot_bapun_spyglass_clusterless_train_test_decoder_error_distance_completion_function,
+        'phases': [ProcessingScriptPhases.figure_run],
+        'extended_computations_include_includelist': [],
+        'extra_extended_computations_include_includelist': [],
+        'should_freeze_pipeline_updates': True,
+        'force_recompute_override_computations_includelist': [],
+        'description': 'figure_run + figures_plot_bapun_spyglass_clusterless_train_test_decoder_error_distance_completion_function only',
+    },
+}
+_ONLY_MODE_RECIPES['compute_and_export_bapun_train_test_decoder_error_distance_completion_function'] = _ONLY_MODE_RECIPES['export_bapun_train_test']
+_ONLY_MODE_RECIPES['compute_and_pickle_clusterless_decoder_completion_function'] = _ONLY_MODE_RECIPES['pickle_clusterless']
+_ONLY_MODE_RECIPES['compute_and_pickle_spyglass_clusterless_decoder_completion_function'] = _ONLY_MODE_RECIPES['pickle_spyglass_clusterless']
+_ONLY_MODE_RECIPES['figures_plot_bapun_train_test_decoder_error_distance_completion_function'] = _ONLY_MODE_RECIPES['figures_bapun_train_test']
+_ONLY_MODE_RECIPES['figures_plot_bapun_clusterless_train_test_decoder_error_distance_completion_function'] = _ONLY_MODE_RECIPES['figures_bapun_clusterless']
+_ONLY_MODE_RECIPES['figures_plot_bapun_spyglass_clusterless_train_test_decoder_error_distance_completion_function'] = _ONLY_MODE_RECIPES['figures_bapun_spyglass_clusterless']
+
+# Keys align with BapunDataSessionFormatRegisteredClass._get_session_specific_parameters / build_session_basedirs_dict.
+all_included_session_contexts = [
+    IdentifyingContext(format_name='bapun', animal='RatJ', session_name='Day4Openfield'),
+    IdentifyingContext(format_name='bapun', animal='RatK', session_name='Day4Openfield'),
+    IdentifyingContext(format_name='bapun', animal='RatN', session_name='Day4OpenField'),
+    IdentifyingContext(format_name='bapun', animal='RatS', session_name='Day1OpenField'),
+    IdentifyingContext(format_name='bapun', animal='RatS', session_name='Day4OpenField'),
+    IdentifyingContext(format_name='bapun', animal='RatU', session_name='Day5Openfield'),
+    IdentifyingContext(format_name='bapun', animal='RatJ', session_name='Day3TwoNovel'),
+    IdentifyingContext(format_name='bapun', animal='RatK', session_name='Day3TwoNovel'),
+    # IdentifyingContext(format_name='bapun', animal='RatS', session_name='Day5TwoNovel'),
+    # IdentifyingContext(format_name='bapun', animal='RatU', session_name='Day3TwoNovel'),
+]
+included_session_contexts = all_included_session_contexts
+
+force_recompute_override_computations_includelist = []
+extra_extended_computations_include_includelist = ['position_decoding_spyglass_clusterless']
+custom_phase_extended_computations_include_includelist = None
+
+debug_print = True
+
+# Bapun multi-root discovery (folders can live on scratch vs turbo independently):
+_bapun_known_data_roots = [Path(v).resolve() for v in [
+    Path(r'W:/Data'),
+    Path(r'/home/halechr/FastData'),
+    Path('/scratch/kdiba_root/kdiba99/halechr/Data'),
+    Path(r'/nfs/turbo/umms-kdiba/Data'),
+    Path('/Users/pho/data'),
+]]
+if use_scratch_writes and turbo_data_root is not None:
+    # Prefer turbo for discovery when staging; also try scratch if already staged:
+    _bapun_known_data_roots = [turbo_data_root.resolve(), scratch_write_root.resolve()] + [p for p in _bapun_known_data_roots if p not in (turbo_data_root.resolve(), scratch_write_root.resolve())]
+
+good_session_concrete_folders, session_global_data_root_parent_paths = build_bapun_concrete_session_folders_per_root(included_session_contexts=included_session_contexts, known_global_data_root_parent_paths=_bapun_known_data_roots, debug_print=True)
+if len(good_session_concrete_folders) == 0:
+    raise FileNotFoundError(f'Bapun session preflight failed: 0/{len(included_session_contexts)} sessions have extant folders with .xml under {_bapun_known_data_roots}')
+print(f'Bapun session preflight: proceeding with {len(good_session_concrete_folders)}/{len(included_session_contexts)} sessions')
+_time_checkpoint('paths: build_bapun_concrete_session_folders_per_root')
+
+_PHASE_DIGIT_MAP = {
+    '0': ProcessingScriptPhases.clean_run,
+    '1': ProcessingScriptPhases.continued_run,
+    '2': ProcessingScriptPhases.final_run,
+    '3': ProcessingScriptPhases.figure_run,
+}
+
+phases_to_generate = []
+for _d in str(_cli_args.phases):
+    if _d not in _PHASE_DIGIT_MAP:
+        raise ValueError(f'Unknown --phases digit {_d!r} in {_cli_args.phases!r}; expected only 0/1/2/3')
+    phases_to_generate.append(_PHASE_DIGIT_MAP[_d])
+## END for _d in str(_cli_args.phases)...
+print(f'cli --phases={_cli_args.phases!r} -> phases_to_generate={[p.value for p in phases_to_generate]}')
+
+_only_key: Optional[str] = (str(_cli_args.only).strip() if _cli_args.only is not None else None) or None
+_only_recipe: Optional[Dict] = None
+if _only_key is not None:
+    if _only_key not in _ONLY_MODE_RECIPES:
+        raise ValueError(f'Unknown --only={_only_key!r}; known recipes: {sorted(set(_ONLY_MODE_RECIPES.keys()))}')
+    _only_recipe = _ONLY_MODE_RECIPES[_only_key]
+    _cli_phases_before_only = [p.value for p in phases_to_generate]
+    phases_to_generate = list(_only_recipe['phases'])
+    if _cli_phases_before_only != [p.value for p in phases_to_generate]:
+        print(f'WARN: --only={_only_key!r} overrides --phases {_cli_args.phases!r} ({_cli_phases_before_only}) -> {[p.value for p in phases_to_generate]}')
+    _recipe_completion_functions_dict: Dict[str, Callable] = dict(_only_recipe['completion_functions']) if ('completion_functions' in _only_recipe) else {_only_recipe['completion_fn_name']: _only_recipe['completion_fn']}
+    for _phase in phases_to_generate:
+        phase_any_run_custom_user_completion_functions_dict_dict[_phase] = dict(_recipe_completion_functions_dict)
+    ## END for _phase in phases_to_generate...
+    custom_phase_extended_computations_include_includelist = list(_only_recipe['extended_computations_include_includelist'])
+    extra_extended_computations_include_includelist = list(_only_recipe.get('extra_extended_computations_include_includelist', []))
+    print(f'cli --only={_only_key!r}: {_only_recipe["description"]}')
+    print(f'  completion_functions: {list(_recipe_completion_functions_dict.keys())}')
+    print(f'  custom_phase_extended_computations_include_includelist: {custom_phase_extended_computations_include_includelist}')
+## END if _only_key is not None...
+
+_batch_host_tag: str = BATCH_DATE_TO_USE.rsplit('_', 1)[-1]  # e.g. '2026-11-27_Bapun_GL' -> 'GL'
+_batch_execution_target_from_host_tag = {
+    'GL': 'slurm',
+    'Lab': 'linux_standalone',
+    'Apogee': 'windows',
+    'rMBP': 'linux_standalone',
+}
+if _batch_host_tag in _batch_execution_target_from_host_tag:
+    batch_execution_target: str = _batch_execution_target_from_host_tag[_batch_host_tag]
+elif platform.system() == 'Windows':
+    batch_execution_target = 'windows'
+else:
+    raise AssertionError(f"Unknown BATCH_DATE_TO_USE host tag {_batch_host_tag!r} from {BATCH_DATE_TO_USE!r}; expected one of {list(_batch_execution_target_from_host_tag)}")
+
+# Bapun typically uses the default loadedSessPickle (no qclu/frate suffix):
+override_custom_pickle_suffix = ''
+included_qclu_values = [1, 2, 4, 6, 7, 8, 9]
+minimum_inclusion_fr_Hz = 1.0
+base_job_suffix = f'_bapun_q{"".join(str(q) for q in included_qclu_values)}_fr_{minimum_inclusion_fr_Hz:g}'
+
+num_shuffles: int = int(_cli_args.shuffles)
+print(f'cli --shuffles={_cli_args.shuffles!r} -> num_shuffles={num_shuffles}')
+
+drop_previous_result_and_compute_fresh: bool = True
+
+cli_tbin: Optional[float] = parse_decoding_time_bin_size_str(_cli_args.tbin)
+cli_laps_tbin: Optional[float] = parse_decoding_time_bin_size_str(_cli_args.laps_tbin)
+print(f'cli --tbin={_cli_args.tbin!r} -> cli_tbin={cli_tbin}')
+print(f'cli --laps-tbin={_cli_args.laps_tbin!r} -> cli_laps_tbin={cli_laps_tbin}')
+
+ripple_decoding_time_bin_size = cli_tbin if cli_tbin is not None else 0.050
+laps_decoding_time_bin_size = cli_laps_tbin if cli_laps_tbin is not None else 0.250
+_tbin_ms = int(round(float(ripple_decoding_time_bin_size) * 1000.0))
+base_job_suffix = f'{base_job_suffix}_tbin_{_tbin_ms}ms'
+
+decoding_time_bin_filename_suffix: str = build_decoding_time_bin_size_filename_suffix(laps_decoding_time_bin_size=laps_decoding_time_bin_size, ripple_decoding_time_bin_size=ripple_decoding_time_bin_size)
+
+force_recompute_override_computation_kwargs_dict = {
+    'merged_directional_placefields': {'laps_decoding_time_bin_size': laps_decoding_time_bin_size, 'ripple_decoding_time_bin_size': ripple_decoding_time_bin_size},
+    'directional_decoders_evaluate_epochs': {'should_skip_radon_transform': False},
+    'rank_order_shuffle_analysis': {'num_shuffles': num_shuffles, 'skip_laps': False, 'minimum_inclusion_fr_Hz': minimum_inclusion_fr_Hz, 'included_qclu_values': included_qclu_values},
+    'epoch_score_shuffle_analysis': dict(num_shuffles=num_shuffles, drop_previous_result_and_compute_fresh=True, enable_heuristic_shuffle_scoring=True, enable_radon_shuffle_scoring=False),
+    'non_PBE_epochs_results': dict(epochs_decoding_time_bin_size=ripple_decoding_time_bin_size, frame_divide_bin_size=10.0, training_data_portion=5.0/6.0, compute_1D=True, compute_2D=False, drop_previous_result_and_compute_fresh=drop_previous_result_and_compute_fresh, skip_training_test_split=True),
+    'generalized_specific_epochs_decoding': dict(epochs_decoding_time_bin_size=ripple_decoding_time_bin_size, drop_previous_result_and_compute_fresh=drop_previous_result_and_compute_fresh),
+}
+override_parameters_flat_keypaths_dict = {
+    'rank_order_shuffle_analysis.included_qclu_values': included_qclu_values,
+    'rank_order_shuffle_analysis.minimum_inclusion_fr_Hz': minimum_inclusion_fr_Hz,
+}
+
+custom_user_completion_function_override_kwargs_dict = {
+    'backup_previous_session_files_completion_function': dict(desired_suffix=f'{BATCH_DATE_TO_USE}'),
+    'generalized_decode_epochs_dict_and_export_results_completion_function': dict(epochs_decoding_time_bin_size=ripple_decoding_time_bin_size, force_recompute=drop_previous_result_and_compute_fresh, debug_print=False),
+    'compute_and_export_bapun_train_test_decoder_error_distance_completion_function': dict(training_data_portion=9.0/10.0, laps_decoding_time_bin_size=laps_decoding_time_bin_size, debug_print=False),
+    'compute_and_pickle_clusterless_decoder_completion_function': dict(),
+    'compute_and_pickle_spyglass_clusterless_decoder_completion_function': dict(pickle_spyglass_clusterless_decoder=True, force_recompute=True, debug_print=False),
+    'figures_plot_generalized_decode_epochs_dict_and_export_results_completion_function': dict(),
+    'figures_plot_bapun_train_test_decoder_error_distance_completion_function': dict(training_data_portion=9.0/10.0, laps_decoding_time_bin_size=laps_decoding_time_bin_size, debug_print=False),
+    'figures_plot_bapun_clusterless_train_test_decoder_error_distance_completion_function': dict(),
+    'figures_plot_bapun_spyglass_clusterless_train_test_decoder_error_distance_completion_function': dict(training_data_portion=9.0/10.0, laps_decoding_time_bin_size=laps_decoding_time_bin_size, debug_print=False),
+}
+
+phase_custom_user_completion_function_override_kwargs_dict_dict: Dict = {}
+
+if _only_recipe is not None:
+    _recipe_completion_fn_override_kwargs: Dict = _only_recipe.get('completion_fn_override_kwargs', None) or {}
+    if _recipe_completion_fn_override_kwargs:
+        _fn_name_for_kwargs: str = _only_recipe['completion_fn_name']
+        custom_user_completion_function_override_kwargs_dict[_fn_name_for_kwargs] = {**custom_user_completion_function_override_kwargs_dict.get(_fn_name_for_kwargs, {}), **_recipe_completion_fn_override_kwargs}
+        print(f'--only={_only_key!r} completion_fn_override_kwargs[{_fn_name_for_kwargs}]: {_recipe_completion_fn_override_kwargs}')
+    ## END if _recipe_completion_fn_override_kwargs...
+## END if _only_recipe is not None...
+
+print(f'base_job_suffix: "{base_job_suffix}"')
+print(f'phases_to_generate: {[p.name for p in phases_to_generate]}')
+
+if bool(_cli_args.status) or bool(_cli_args.cancel):
+    from pyphoplacecellanalysis.General.Batch.chained_submit_cli import ipython_friendly_exit  # noqa: E402
+    _chain_mode: str = 'status' if bool(_cli_args.status) else 'cancel'
+    _phase_chain_backend: str = 'powershell' if batch_execution_target == 'windows' else ('bash' if batch_execution_target == 'linux_standalone' else 'slurm')
+    print(f'cli --{_chain_mode} (late fallback): looking up chained submit under {scripts_output_path} (host_suffix={_batch_host_suffix!r}, job_suffix={base_job_suffix!r}, batch_date_to_use={BATCH_DATE_TO_USE!r})')
+    run_matching_chained_submit_mode(scripts_output_path, host_suffix=_batch_host_suffix, job_suffix=base_job_suffix, mode=_chain_mode, batch_date_to_use=BATCH_DATE_TO_USE, execution_backend=_phase_chain_backend)  # type: ignore[arg-type]
+    _print_timing_summary()
+    ipython_friendly_exit(0)
+
+# ==================================================================================================================== #
+# BEGIN MAIN SCRIPT BODY                                                                                               #
+# ==================================================================================================================== #
+
+_, _venv_activate_path, _vscode_python = resolve_spike3d_batch_venv_paths(batch_execution_target)
+
+if use_scratch_writes:
+    good_session_concrete_folders, session_global_data_root_parent_paths, global_data_root_parent_path = GreatlakesTurboToScratchHelpers.stage_sessions_for_scratch_run(turbo_session_folders=good_session_concrete_folders, source_data_root=session_discovery_data_root, pickle_suffix=override_custom_pickle_suffix, tbin_suffix=decoding_time_bin_filename_suffix, scratch_data_root=scratch_write_root, skip_if_dest_newer_or_equal=True)
+    _time_checkpoint('paths: GreatlakesTurboToScratchHelpers.stage_sessions_for_scratch_run')
+
+session_basedirs_dict: Dict[IdentifyingContext, Path] = {a_session_folder.context: a_session_folder.path for a_session_folder in good_session_concrete_folders}
+effective_included_session_contexts = [c for c in included_session_contexts if c in session_basedirs_dict]
+if len(effective_included_session_contexts) != len(included_session_contexts):
+    print(f'WARN: generating for {len(effective_included_session_contexts)}/{len(included_session_contexts)} sessions with extant basedirs')
+
+# Fallback write root for generate_batch_single_session_scripts when session_global_data_root_parent_paths is used:
+if global_data_root_parent_path is None or (not Path(global_data_root_parent_path).exists()):
+    global_data_root_parent_path = next(iter(session_global_data_root_parent_paths.values())) if len(session_global_data_root_parent_paths) > 0 else session_discovery_data_root
+
+print(f'[GENERATE] writing batch scripts under: {scripts_output_path}')
+also_show_figure_script_outputs: bool = False
+max_parallel_executions = 1
+phase_collections: Dict[str, BatchScriptsCollection] = {}
+phases_ordered_names: List[str] = []
+
+for active_phase in phases_to_generate:
+    print(f"\n{'='*80}\nGENERATING PHASE: {active_phase.name}\n{'='*80}")
+    custom_user_completion_functions_dict = phase_any_run_custom_user_completion_functions_dict_dict.get(active_phase, {})
+    custom_user_completion_function_template_code, custom_user_completion_functions_dict = MAIN_get_template_string(BATCH_DATE_TO_USE=BATCH_DATE_TO_USE, collected_outputs_path=collected_outputs_path, override_custom_user_completion_functions_dict=custom_user_completion_functions_dict)
+    print(f'completion_functions: {list(custom_user_completion_functions_dict.keys())}')
+    _time_checkpoint(f'MAIN_get_template_string:{active_phase.name}')
+    active_phase_dict = active_phase.get_run_configuration(custom_user_completion_function_template_code=custom_user_completion_function_template_code, extra_extended_computations_include_includelist=extra_extended_computations_include_includelist)
+    if custom_phase_extended_computations_include_includelist is not None:
+        print(f'WARNING: custom_phase_extended_computations_include_includelist: {custom_phase_extended_computations_include_includelist} is provided so only these extended_computation_fns will be used (overwritting the phase defaults!).')
+        active_phase_dict['extended_computations_include_includelist'] = custom_phase_extended_computations_include_includelist
+
+    if _only_key is not None:
+        _only_recipe_for_phase: Dict = _ONLY_MODE_RECIPES[_only_key]
+        if _only_recipe_for_phase.get('should_freeze_pipeline_updates', False):
+            active_phase_dict['should_freeze_pipeline_updates'] = True
+            print(f'--only={_only_key!r}: forcing should_freeze_pipeline_updates=True')
+        active_phase_dict.update({**_ONLY_MODE_SLURM_DEFAULTS, **{k: _only_recipe_for_phase[k] for k in ('slurm_time', 'slurm_mem', 'should_use_largemem') if k in _only_recipe_for_phase}})
+    ## END if _only_key is not None...
+
+    # Compute phases must compute/save; figure phase freezes:
+    if active_phase.is_figure_phase:
+        active_phase_dict['should_freeze_pipeline_updates'] = True
+    elif _only_key is None:
+        active_phase_dict['should_freeze_pipeline_updates'] = False
+
+    active_phase_dict['override_custom_pickle_suffix'] = override_custom_pickle_suffix
+    active_phase_dict['decoding_time_bin_filename_suffix'] = decoding_time_bin_filename_suffix
+    active_phase_dict['force_recompute_override_computation_kwargs_dict'] = force_recompute_override_computation_kwargs_dict
+    active_phase_dict['override_parameters_flat_keypaths_dict'] = override_parameters_flat_keypaths_dict
+    active_phase_dict['force_recompute_override_computations_includelist'] = list(force_recompute_override_computations_includelist)
+
+    _phase_custom_user_completion_function_override_kwargs_dict = deepcopy(custom_user_completion_function_override_kwargs_dict)
+    _phase_kwarg_overrides: Dict = phase_custom_user_completion_function_override_kwargs_dict_dict.get(active_phase, {})
+    for _a_fn_name, _a_fn_kwargs in _phase_kwarg_overrides.items():
+        _phase_custom_user_completion_function_override_kwargs_dict[_a_fn_name] = {**_phase_custom_user_completion_function_override_kwargs_dict.get(_a_fn_name, {}), **_a_fn_kwargs}
+    ## END for _a_fn_name, _a_fn_kwargs in _phase_kwarg_overrides.items()...
+    active_phase_dict['custom_user_completion_function_override_kwargs_dict'] = _phase_custom_user_completion_function_override_kwargs_dict
+
+    if active_phase.value != ProcessingScriptPhases.clean_run.value:
+        if _only_key is not None and ('force_recompute_override_computations_includelist' in _ONLY_MODE_RECIPES[_only_key]):
+            active_phase_dict['force_recompute_override_computations_includelist'] = list(_ONLY_MODE_RECIPES[_only_key]['force_recompute_override_computations_includelist'])
+        active_phase_dict['should_save_local_pipeline_pkl'] = False
+        active_phase_dict['skip_save_on_initial_load'] = True
+
+    phase_job_suffix: str = active_phase_dict.pop('phase_job_suffix', None)
+    current_job_suffix = base_job_suffix
+    if phase_job_suffix is not None:
+        current_job_suffix = f'{base_job_suffix}_{phase_job_suffix}'
+    active_phase_dict.update(dict(
+        job_suffix=current_job_suffix,
+        should_use_wandb_logging=False,
+        create_slurm_scripts=(batch_execution_target == 'slurm'),
+        create_non_slurm_bash_scripts=(batch_execution_target == 'linux_standalone'),
+        should_generate_run_scripts=(not active_phase.is_figure_phase),
+        should_generate_figure_scripts=active_phase.is_figure_phase,
+        should_generate_run_notebooks=(not active_phase.is_figure_phase),
+        should_create_vscode_workspace=True,
+        # Bapun run_*.py preflight (skipped automatically for figures_*.py in templating):
+        preflight_bapun_batch_helpers_run_all=(not active_phase.is_figure_phase),
+    ))
+    print(f'job_suffix: "{current_job_suffix}"')
+    print(f"extended_computations_include_includelist: {active_phase_dict['extended_computations_include_includelist']}")
+    print(f"should_freeze_pipeline_updates: {active_phase_dict.get('should_freeze_pipeline_updates')}")
+
+    batch_scripts_collection: BatchScriptsCollection = generate_batch_single_session_scripts(
+        global_data_root_parent_path,
+        session_batch_basedirs=session_basedirs_dict,
+        included_session_contexts=effective_included_session_contexts,
+        session_global_data_root_parent_paths=session_global_data_root_parent_paths,
+        output_directory=scripts_output_path,
+        use_separate_run_directories=True,
+        should_use_file_redirected_output_logging=True,
+        should_use_viztracer_logging=False,
+        venv_activate_path=_venv_activate_path,
+        vscode_default_interpreter_path=_vscode_python,
+        fail_on_exception=False,
+        **active_phase_dict,
+    )
+    phase_collections[active_phase.name] = batch_scripts_collection
+    phases_ordered_names.append(active_phase.name)
+    _time_checkpoint(f'generate_batch_single_session_scripts:{active_phase.name}')
+
+    output_python_scripts = batch_scripts_collection.output_python_scripts
+    output_jupyter_notebooks = batch_scripts_collection.output_jupyter_notebooks
+    output_slurm_scripts = batch_scripts_collection.output_slurm_scripts
+    output_non_slurm_bash_scripts = batch_scripts_collection.output_non_slurm_bash_scripts
+    vscode_workspace_path = batch_scripts_collection.vscode_workspace_path
+    if vscode_workspace_path is not None:
+        print(f'vscode_workspace_path:: {vscode_workspace_path}')
+
+    computation_script_paths = [x[0] for x in output_python_scripts if x[0] is not None]
+    generate_figures_script_paths = [x[1] for x in output_python_scripts if (isinstance(x, (list, tuple)) and (x[1] is not None))]
+    script_paths = generate_figures_script_paths if active_phase.is_figure_phase else computation_script_paths
+    print(f'generate_figures_script_paths: {generate_figures_script_paths}')
+    if output_jupyter_notebooks:
+        print('Generated jupyter notebooks:')
+        for a_notebook_path in output_jupyter_notebooks:
+            print(f'  {a_notebook_path}')
+        ## END for a_notebook_path in output_jupyter_notebooks...
+
+    if platform.system() == 'Windows':
+        powershell_script_path = build_windows_powershell_run_script(script_paths, max_concurrent_jobs=max_parallel_executions, script_name=f'run_scripts_{active_phase.name}')
+        print(f"powershell_script_path ({active_phase.name}): '{powershell_script_path}'\n")
+        if not active_phase.is_figure_phase:
+            win_run_start_scripts: str = "\n".join([f"& '{_vscode_python}' '{p}'" for p in script_paths])
+            print(f'{active_phase.name} - RunMain (Windows, per session):')
+            print(win_run_start_scripts)
+            print(f"\nAll sessions this phase:\npowershell -File '{powershell_script_path}'")
+            print(f'\n\n')
+        if also_show_figure_script_outputs or active_phase_dict.get('should_perform_figure_generation_to_file', False):
+            powershell_figures_script_path = build_windows_powershell_run_script(generate_figures_script_paths, max_concurrent_jobs=1, script_name=f'run_figure_scripts_{active_phase.name}')
+            print(f"powershell_figures_script_path: '{powershell_figures_script_path}'\n")
+    else:
+        if batch_execution_target == 'linux_standalone':
+            bash_run_start_scripts: str = "\n".join([f"bash '{bash_script}'" for bash_script in output_non_slurm_bash_scripts.get('run', [])])
+            bash_figs_start_scripts: str = "\n".join([f"bash '{bash_script}'" for bash_script in output_non_slurm_bash_scripts.get('figs', [])])
+            if not active_phase.is_figure_phase:
+                print(f'{active_phase.name} - RunMain (flat fallback, sequential bash):')
+                print(bash_run_start_scripts)
+                print(f'\n\n')
+            if (active_phase.is_figure_phase or also_show_figure_script_outputs) and (len(bash_figs_start_scripts) > 0):
+                print(f'{active_phase.name} - Figures:')
+                print(bash_figs_start_scripts)
+                print(f'\n\n')
+        else:
+            sbatch_run_start_slurm_scripts: str = "\n".join([f"sbatch '{slurm_script}'" for slurm_script in output_slurm_scripts.get('run', [])])
+            sbatch_figs_start_slurm_scripts: str = "\n".join([f"sbatch '{slurm_script}'" for slurm_script in output_slurm_scripts.get('figs', [])])
+            if not active_phase.is_figure_phase:
+                print(f'{active_phase.name} - RunMain (flat fallback, no afterok):')
+                print(sbatch_run_start_slurm_scripts)
+                print(f'\n\n')
+            if (active_phase.is_figure_phase or also_show_figure_script_outputs) and (len(sbatch_figs_start_slurm_scripts) > 0):
+                print(f'{active_phase.name} - Figures:')
+                print(sbatch_figs_start_slurm_scripts)
+                print(f'\n\n')
+## END for active_phase in phases_to_generate...
+
+print('\n========== DESTINATION SUMMARY ==========')
+print(f'scripts_output_path: {scripts_output_path}')
+print(f'collected_outputs_path: {collected_outputs_path}')
+print(f'global_data_root_parent_path: {global_data_root_parent_path}')
+print(f'override_custom_pickle_suffix: {override_custom_pickle_suffix!r}')
+print(f'decoding_time_bin_filename_suffix: {decoding_time_bin_filename_suffix}')
+for a_session_folder in good_session_concrete_folders:
+    a_basedir = a_session_folder.path
+    local_pickle_path = a_basedir.joinpath(f'loadedSessPickle{override_custom_pickle_suffix}.pkl')
+    global_pickle_path = a_basedir.joinpath('output', f'global_computation_results{override_custom_pickle_suffix}{decoding_time_bin_filename_suffix}.pkl')
+    print(f'  {a_session_folder.context}')
+    print(f'    basedir:        {a_basedir}')
+    print(f'    load pickle:    {local_pickle_path}')
+    print(f'    write global:   {global_pickle_path}')
+    print(f'    data root:      {session_global_data_root_parent_paths.get(a_session_folder.context)}')
+## END for a_session_folder in good_session_concrete_folders...
+print('========================================\n')
+
+CHAIN_SUBMIT_STAMP: str = f'{get_now_rounded_time_str(rounded_minutes=5, time_separator="-")}{_batch_host_suffix}{base_job_suffix}'
+print(f'CHAIN_SUBMIT_STAMP: {CHAIN_SUBMIT_STAMP}')
+if (platform.system() != 'Windows') and (len(phase_collections) > 0):
+    _phase_chain_backend: str = 'bash' if batch_execution_target == 'linux_standalone' else 'slurm'
+    _script_collection_key: str = _phase_chain_backend
+    session_phase_scripts = build_session_phase_script_map(phase_collections, script_kind='run', script_collection_key=_script_collection_key)
+    chained_submit_path = scripts_output_path / f'submit_phase_chains_{CHAIN_SUBMIT_STAMP}.sh'
+    chained_manifest_path = scripts_output_path / f'submit_phase_chains_{CHAIN_SUBMIT_STAMP}.json'
+    write_chained_submit_script(session_phase_scripts, out_path=chained_submit_path, phases_ordered=phases_ordered_names, manifest_path=chained_manifest_path, batch_date_to_use=BATCH_DATE_TO_USE, phase_chain_backend=_phase_chain_backend)
+    retry_dir = scripts_output_path / f'retry_phase_chains_{CHAIN_SUBMIT_STAMP}'
+    for _start_phase in phases_ordered_names[1:]:
+        write_all_retry_from_phase_scripts(chained_manifest_path, start_phase=_start_phase, out_dir=retry_dir, phases_ordered=phases_ordered_names)
+    ## END for _start_phase in phases_ordered_names[1:]...
+    print(f"\nChained submit (primary, {_phase_chain_backend}): bash '{chained_submit_path}'")
+    if _phase_chain_backend == 'slurm':
+        print(f"Cancel remaining jobs: bash '{chained_submit_path}' --cancel")
+        print(f"Chain status: bash '{chained_submit_path}' --status")
+    print(f"Retry scripts dir: '{retry_dir}'")
+    print_chain_status_hint(execution_backend=_phase_chain_backend)
+    _chained_submit_shell_cmd = f"bash '{chained_submit_path}'"
+    try_copy_to_clipboard(_chained_submit_shell_cmd, label='chained_submit')
+    _time_checkpoint('copy_to_clipboard:chained_submit')
+    try_execute_shell_command(_chained_submit_shell_cmd, label='chained_submit')
+    _time_checkpoint('try_execute:chained_submit')
+elif (platform.system() == 'Windows') and (len(phase_collections) > 0):
+    _phase_chain_backend: str = 'powershell'
+    session_phase_scripts = build_session_phase_script_map(phase_collections, script_kind='run', script_collection_key='python')
+    chained_submit_path = scripts_output_path / f'submit_phase_chains_{CHAIN_SUBMIT_STAMP}.ps1'
+    chained_manifest_path = scripts_output_path / f'submit_phase_chains_{CHAIN_SUBMIT_STAMP}.json'
+    write_chained_submit_script(session_phase_scripts, out_path=chained_submit_path, phases_ordered=phases_ordered_names, manifest_path=chained_manifest_path, batch_date_to_use=BATCH_DATE_TO_USE, phase_chain_backend=_phase_chain_backend, python_executable=_vscode_python)
+    retry_dir = scripts_output_path / f'retry_phase_chains_{CHAIN_SUBMIT_STAMP}'
+    for _start_phase in phases_ordered_names[1:]:
+        write_all_retry_from_phase_scripts(chained_manifest_path, start_phase=_start_phase, out_dir=retry_dir, phases_ordered=phases_ordered_names)
+    ## END for _start_phase in phases_ordered_names[1:]...
+    print(f"\nChained submit (primary, powershell): powershell -File '{chained_submit_path}'")
+    print(f"Retry scripts dir: '{retry_dir}'")
+    print_chain_status_hint(execution_backend=_phase_chain_backend)
+    try_copy_to_clipboard(f"powershell -File '{chained_submit_path}'", label='chained_submit')
+    _time_checkpoint('copy_to_clipboard:chained_submit')
+
+_print_timing_summary()
