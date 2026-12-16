@@ -1,0 +1,1256 @@
+"""Linked-panel figure pipeline: every generated panel lives in its master figure as a *linked PDF*.
+
+A master is a VectorCraft-saved PDF (it carries its editing document). Each panel in it is one Placed Document
+named ``slot:<name>``, linked to ``<inputs>/<YYYY-MM-DD>/<file>.pdf``. Updating a figure is a headless
+``links.relink`` to a newer dated folder: no hardcoded geometry, no live GUI, the layout stays in the master.
+
+Which files go into which master is listed once, in ``figure_manifest.toml`` (see :func:`load_manifest`). Its paths are
+relative to a *tree*: ``testing`` (the copies in ``./figures`` that ``copy_dropbox_figures.py`` makes; the default) or ``deploy``
+(the paper's ``Figures`` folder; only with ``--tree deploy``). Every master, inputs folder and output path must resolve
+inside the chosen tree, or nothing runs.
+
+The notebook that writes the panels is never changed: a dated inputs folder is used only once it is *complete* (every
+slot file present and readable). Optionally ``--settle-minutes`` also skips folders that changed too recently.
+
+Subcommands (``python linked_figures.py <cmd> [--tree testing|deploy] [--figures figS8 ...]``):
+    status    read-only: per figure, the dated inputs folder an update would use, and why newer ones are skipped
+    layers    read-only: the panel-like objects in each master (names, visibility, links), to write manifest slots
+    migrate   one-time: replace each embedded panel with a linked PDF placed where the visible panel is,
+              delete hidden leftover copies; writes ``<master>__LINKED_REVIEW.pdf`` unless ``--apply``
+    update    relink every slot to the chosen inputs folder, verify, back up and swap the master, write a report
+              (a figure already linked to those very files is left alone); on the testing tree, runs
+              ``copy_dropbox_figures`` first (``--no-sync`` to skip)
+    verify    read-only: every slot linked, visible and current; static figures' links present; published links intact
+    build     update every figure, verify all, copy the finished PDFs (+ PNG previews, build.json, index.html) to
+              ``<tree>/_final/<YYYY-MM-DD>/``; exits non-zero if any figure failed (a failed figure is never swapped);
+              on the testing tree, runs ``copy_dropbox_figures`` first (``--no-sync`` to skip)
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import html
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import warnings
+import xml.etree.ElementTree as ET
+from dataclasses import asdict, dataclass, field
+from datetime import date as _date, datetime
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+
+if sys.version_info >= (3, 11):
+    import tomllib
+else:  ## the `tomli` backport (same API) on older interpreters such as the spike3d venv (3.9)
+    import tomli as tomllib
+
+HERE: Path = Path(__file__).resolve().parent
+_VC_SRC: Path = HERE.parent.joinpath('VectorCraft_Scripting', 'src')  ## reuse the bridge package as is
+if str(_VC_SRC) not in sys.path:
+    sys.path.insert(0, str(_VC_SRC))
+
+from vectorcraft_scripting.cli import run_cli, abs_path, dumps_params, parse_json_lines  # noqa: E402
+from vectorcraft_scripting.client import VectorCraftClient as _BaseClient  # noqa: E402
+from vectorcraft_scripting.find import bounds_xywh  # noqa: E402
+
+from copy_dropbox_figures import DEFAULT_SOURCE as DROPBOX_FIGURES_SOURCE, sync as sync_dropbox_figures  # noqa: E402
+
+
+class VectorCraftClient(_BaseClient):
+    """The bridge's headless client, plus ``ppi`` for raster exports (report previews)."""
+
+    def run(self, *, input: Any = None, commands: Sequence[Any] = (), exports: Sequence[Any] = (), scale: float = 1.0, ppi: Optional[int] = None) -> List[Any]:
+        if ppi is None:
+            return super().run(input=input, commands=commands, exports=exports, scale=scale)
+        args: List[str] = ['run'] + (['--in', abs_path(input)] if input is not None else [])
+        for command in commands:
+            cmd_id, params = (command, None) if isinstance(command, str) else (command[0], command[1])
+            args.extend(['--cmd', cmd_id])
+            params_json = dumps_params(params)
+            if params_json is not None:
+                args.extend(['--params', params_json])
+        ## END for command in commands...
+        for export_path in exports:
+            args.extend(['--export', abs_path(export_path)])
+        if scale != 1.0:
+            args.extend(['--scale', str(scale)])
+        args.extend(['--ppi', str(int(ppi))])
+        return parse_json_lines(run_cli(args, cli=self.cli_path, timeout=self.timeout).stdout)
+
+
+SLOT_PREFIX: str = 'slot:'
+DEFAULT_MANIFEST: Path = HERE.joinpath('figure_manifest.toml')
+DATE_DIR_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
+PANEL_EXTENSIONS: Tuple[str, ...] = ('.pdf', '.svg')
+SCALE_TOLERANCE: float = 0.03  ## a legacy panel within 3% of the new art's size is taken as placed at 100%
+BOUNDS_TOLERANCE_PT: float = 0.5
+DEFAULT_SETTLE_MINUTES: float = 0.0  ## settle wait disabled by default; pass --settle-minutes N to require stillness
+DATE_MTIME_SLACK_DAYS: int = 1  ## a dated folder whose files were written more than this far from its name is suspicious
+
+
+# ==================================================================================================================== #
+# Manifest                                                                                                             #
+# ==================================================================================================================== #
+
+@dataclass(frozen=True)
+class SlotSpec:
+    name: str  ## slot id; the master object is named f"slot:{name}"
+    file: str  ## file stem inside a dated inputs folder (``.pdf`` preferred, else built from ``.svg``); may hold a subfolder
+    legacy_name: Optional[str] = None  ## name of the embedded panel `migrate` replaces
+    legacy_kind: Optional[str] = None  ## its Layers-panel kind (e.g. "Group"), when the name alone is shared (e.g. "a")
+
+    @property
+    def object_name(self) -> str:
+        return f'{SLOT_PREFIX}{self.name}'
+
+
+@dataclass(frozen=True)
+class FigureSpec:
+    key: str
+    master: Path  ## the master file (as listed; may be a symlink, see `master_file`)
+    inputs: Optional[Path]  ## folder holding the dated YYYY-MM-DD subfolders (None for a static figure)
+    slots: Tuple[SlotSpec, ...]
+    ignore_files: Tuple[str, ...] = ()
+    purge_hidden_containing: Tuple[str, ...] = ()
+    static: bool = False  ## no generated panels: only verified and exported
+    published: Optional[Path] = None  ## the name the paper uses (e.g. a symlink at the top of Figures/), when not `master`
+    note: str = ''
+    hold: str = ''  ## why this figure is not relinked yet (a layout/content decision is pending); `build` exports it as is
+
+    @property
+    def relinked(self) -> bool:
+        """Whether `update` / `build` relink this figure's slots (not static, not on hold)."""
+        return (not self.static) and (not self.hold)
+
+    @property
+    def master_file(self) -> Path:
+        """The real file behind ``master`` (symlinks followed), which is what gets rewritten."""
+        return self.master.resolve()
+
+    @property
+    def published_name(self) -> str:
+        return (self.published or self.master).name
+
+
+@dataclass(frozen=True)
+class Manifest:
+    path: Path
+    root: Path  ## the manifest's folder
+    tree: str  ## which tree the figure paths resolve in ('testing' or 'deploy')
+    sandbox: Path  ## the tree's root: every master / inputs / output path must resolve inside it
+    reports_dir: Path
+    final_dir: Path
+    figures: Tuple[FigureSpec, ...]
+
+    def select(self, keys: Optional[Sequence[str]] = None) -> List[FigureSpec]:
+        if not keys:
+            return list(self.figures)
+        by_key = {f.key: f for f in self.figures}
+        unknown = [k for k in keys if k not in by_key]
+        if unknown:
+            raise KeyError(f"unknown figure key(s) {unknown}; manifest has {sorted(by_key)}")
+        return [by_key[k] for k in keys]
+
+
+def _resolve_rel(root: Path, value: str) -> Path:
+    p = Path(value)
+    return p if p.is_absolute() else root.joinpath(p)
+
+
+class SandboxError(PermissionError):
+    """A path the pipeline would read or write resolves outside the manifest's tree."""
+
+
+def assert_inside(path: Path, sandbox: Path, what: str) -> None:
+    """Raise :class:`SandboxError` unless ``path`` (symlinks followed) is ``sandbox`` or inside it."""
+    real, box = Path(path).resolve(), Path(sandbox).resolve()
+    if real != box and box not in real.parents:
+        raise SandboxError(f"{what} '{real.as_posix()}' is outside the sandbox '{box.as_posix()}'")
+
+
+def parse_manifest(data: Mapping[str, Any], *, path: Path, tree: Optional[str] = None) -> Manifest:
+    """Build a :class:`Manifest` from parsed TOML ``data``.
+
+    ``[trees]`` maps tree names to root folders (relative to ``path``'s folder or absolute); figure paths are relative
+    to the chosen tree's root. ``tree`` defaults to ``default_tree``, else the first tree. Without ``[trees]`` the one
+    tree is ``sandbox`` (default ``figures``), named ``testing``.
+    """
+    root: Path = Path(path).parent
+    trees: Dict[str, str] = {str(k): str(v) for k, v in (data.get('trees') or {}).items()} or {'testing': str(data.get('sandbox') or 'figures')}
+    tree = tree or str(data.get('default_tree') or next(iter(trees)))
+    if tree not in trees:
+        raise KeyError(f"unknown tree {tree!r}; manifest has {sorted(trees)}")
+    tree_root = _resolve_rel(root, trees[tree])
+    figures: List[FigureSpec] = []
+    seen_keys = set()
+    for fig in data.get('figure') or []:
+        key = str(fig['key'])
+        assert key not in seen_keys, f"duplicate figure key {key!r} in {path}"
+        seen_keys.add(key)
+        static = bool(fig.get('static', False))
+        slots = tuple(SlotSpec(name=str(s['name']), file=str(s['file']), legacy_name=s.get('legacy_name'), legacy_kind=s.get('legacy_kind')) for s in (fig.get('slot') or []))
+        assert slots or static, f"figure {key!r} has no [[figure.slot]] entries (mark it `static = true` if it has no generated panels)"
+        assert not (static and slots), f"figure {key!r} is static but lists slots"
+        slot_names = [s.name for s in slots]
+        assert len(set(slot_names)) == len(slot_names), f"figure {key!r} has duplicate slot names {slot_names}"
+        inputs = fig.get('inputs')
+        assert static or inputs, f"figure {key!r} has slots but no `inputs` folder"
+        published = fig.get('published')
+        figures.append(FigureSpec(key=key, master=_resolve_rel(tree_root, str(fig['master'])), inputs=_resolve_rel(tree_root, str(inputs)) if inputs else None, slots=slots,
+                                  ignore_files=tuple(fig.get('ignore_files') or ()), purge_hidden_containing=tuple(fig.get('purge_hidden_containing') or ()),
+                                  static=static, published=_resolve_rel(tree_root, str(published)) if published else None, note=str(fig.get('note') or ''),
+                                  hold=str(fig.get('hold') or '')))
+    ## END for fig in data.get('figure')...
+    reports_dir = _resolve_rel(root, str(data.get('reports_dir') or 'reports'))
+    final_dir = _resolve_rel(tree_root, str(data.get('final_dir') or '_final'))
+    for fig in figures:
+        assert_inside(fig.master, tree_root, f'[{fig.key}] master')
+        if fig.inputs is not None:
+            assert_inside(fig.inputs, tree_root, f'[{fig.key}] inputs')
+        if fig.published is not None:
+            assert_inside(fig.published.parent, tree_root, f'[{fig.key}] published')
+    ## END for fig in figures...
+    assert_inside(reports_dir, root, 'reports_dir')
+    assert_inside(final_dir, tree_root, 'final_dir')
+    return Manifest(path=Path(path), root=root, tree=tree, sandbox=tree_root, reports_dir=reports_dir, final_dir=final_dir, figures=tuple(figures))
+
+
+def load_manifest(path: Optional[Path] = None, *, tree: Optional[str] = None) -> Manifest:
+    """Read the manifest at ``path``, else :data:`DEFAULT_MANIFEST`, resolving figure paths in ``tree``."""
+    path = Path(path or DEFAULT_MANIFEST)
+    with open(path, 'rb') as f:
+        data = tomllib.load(f)
+    return parse_manifest(data, path=path, tree=tree)
+
+
+# ==================================================================================================================== #
+# Dated inputs folders                                                                                                 #
+# ==================================================================================================================== #
+
+def dated_input_folders(inputs: Optional[Path]) -> List[Path]:
+    """``YYYY-MM-DD`` subfolders of ``inputs``, newest first."""
+    if inputs is None or not inputs.is_dir():
+        return []
+    return sorted((p for p in inputs.iterdir() if p.is_dir() and DATE_DIR_RE.match(p.name)), key=lambda p: p.name, reverse=True)
+
+
+def panel_source(folder: Path, stem: str) -> Optional[Path]:
+    """The panel file for ``stem`` in ``folder``: its ``.pdf``, else its ``.svg``, else ``None``."""
+    for ext in PANEL_EXTENSIONS:
+        candidate = folder.joinpath(f'{stem}{ext}')
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def missing_slot_files(folder: Path, fig: FigureSpec) -> List[str]:
+    return [s.file for s in fig.slots if panel_source(folder, s.file) is None]
+
+
+def unslotted_files(folder: Path, fig: FigureSpec) -> List[str]:
+    """Panel-like files in ``folder`` that no slot uses and that ``ignore_files`` does not list."""
+    used = {s.file for s in fig.slots} | set(fig.ignore_files)
+    stems = {p.stem for p in folder.iterdir() if p.is_file() and p.suffix.lower() in PANEL_EXTENSIONS and not p.name.startswith('.')} if folder.is_dir() else set()
+    return sorted(stems - used)
+
+
+def validate_panel(path: Path) -> Optional[str]:
+    """Why ``path`` is not a usable panel file (empty, truncated, not an SVG/PDF), or ``None`` when it looks whole."""
+    try:
+        size = path.stat().st_size
+    except OSError as e:
+        return f'unreadable ({e})'
+    if size == 0:
+        return 'empty file'
+    suffix = path.suffix.lower()
+    if suffix == '.svg':
+        try:
+            root_tag: Optional[str] = None
+            for event, elem in ET.iterparse(path, events=('start',)):
+                if root_tag is None:
+                    root_tag = elem.tag
+            ## END for event, elem in ET.iterparse(...)
+        except ET.ParseError as e:
+            return f'not well-formed XML (truncated?): {e}'
+        if not (root_tag or '').endswith('svg'):
+            return f'root element is {root_tag!r}, not <svg>'
+        return None
+    if suffix == '.pdf':
+        with open(path, 'rb') as f:
+            head = f.read(5)
+            f.seek(max(0, size - 2048))
+            tail = f.read()
+        if not head.startswith(b'%PDF'):
+            return 'no %PDF header'
+        if b'%%EOF' not in tail:
+            return 'no %%EOF trailer (truncated?)'
+        return None
+    return None
+
+
+def _is_pipeline_product(p: Path) -> bool:
+    """Files this pipeline writes into an inputs folder itself (they must not make a folder look 'still being written')."""
+    return p.name.startswith('.') or (p.suffix.lower() == '.pdf' and p.with_suffix('.svg').is_file())
+
+
+def newest_input_mtime(folder: Path) -> Optional[float]:
+    """Newest modification time of the notebook's files in ``folder`` (recursively), ignoring this pipeline's own products."""
+    mtimes = [p.stat().st_mtime for p in folder.rglob('*') if p.is_file() and not _is_pipeline_product(p) and p.name.lower() not in ('desktop.ini', 'thumbs.db')]
+    return max(mtimes) if mtimes else None
+
+
+@dataclass
+class FolderCheck:
+    folder: Path
+    missing: List[str]
+    invalid: Dict[str, str]
+    newest_mtime: Optional[float]
+    settled: bool
+
+    @property
+    def empty(self) -> bool:
+        return self.newest_mtime is None
+
+    @property
+    def usable(self) -> bool:
+        return (not self.missing) and (not self.invalid) and self.settled
+
+    def reason(self) -> str:
+        if self.empty:
+            return 'empty'
+        parts = []
+        if self.missing:
+            parts.append(f'lacks {self.missing}')
+        if self.invalid:
+            parts.append(f'unreadable {self.invalid}')
+        if not self.settled:
+            parts.append('still changing (written less than the settle time ago)')
+        return '; '.join(parts) or 'ok'
+
+
+def check_folder(folder: Path, fig: FigureSpec, *, settle_seconds: float = 0.0, now: Optional[float] = None) -> FolderCheck:
+    missing = missing_slot_files(folder, fig)
+    invalid: Dict[str, str] = {}
+    for slot in fig.slots:
+        src = panel_source(folder, slot.file)
+        if src is None:
+            continue
+        ## a pipeline-made PDF next to its SVG is rebuilt from the SVG when stale, so the SVG is what must be whole
+        svg = folder.joinpath(f'{slot.file}.svg')
+        problem = validate_panel(svg if svg.is_file() else src)
+        if problem:
+            invalid[slot.file] = problem
+    ## END for slot in fig.slots...
+    newest = newest_input_mtime(folder)
+    now = time.time() if now is None else now
+    settled = newest is None or settle_seconds <= 0 or (now - newest) >= settle_seconds
+    return FolderCheck(folder=folder, missing=missing, invalid=invalid, newest_mtime=newest, settled=settled)
+
+
+@dataclass
+class InputsChoice:
+    folder: Path
+    skipped: List[Tuple[str, str]] = field(default_factory=list)  ## (newer folder name, why it was not used)
+    warnings: List[str] = field(default_factory=list)
+
+
+def date_warnings(folder: Path, newest_mtime: Optional[float], *, today: Optional[_date] = None) -> List[str]:
+    """Signs the dated folder's name is wrong: a date in the future, or files written far from that date."""
+    out: List[str] = []
+    try:
+        named = datetime.strptime(folder.name, '%Y-%m-%d').date()
+    except ValueError:
+        return out
+    today = today or _date.today()
+    if named > today:
+        out.append(f"inputs folder '{folder.name}' is dated after today ({today.isoformat()})")
+    if newest_mtime is not None:
+        written = datetime.fromtimestamp(newest_mtime).date()
+        if abs((written - named).days) > DATE_MTIME_SLACK_DAYS:
+            out.append(f"inputs folder '{folder.name}' holds files last written on {written.isoformat()} (date typed wrong in the notebook?)")
+    return out
+
+
+def select_inputs(fig: FigureSpec, date: Optional[str] = None, *, settle_seconds: float = 0.0, now: Optional[float] = None, today: Optional[_date] = None) -> InputsChoice:
+    """The dated inputs folder an update uses: ``date`` if given (it must be usable), else the newest usable one.
+
+    Newer folders that were passed over are listed in ``skipped`` (with why); a non-empty one is also a warning,
+    since it usually means the notebook run for that date is unfinished or failed for this figure.
+    """
+    assert fig.inputs is not None, f'[{fig.key}] is static: it has no inputs'
+    if date is not None:
+        folder = fig.inputs.joinpath(date)
+        if not folder.is_dir():
+            raise FileNotFoundError(f"[{fig.key}] inputs folder for {date} does not exist: '{folder.as_posix()}'")
+        chk = check_folder(folder, fig, settle_seconds=settle_seconds, now=now)
+        if not chk.usable:
+            raise FileNotFoundError(f"[{fig.key}] '{folder.as_posix()}' {chk.reason()}")
+        return InputsChoice(folder=folder, warnings=date_warnings(folder, chk.newest_mtime, today=today))
+    folders = dated_input_folders(fig.inputs)
+    skipped: List[Tuple[str, str]] = []
+    for folder in folders:
+        chk = check_folder(folder, fig, settle_seconds=settle_seconds, now=now)
+        if chk.usable:
+            warns = [f"newer inputs folder '{name}' not used: {why}" for name, why in skipped if why != 'empty']
+            return InputsChoice(folder=folder, skipped=skipped, warnings=warns + date_warnings(folder, chk.newest_mtime, today=today))
+        skipped.append((folder.name, chk.reason()))
+    ## END for folder in folders...
+    detail = f"; newest {skipped[0][0]} {skipped[0][1]}" if skipped else ''
+    raise FileNotFoundError(f"[{fig.key}] no complete dated inputs folder under '{fig.inputs.as_posix()}'{detail}")
+
+
+def resolve_inputs_folder(fig: FigureSpec, date: Optional[str] = None, *, sandbox: Optional[Path] = None, settle_seconds: float = 0.0) -> Path:
+    """The dated inputs folder to use (inside ``sandbox`` when given); see :func:`select_inputs`."""
+    folder = select_inputs(fig, date, settle_seconds=settle_seconds).folder
+    if sandbox is not None:
+        assert_inside(folder, sandbox, f'[{fig.key}] inputs folder')
+    return folder
+
+
+def linked_input_date(fig: FigureSpec, link_path: Optional[str]) -> Optional[str]:
+    """The ``YYYY-MM-DD`` inputs folder a slot's link points into, or ``None`` when it points elsewhere."""
+    if not link_path or fig.inputs is None:
+        return None
+    try:
+        rel = Path(_norm_path(link_path)).relative_to(Path(_norm_path(fig.inputs.resolve())))
+    except ValueError:
+        return None
+    return rel.parts[0] if rel.parts and DATE_DIR_RE.match(rel.parts[0]) else None
+
+
+def file_fingerprint(path: Path) -> Dict[str, Any]:
+    """``{path, size, modified, sha256}`` of ``path``: what a build used, so a later build can say what changed."""
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            h.update(chunk)
+    st = path.stat()
+    return {'path': path.as_posix(), 'size': st.st_size, 'modified': datetime.fromtimestamp(st.st_mtime).isoformat(timespec='seconds'), 'sha256': h.hexdigest()}
+
+
+def convert_svg_to_pdf(client: VectorCraftClient, svg: Path, pdf: Path) -> bool:
+    """Render ``svg`` to ``pdf`` with VectorCraft (the same rendering as placing the SVG used to give).
+
+    When art spills past the SVG's page (e.g. a matplotlib legend outside the figure box) the page is first fitted to the
+    art, so the linked PDF does not crop it. Returns whether the page was fitted.
+    """
+    page_w, page_h, art = _page_and_art(_inspect_top(client, svg))
+    spills = (art[0] < -BOUNDS_TOLERANCE_PT) or (art[1] < -BOUNDS_TOLERANCE_PT) or (art[0] + art[2] > page_w + BOUNDS_TOLERANCE_PT) or (art[1] + art[3] > page_h + BOUNDS_TOLERANCE_PT)
+    client.run(input=svg, commands=[('artboard.fitToArt', {'index': 0})] if spills else [], exports=[pdf])
+    return spills
+
+
+def ensure_panel_pdf(client: VectorCraftClient, folder: Path, stem: str, *, dry_run: bool = False, rebuild: bool = False) -> Tuple[Path, str]:
+    """Return ``(<folder>/<stem>.pdf, action)``, building the PDF from ``<stem>.svg`` when it is missing, older, or ``rebuild``.
+
+    ``action`` is ``'existing'``, ``'converted'``, ``'converted (page fitted to art)'`` or (``dry_run``) ``'would-convert'``.
+    A PDF with no SVG beside it (written by the notebook itself) is always used as is.
+    """
+    pdf, svg = folder.joinpath(f'{stem}.pdf'), folder.joinpath(f'{stem}.svg')
+    if pdf.is_file() and ((not svg.is_file()) or ((not rebuild) and pdf.stat().st_mtime >= svg.stat().st_mtime)):
+        return pdf, 'existing'
+    assert svg.is_file(), f"neither '{pdf.as_posix()}' nor '{svg.as_posix()}' exists"
+    if dry_run:
+        return pdf, 'would-convert'
+    tmp = svg.parent.joinpath(f'.{svg.stem}.converting.pdf')
+    fitted = convert_svg_to_pdf(client, svg, tmp)
+    os.replace(tmp, pdf)
+    return pdf, ('converted (page fitted to art)' if fitted else 'converted')
+
+
+# ==================================================================================================================== #
+# Reading a master                                                                                                     #
+# ==================================================================================================================== #
+
+@dataclass(frozen=True)
+class DocNode:
+    id: Any
+    name: str
+    kind: str
+    visible: bool
+    locked: bool
+    bounds: Optional[Dict[str, float]]
+    ancestors: Tuple[Any, ...] = ()  ## ancestor ids, the layer first
+
+
+def kind_label(kind: Any) -> str:
+    if isinstance(kind, dict):
+        return str(kind.get('label') or kind.get('type') or '')
+    return str(kind or '')
+
+
+def build_nodes(find_matches: Iterable[Mapping[str, Any]], inspected: Iterable[Mapping[str, Any]]) -> Dict[Any, DocNode]:
+    """Merge ``document.find`` matches (for ancestor paths) with ``document.inspect {ids}`` nodes (for flags and bounds)."""
+    ancestors_by_id: Dict[Any, Tuple[Any, ...]] = {}
+    for m in find_matches:
+        ancestors_by_id[m['id']] = tuple(m.get('path') or ())
+    nodes: Dict[Any, DocNode] = {}
+    for n in inspected:
+        nid = n['id']
+        nodes[nid] = DocNode(id=nid, name=str(n.get('name') or ''), kind=kind_label(n.get('kind')), visible=bool(n.get('visible', True)), locked=bool(n.get('locked', False)),
+                             bounds=bounds_xywh(n.get('bounds')), ancestors=ancestors_by_id.get(nid, ()))
+    ## END for n in inspected...
+    return nodes
+
+
+def effective_visible(node: DocNode, nodes: Mapping[Any, DocNode]) -> bool:
+    """Visible itself and in every ancestor (an ancestor missing from ``nodes`` counts as visible)."""
+    return node.visible and all(nodes[a].visible for a in node.ancestors if a in nodes)
+
+
+def on_artboard(bounds: Optional[Mapping[str, float]], artboards: Sequence[Mapping[str, float]]) -> bool:
+    """Whether ``bounds`` overlaps any artboard (art left on the pasteboard does not print). No artboards known: True."""
+    if not artboards:
+        return True
+    if not bounds:
+        return False
+    x0, y0, x1, y1 = bounds['x'], bounds['y'], bounds['x'] + bounds['width'], bounds['y'] + bounds['height']
+    for a in artboards:
+        ax0, ay0 = float(a.get('x', 0.0)), float(a.get('y', 0.0))
+        ax1, ay1 = ax0 + float(a['width']), ay0 + float(a['height'])
+        if x0 < ax1 and x1 > ax0 and y0 < ay1 and y1 > ay0:
+            return True
+    ## END for a in artboards...
+    return False
+
+
+def _cmd_results(steps: Sequence[Mapping[str, Any]]) -> List[Any]:
+    return [s.get('result') for s in steps if s.get('step') == 'cmd']
+
+
+@dataclass
+class DocQuery:
+    path: Path
+    nodes: Dict[Any, DocNode]
+    links: List[Dict[str, Any]]  ## links.list rows
+    check: Dict[str, Any]  ## links.check result
+    artboards: List[Dict[str, Any]] = field(default_factory=list)
+
+    def named(self, name: str, kind: Optional[str] = None) -> List[DocNode]:
+        return [n for n in self.nodes.values() if n.name == name and (kind is None or n.kind.lower() == kind.lower())]
+
+    def link_of(self, node_id: Any) -> Optional[Dict[str, Any]]:
+        return next((l for l in self.links if l.get('id') == node_id), None)
+
+    def check_status_of(self, node_id: Any) -> Optional[str]:
+        """``links.check`` status (ok / modified / missing) of the link that ``node_id`` shows."""
+        for row in self.check.get('links') or []:
+            if node_id in (row.get('ids') or []):
+                return row.get('status')
+        return None
+
+
+Needle = Union[str, Tuple[str, Optional[str]]]  ## a name substring, or (name substring, kind)
+
+
+def query_document(client: VectorCraftClient, path: Path, needles: Sequence[Needle]) -> DocQuery:
+    """Find objects whose names contain any of ``needles`` (plus their ancestors' flags), the document's links and artboards. Read-only."""
+    needles = list(dict.fromkeys((n, None) if isinstance(n, str) else (n[0], n[1]) for n in needles))
+    finds = [('document.find', {'name': name, 'limit': 10000, **({'kind': kind} if kind else {})}) for name, kind in needles]
+    steps = client.run(input=path, commands=finds + [('links.list', {}), ('links.check', {})])
+    results = _cmd_results(steps)
+    find_results, links_list, links_check = results[:len(needles)], results[len(needles)], results[len(needles) + 1]
+    matches: Dict[Any, Dict[str, Any]] = {}
+    for r in find_results:
+        for m in (r or {}).get('matches') or []:
+            matches[m['id']] = m
+    ## END for r in find_results...
+    ids: List[Any] = list(dict.fromkeys(list(matches) + [a for m in matches.values() for a in (m.get('path') or [])]))
+    inspect_params: Dict[str, Any] = {'ids': ids, 'depth': 0} if ids else {'kind': 'Layer', 'limit': 1}
+    top = _cmd_results(client.run(input=path, commands=[('document.inspect', inspect_params)]))[0] or {}
+    inspected = list(top.get('nodes') or []) if ids else []
+    return DocQuery(path=Path(path), nodes=build_nodes(matches.values(), inspected), links=list((links_list or {}).get('links') or []), check=dict(links_check or {}),
+                    artboards=list(top.get('artboards') or []))
+
+
+@dataclass(frozen=True)
+class PanelBox:
+    """A panel PDF's page size and the bounds of its visible art on that page (pt, page origin top-left)."""
+    page_w: float
+    page_h: float
+    art_x: float
+    art_y: float
+    art_w: float
+    art_h: float
+
+
+def _inspect_top(client: VectorCraftClient, path: Path) -> Dict[str, Any]:
+    steps = client.run(input=path, commands=[('document.inspect', {'depth': 1, 'childLimit': 100000})])
+    return _cmd_results(steps)[0] or {}
+
+
+def _page_and_art(tree: Mapping[str, Any]) -> Tuple[float, float, Tuple[float, float, float, float]]:
+    """``(page_w, page_h, (art_x, art_y, art_w, art_h))`` of the first artboard, art relative to the page's top-left."""
+    board = (tree.get('artboards') or [{}])[0]
+    ox, oy = float(board.get('x', 0.0)), float(board.get('y', 0.0))
+    boxes = [bounds_xywh(n.get('bounds')) for n in (tree.get('layers') or []) if n.get('visible', True)]
+    boxes = [b for b in boxes if b and b['width'] > 0 and b['height'] > 0]
+    assert boxes, f"no visible art in '{tree.get('path')}'"
+    x0, y0 = min(b['x'] for b in boxes), min(b['y'] for b in boxes)
+    x1, y1 = max(b['x'] + b['width'] for b in boxes), max(b['y'] + b['height'] for b in boxes)
+    return float(board['width']), float(board['height']), (x0 - ox, y0 - oy, x1 - x0, y1 - y0)
+
+
+def panel_box(client: VectorCraftClient, pdf: Path) -> PanelBox:
+    page_w, page_h, (ax, ay, aw, ah) = _page_and_art(_inspect_top(client, pdf))
+    return PanelBox(page_w=page_w, page_h=page_h, art_x=ax, art_y=ay, art_w=aw, art_h=ah)
+
+
+TOP_LEFT_100: Dict[str, str] = {'preserve': 'fileDimensions', 'align': 'topLeft'}
+KEEP_TRANSFORM: Dict[str, str] = {'preserve': 'transforms'}
+
+
+def placement_options_for(bounds: Optional[Mapping[str, float]], link: Optional[Mapping[str, Any]], *, tolerance: float = 0.01) -> Dict[str, str]:
+    """How a slot takes a re-read file: at 100% with its top-left kept (so a page that grows, e.g. a longer legend label,
+    grows right/down instead of shifting the panel) when the slot shows its file at 100%; otherwise keep its scale/position."""
+    page_w = float((link or {}).get('pageWidth') or 0.0)
+    if bounds and page_w > 0 and abs(bounds['width'] / page_w - 1.0) <= tolerance:
+        return dict(TOP_LEFT_100)
+    return dict(KEEP_TRANSFORM)
+
+
+def _norm_path(p: Any) -> str:
+    return os.path.normcase(os.path.normpath(str(p)))
+
+
+# ==================================================================================================================== #
+# Migration (one-time): embedded panels -> linked PDF slots                                                            #
+# ==================================================================================================================== #
+
+@dataclass
+class SlotPlacement:
+    slot: str
+    object_name: str
+    source_id: Any
+    source_bounds: Dict[str, float]
+    pdf: str
+    scale: float
+    rect: List[float]  ## [x, y, w, h] of the placed PDF page
+
+
+@dataclass
+class MigrationPlan:
+    figure: str
+    placements: List[SlotPlacement] = field(default_factory=list)
+    already_migrated: List[str] = field(default_factory=list)
+    delete_ids: List[Any] = field(default_factory=list)  ## replaced panels + purged hidden copies (outermost only)
+    delete_names: Dict[str, int] = field(default_factory=dict)
+    warnings: List[str] = field(default_factory=list)
+
+
+def migration_needles(fig: FigureSpec) -> List[Needle]:
+    return [SLOT_PREFIX] + [(s.legacy_name, s.legacy_kind) for s in fig.slots if s.legacy_name] + list(fig.purge_hidden_containing)
+
+
+def place_rect_for(source: Mapping[str, float], box: PanelBox, *, tolerance: float = SCALE_TOLERANCE) -> Tuple[float, List[float], Optional[str]]:
+    """Scale and page rect that put the new panel's art where ``source`` (the old embedded panel's bounds) is, top-left anchored.
+
+    Panels are exported at a fixed physical size, so the old panel is taken as placed at 100% when *either* dimension
+    matches the new art's within ``tolerance`` (the other one changing means the art itself grew or shrank, e.g. a new
+    legend: warned). Only when neither matches is the mean of the two ratios used.
+    """
+    sw, sh = source['width'] / box.art_w, source['height'] / box.art_h
+    warning: Optional[str] = None
+    w_ok, h_ok = abs(sw - 1.0) <= tolerance, abs(sh - 1.0) <= tolerance
+    if w_ok and h_ok:
+        s = 1.0
+    elif w_ok or h_ok:
+        s = 1.0
+        dim, old, new = ('width', source['width'], box.art_w) if not w_ok else ('height', source['height'], box.art_h)
+        warning = f"art {dim} changed {old:.1f} -> {new:.1f} pt at 100% (new legend/labels?); placed at 100%, top-left aligned: check the layout"
+    else:
+        s = (sw + sh) / 2.0
+        if abs(sw - sh) / s > tolerance:
+            warning = f"width ratio {sw:.4f} and height ratio {sh:.4f} disagree; using their mean {s:.4f}"
+    rect = [source['x'] - s * box.art_x, source['y'] - s * box.art_y, s * box.page_w, s * box.page_h]
+    return s, rect, warning
+
+
+def plan_migration(fig: FigureSpec, query: DocQuery, boxes: Mapping[str, PanelBox], pdfs: Mapping[str, Path]) -> MigrationPlan:
+    """Decide, without touching anything, what `migrate` does to ``fig``'s master. Raises when a slot is ambiguous.
+
+    The panel a slot replaces is the one visible object named ``legacy_name`` (of kind ``legacy_kind`` when given).
+    When several are visible, only those on an artboard count (leftovers on the pasteboard do not print).
+    """
+    plan = MigrationPlan(figure=fig.key)
+    nodes = query.nodes
+    errors: List[str] = []
+    for slot in fig.slots:
+        existing = query.named(slot.object_name)
+        if len(existing) == 1:
+            plan.already_migrated.append(slot.name)
+            continue
+        if len(existing) > 1:
+            errors.append(f"{slot.object_name!r}: {len(existing)} objects already carry this name (ids {[n.id for n in existing]})")
+            continue
+        if not slot.legacy_name:
+            errors.append(f"{slot.name!r}: not migrated and no legacy_name to replace")
+            continue
+        all_named = query.named(slot.legacy_name, slot.legacy_kind)
+        candidates = [n for n in all_named if effective_visible(n, nodes)]
+        if len(candidates) > 1:
+            on_board = [n for n in candidates if on_artboard(n.bounds, query.artboards)]
+            if len(on_board) == 1:
+                plan.warnings.append(f"{slot.name}: {len(candidates) - 1} other visible {slot.legacy_name!r} off the artboard left in place (ids {[n.id for n in candidates if n is not on_board[0]]})")
+            candidates = on_board
+        if len(candidates) != 1:
+            kind = f' {slot.legacy_kind}' if slot.legacy_kind else ''
+            errors.append(f"{slot.legacy_name!r}: expected exactly 1 visible{kind} object, found {len(candidates)} visible of {len(all_named)} (ids {[n.id for n in all_named]})")
+            continue
+        source = candidates[0]
+        assert source.bounds is not None, f"{slot.legacy_name!r} (id {source.id}) has no bounds"
+        if not on_artboard(source.bounds, query.artboards):
+            plan.warnings.append(f"{slot.name}: {slot.legacy_name!r} lies off the artboard (on the pasteboard), so it does not print: is this the right panel?")
+        scale, rect, warning = place_rect_for(source.bounds, boxes[slot.file])
+        if warning:
+            plan.warnings.append(f"{slot.name}: {warning}")
+        plan.placements.append(SlotPlacement(slot=slot.name, object_name=slot.object_name, source_id=source.id, source_bounds=dict(source.bounds), pdf=str(pdfs[slot.file]), scale=scale, rect=rect))
+    ## END for slot in fig.slots...
+    if errors:
+        raise ValueError(f"[{fig.key}] cannot migrate:\n  " + '\n  '.join(errors))
+
+    ## Delete: the replaced panels, and explicitly hidden objects whose names contain a purge needle. Never a slot object,
+    ## never anything inside an object already being deleted (deleting the outer one removes it).
+    slot_names = {s.object_name for s in fig.slots}
+    doomed = {p.source_id for p in plan.placements}
+    doomed |= {n.id for n in nodes.values() if (not n.visible) and n.name not in slot_names and any(k in n.name for k in fig.purge_hidden_containing)}
+    outermost = [nid for nid in doomed if not any(a in doomed for a in nodes[nid].ancestors)]
+    plan.delete_ids = sorted(outermost, key=str)
+    for nid in plan.delete_ids:
+        plan.delete_names[nodes[nid].name] = plan.delete_names.get(nodes[nid].name, 0) + 1
+    return plan
+
+
+# ==================================================================================================================== #
+# Verification, backup, reports                                                                                        #
+# ==================================================================================================================== #
+
+def verify_master(client: VectorCraftClient, path: Path, fig: FigureSpec, expected_pdfs: Optional[Mapping[str, Path]] = None, *, sandbox: Optional[Path] = None) -> Dict[str, Any]:
+    """Check that every slot is one visible linked Placed Document whose file is current (and, optionally, is
+    ``expected_pdfs`` / lies inside ``sandbox``), and that no other link of the master is missing."""
+    q = query_document(client, path, [SLOT_PREFIX])
+    problems: List[str] = []
+    warns: List[str] = []
+    slots: Dict[str, Any] = {}
+    slot_ids = set()
+    for slot in fig.slots:
+        named = q.named(slot.object_name)
+        if len(named) != 1:
+            problems.append(f"{slot.object_name!r}: {len(named)} objects")
+            continue
+        node = named[0]
+        slot_ids.add(node.id)
+        link = q.link_of(node.id) or {}
+        status = q.check_status_of(node.id)
+        slots[slot.name] = {'id': node.id, 'kind': node.kind, 'bounds': node.bounds, 'link': link.get('path'), 'status': status or link.get('status')}
+        if node.kind != 'Placed Document':
+            problems.append(f"{slot.object_name!r} is a {node.kind!r}, not a Placed Document")
+        if not effective_visible(node, q.nodes):
+            problems.append(f"{slot.object_name!r} is hidden")
+        if not link or not link.get('path'):
+            problems.append(f"{slot.object_name!r} is not linked")
+            continue
+        if status in ('missing', 'modified'):
+            problems.append(f"{slot.object_name!r} link is {status}: '{link.get('path')}'")
+        if expected_pdfs is not None and _norm_path(link.get('path')) != _norm_path(expected_pdfs[slot.file]):
+            problems.append(f"{slot.object_name!r} links '{link.get('path')}', expected '{expected_pdfs[slot.file]}'")
+        if sandbox is not None:
+            try:
+                assert_inside(Path(str(link.get('path'))), sandbox, f'{slot.object_name!r} link')
+            except SandboxError as e:
+                problems.append(str(e))
+    ## END for slot in fig.slots...
+    for row in q.check.get('links') or []:
+        if set(row.get('ids') or []) & slot_ids:
+            continue
+        if row.get('status') == 'missing':
+            problems.append(f"link {row.get('name')!r} is missing: '{row.get('path')}'")
+        elif row.get('status') == 'modified':
+            warns.append(f"link {row.get('name')!r} changed on disk since the master last read it: '{row.get('path')}'")
+    ## END for row in q.check.get('links')...
+    return {'ok': not problems, 'problems': problems, 'warnings': warns, 'slots': slots}
+
+
+def check_published(fig: FigureSpec) -> List[str]:
+    """``published`` (e.g. a symlink at the top of Figures/) must lead to the master; absent in this tree is fine."""
+    pub = fig.published
+    if pub is None or (not pub.exists() and not pub.is_symlink()):
+        return []
+    if pub.resolve() != fig.master_file:
+        kind = 'symlink' if pub.is_symlink() else 'file'
+        return [f"published {kind} '{pub.as_posix()}' leads to '{pub.resolve().as_posix()}', not the master '{fig.master_file.as_posix()}'"]
+    return []
+
+
+def conflicted_copies(path: Path) -> List[str]:
+    """Dropbox ``<stem> (... conflicted copy ...)<ext>`` siblings of ``path``."""
+    return sorted(p.name for p in path.parent.glob(f'{glob_escape(path.stem)} (*conflicted copy*){path.suffix}'))
+
+
+def glob_escape(s: str) -> str:
+    return re.sub(r'([\[\]\*\?])', r'[\1]', s)
+
+
+def verify_figure(client: VectorCraftClient, manifest: Manifest, fig: FigureSpec) -> Dict[str, Any]:
+    """Read-only check of one figure as it stands: slots (or, for a static figure, its links), published link, Dropbox conflicts."""
+    master = fig.master_file
+    if not master.is_file():
+        return {'ok': False, 'problems': [f"master '{master.as_posix()}' does not exist"], 'warnings': []}
+    if not fig.relinked:  ## static, or on hold (not migrated yet): only its links are checked
+        result = verify_master(client, master, FigureSpec(key=fig.key, master=fig.master, inputs=None, slots=(), static=True))
+        result.pop('slots', None)
+    else:
+        result = verify_master(client, master, fig, sandbox=manifest.sandbox)
+    result['problems'] = list(result['problems']) + check_published(fig)
+    conflicts = conflicted_copies(master)
+    if conflicts:
+        result['warnings'] = list(result['warnings']) + [f'Dropbox conflicted copies beside the master: {conflicts}']
+    result['ok'] = not result['problems']
+    return result
+
+
+def backup_master(fig: FigureSpec, *, tag: str) -> Path:
+    real = fig.master_file
+    bak_dir = real.parent.joinpath('_BAK')
+    bak_dir.mkdir(exist_ok=True)
+    dst = bak_dir.joinpath(f"{real.stem}_{datetime.now():%Y-%m-%d_%H%M%S}_{tag}{real.suffix}")
+    shutil.copy2(real, dst)
+    return dst
+
+
+def swap_into_place(tmp: Path, fig: FigureSpec) -> Path:
+    """Replace the master's real file (never a symlink that leads to it) with ``tmp``; return the real file."""
+    real = fig.master_file
+    assert tmp.parent.resolve() == real.parent, f"'{tmp}' must be beside '{real}' so the swap is one rename"
+    os.replace(tmp, real)
+    return real
+
+
+def gui_running() -> bool:
+    if sys.platform != 'win32':
+        return False
+    try:
+        out = subprocess.run(['tasklist', '/FI', 'IMAGENAME eq vectorcraft.exe', '/NH'], capture_output=True, text=True, timeout=15).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return 'vectorcraft.exe' in out.lower()
+
+
+class GuiOpenError(RuntimeError):
+    """VectorCraft is running, so a master this run rewrites may be open (and a later save there would undo the update)."""
+
+
+def ensure_gui_closed(force: bool = False) -> None:
+    if gui_running():
+        if not force:
+            raise GuiOpenError('VectorCraft is running: close it (or at least every master this run rewrites) and run again, or pass --force')
+        warnings.warn('VectorCraft is running (--force): do not save any master it has open, or that save will overwrite this update.')
+
+
+def write_report(client: VectorCraftClient, report_dir: Path, *, title: str, before: Path, after: Path, details: Mapping[str, Any], ppi: int = 150) -> Path:
+    """Render ``before``/``after`` to PNG and write ``report.html`` + ``report.json`` side by side in ``report_dir``."""
+    report_dir.mkdir(parents=True, exist_ok=True)
+    before_png, after_png = report_dir.joinpath('before.png'), report_dir.joinpath('after.png')
+    client.run(input=before, exports=[before_png], ppi=ppi)
+    client.run(input=after, exports=[after_png], ppi=ppi)
+    report_dir.joinpath('report.json').write_text(json.dumps(details, indent=2, default=str), encoding='utf-8')
+    rows = ''.join(f"<tr><th>{html.escape(str(k))}</th><td><pre>{html.escape(json.dumps(v, indent=2, default=str))}</pre></td></tr>" for k, v in details.items())
+    page = f"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>{html.escape(title)}</title>
+<style>body{{font:14px system-ui,sans-serif;margin:16px}} .pair{{display:flex;gap:16px}} .pair figure{{margin:0;flex:1}} img{{width:100%;border:1px solid #ccc;background:#fff}} th{{text-align:left;vertical-align:top;padding-right:12px}} pre{{margin:0;white-space:pre-wrap}}</style></head>
+<body><h1>{html.escape(title)}</h1><div class="pair"><figure><figcaption>Before: {html.escape(before.name)}</figcaption><img src="before.png"></figure>
+<figure><figcaption>After: {html.escape(after.name)}</figcaption><img src="after.png"></figure></div><table>{rows}</table></body></html>"""
+    out = report_dir.joinpath('report.html')
+    out.write_text(page, encoding='utf-8')
+    return out
+
+
+def _report_dir(manifest: Manifest, fig: FigureSpec, action: str) -> Path:
+    tree = '' if manifest.tree == 'testing' else f'_{manifest.tree}'
+    return manifest.reports_dir.joinpath(f"{datetime.now():%Y-%m-%d_%H%M%S}{tree}_{fig.key}_{action}")
+
+
+# ==================================================================================================================== #
+# Commands                                                                                                             #
+# ==================================================================================================================== #
+
+def status(manifest: Manifest, keys: Optional[Sequence[str]] = None, *, settle_seconds: float = 0.0) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    for fig in manifest.select(keys):
+        row: Dict[str, Any] = {'figure': fig.key, 'static': fig.static, 'master': fig.master_file.as_posix(), 'master_exists': fig.master_file.is_file()}
+        if fig.note:
+            row['note'] = fig.note
+        if fig.hold:
+            row['hold'] = fig.hold
+        if not fig.static:
+            try:
+                choice: Optional[InputsChoice] = select_inputs(fig, settle_seconds=settle_seconds)
+            except FileNotFoundError as e:
+                choice, row['error'] = None, str(e)
+            row['use_inputs'] = choice.folder.name if choice else None
+            row['skipped_newer'] = [f'{name}: {why}' for name, why in choice.skipped] if choice else []
+            row['unslotted_in_used'] = unslotted_files(choice.folder, fig) if choice else []
+            row['warnings'] = choice.warnings if choice else []
+        rows.append(row)
+    ## END for fig in manifest.select(keys)...
+    return rows
+
+
+PANEL_HINTS: Tuple[str, ...] = ('.svg', '.pdf', '.png', SLOT_PREFIX)
+
+
+def layers(client: VectorCraftClient, fig: FigureSpec) -> List[Dict[str, Any]]:
+    """Panel-like objects in ``fig``'s master: names with a file extension or ``slot:``, plus every linked object."""
+    q = query_document(client, fig.master_file, list(PANEL_HINTS))
+    linked_ids = {l.get('id') for l in q.links}
+    rows: List[Dict[str, Any]] = []
+    for n in q.nodes.values():
+        if not any(h in n.name for h in PANEL_HINTS) and n.id not in linked_ids:
+            continue
+        link = q.link_of(n.id) or {}
+        rows.append({'id': n.id, 'name': n.name, 'kind': n.kind, 'visible': effective_visible(n, q.nodes), 'on_artboard': on_artboard(n.bounds, q.artboards),
+                     'bounds': {k: round(v, 1) for k, v in (n.bounds or {}).items()}, 'link': link.get('path'), 'link_status': q.check_status_of(n.id) or link.get('status')})
+    ## END for n in q.nodes.values()...
+    rows.sort(key=lambda r: (not r['visible'], not r['on_artboard'], r['name']))
+    return rows
+
+
+def migrate(client: VectorCraftClient, manifest: Manifest, fig: FigureSpec, *, date: Optional[str] = None, apply: bool = False, dry_run: bool = False, rebuild_pdfs: bool = False,
+            settle_seconds: float = 0.0) -> Dict[str, Any]:
+    """Replace ``fig``'s embedded panels with linked-PDF slots. Writes ``<master>__LINKED_REVIEW.pdf`` unless ``apply``."""
+    assert not fig.static, f'[{fig.key}] is static: nothing to migrate'
+    master = fig.master_file
+    choice = select_inputs(fig, date, settle_seconds=settle_seconds)
+    folder = choice.folder
+    assert_inside(folder, manifest.sandbox, f'[{fig.key}] inputs folder')
+    pdf_actions = {s.file: ensure_panel_pdf(client, folder, s.file, dry_run=dry_run, rebuild=rebuild_pdfs) for s in fig.slots}
+    pdfs = {stem: p for stem, (p, _a) in pdf_actions.items()}
+    query = query_document(client, master, migration_needles(fig))
+    boxes: Dict[str, PanelBox] = {}
+    with tempfile.TemporaryDirectory(prefix='linked_figures_') as scratch:
+        for stem, p in pdfs.items():
+            if not p.is_file():  ## dry-run before the PDF exists: measure a throwaway conversion, write nothing beside the inputs
+                p = Path(scratch).joinpath(f'{Path(stem).name}.pdf')
+                convert_svg_to_pdf(client, folder.joinpath(f'{stem}.svg'), p)
+            boxes[stem] = panel_box(client, p)
+        ## END for stem, p in pdfs.items()...
+    plan = plan_migration(fig, query, boxes, pdfs)
+    summary: Dict[str, Any] = {'figure': fig.key, 'tree': manifest.tree, 'master': master.as_posix(), 'inputs': folder.as_posix(), 'input_warnings': choice.warnings,
+                               'pdfs': {k: a for k, (_p, a) in pdf_actions.items()}, 'plan': asdict(plan)}
+    if dry_run or not plan.placements:
+        summary['result'] = 'dry-run' if dry_run else 'nothing to migrate'
+        return summary
+
+    work = master.parent
+    stage1 = work.joinpath(f'.{master.stem}.migrating1.pdf')
+    stage2 = work.joinpath(f'.{master.stem}.migrating2.pdf')
+    try:
+        ## 1) place every linked PDF (ids are only known afterwards)
+        steps = client.run(input=master, commands=[('file.place', {'path': p.pdf, 'link': True, 'rect': p.rect, 'crop': 'crop', 'showImportOptions': False}) for p in plan.placements] + [('file.saveCopy', {'path': str(stage1)})])
+        placed = [r['ids'][0] for r in _cmd_results(steps)[:len(plan.placements)]]
+        assert all(r.get('linked') for r in _cmd_results(steps)[:len(plan.placements)]), 'file.place did not link every panel'
+        ## 2) name the new slots, put each where its panel was in the stacking order, delete the old panels and hidden copies
+        cmds: List[Any] = []
+        for p, new_id in zip(plan.placements, placed):
+            cmds.append(('object.setProps', {'ids': [new_id], 'name': p.object_name}))
+            cmds.append(('layer.move', {'ids': [new_id], 'target': p.source_id, 'place': 'above'}))
+            cmds.append(('links.placementOptions', {'ids': [new_id], **(TOP_LEFT_100 if p.scale == 1.0 else KEEP_TRANSFORM)}))
+        ## END for p, new_id in zip(...)
+        if plan.delete_ids:
+            cmds.append(('object.setProps', {'ids': plan.delete_ids, 'locked': False}))
+            cmds.append(('layer.delete', {'ids': plan.delete_ids}))
+        cmds.append(('file.saveCopy', {'path': str(stage2)}))
+        client.run(input=stage1, commands=cmds)
+        verification = verify_master(client, stage2, fig, expected_pdfs=pdfs, sandbox=manifest.sandbox)
+        summary['verification'] = verification
+        if not verification['ok']:
+            raise RuntimeError(f"[{fig.key}] migrated document failed verification: {verification['problems']} (left at '{stage2.as_posix()}')")
+        if apply:
+            summary['backup'] = backup_master(fig, tag='pre-migrate').as_posix()
+            out = swap_into_place(stage2, fig)
+            conflicts = conflicted_copies(out)
+            if conflicts:
+                summary['dropbox_conflicts'] = conflicts
+        else:
+            out = master.with_name(f'{master.stem}__LINKED_REVIEW{master.suffix}')
+            os.replace(stage2, out)
+        summary['output'] = out.as_posix()
+        summary['report'] = write_report(client, _report_dir(manifest, fig, 'migrate' if apply else 'migrate-review'), title=f'{fig.key}: migrate to linked slots',
+                                         before=Path(summary.get('backup') or master), after=out, details=summary).as_posix()
+    finally:
+        for p in (stage1, stage2):
+            if p.exists() and (p != stage2 or summary.get('output')):
+                p.unlink()
+    return summary
+
+
+def update(client: VectorCraftClient, manifest: Manifest, fig: FigureSpec, *, date: Optional[str] = None, dry_run: bool = False, rebuild_pdfs: bool = False,
+           settle_seconds: float = 0.0) -> Dict[str, Any]:
+    """Relink every slot of ``fig`` to the chosen dated inputs folder, verify, back up, swap, report.
+
+    A figure whose slots already link those very files, all current, is left untouched (``result: up-to-date``).
+    """
+    assert fig.relinked, f'[{fig.key}] is ' + (f'on hold: {fig.hold}' if fig.hold else 'static: nothing to update')
+    master = fig.master_file
+    choice = select_inputs(fig, date, settle_seconds=settle_seconds)
+    folder = choice.folder
+    assert_inside(folder, manifest.sandbox, f'[{fig.key}] inputs folder')
+    q = query_document(client, master, [SLOT_PREFIX])
+    slot_ids: Dict[str, Any] = {}
+    problems: List[str] = []
+    for slot in fig.slots:
+        named = q.named(slot.object_name)
+        if len(named) != 1:
+            problems.append(f"{slot.object_name!r}: {len(named)} objects (run `migrate` first?)")
+        else:
+            slot_ids[slot.name] = named[0].id
+    ## END for slot in fig.slots...
+    if problems:
+        raise ValueError(f"[{fig.key}] master '{master.as_posix()}' is not ready: {problems}")
+    ## Never step back automatically: when the newest usable folder is older than what the slots already show (e.g. today's
+    ## folder is still being written), keep the master as it is. `--date` relinks to an older folder on purpose.
+    linked_dates = [d for d in (linked_input_date(fig, (q.link_of(nid) or {}).get('path')) for nid in slot_ids.values()) if d]
+    if date is None and linked_dates and folder.name < max(linked_dates):
+        return {'figure': fig.key, 'tree': manifest.tree, 'master': master.as_posix(), 'inputs': folder.as_posix(), 'result': 'kept',
+                'input_warnings': choice.warnings + [f"slots already link inputs from {max(linked_dates)}, newer than the newest usable folder {folder.name}: master left as is"],
+                'skipped_newer_inputs': [f'{n}: {w}' for n, w in choice.skipped]}
+    pdf_actions = {s.file: ensure_panel_pdf(client, folder, s.file, dry_run=dry_run, rebuild=rebuild_pdfs) for s in fig.slots}
+    pdfs = {stem: p for stem, (p, _a) in pdf_actions.items()}
+    before_bounds = {name: q.nodes[nid].bounds for name, nid in slot_ids.items()}
+    summary: Dict[str, Any] = {'figure': fig.key, 'tree': manifest.tree, 'master': master.as_posix(), 'inputs': folder.as_posix(), 'input_warnings': choice.warnings,
+                               'skipped_newer_inputs': [f'{n}: {w}' for n, w in choice.skipped], 'pdfs': {k: a for k, (_p, a) in pdf_actions.items()},
+                               'relink': {s.name: pdfs[s.file].as_posix() for s in fig.slots}, 'unslotted_inputs': unslotted_files(folder, fig)}
+    if dry_run:
+        summary['result'] = 'dry-run'
+        return summary
+    summary['panels'] = {s.name: file_fingerprint(pdfs[s.file]) for s in fig.slots}
+
+    current = all(_norm_path((q.link_of(slot_ids[s.name]) or {}).get('path')) == _norm_path(pdfs[s.file]) and q.check_status_of(slot_ids[s.name]) == 'ok' for s in fig.slots)
+    if current and all(a == 'existing' for _p, a in pdf_actions.values()):
+        summary['result'] = 'up-to-date'
+        return summary
+
+    tmp = master.parent.joinpath(f'.{master.stem}.updating.pdf')
+    try:
+        paths = [{'ids': [slot_ids[s.name]], 'path': str(pdfs[s.file])} for s in fig.slots]
+        options = {name: placement_options_for(before_bounds[name], q.link_of(nid)) for name, nid in slot_ids.items()}
+        summary['placement'] = options
+        client.run(input=master, commands=[('links.placementOptions', {'ids': [slot_ids[name]], **opts}) for name, opts in options.items()]
+                   + [('links.relink', {'paths': paths, 'scope': 'each'}), ('file.saveCopy', {'path': str(tmp)})])
+        verification = verify_master(client, tmp, fig, expected_pdfs=pdfs, sandbox=manifest.sandbox)
+        moved = {}
+        for name, info in verification['slots'].items():
+            b0, b1 = before_bounds.get(name), info.get('bounds')
+            if b0 and b1:
+                d = {k: round(b1[k] - b0[k], 3) for k in ('x', 'y', 'width', 'height')}
+                if any(abs(v) > BOUNDS_TOLERANCE_PT for v in d.values()):
+                    moved[name] = d
+        ## END for name, info in ...
+        verification['bounds_changed'] = moved  ## a page-size change upstream shows up here; the art is kept at 100%
+        summary['verification'] = verification
+        if not verification['ok']:
+            raise RuntimeError(f"[{fig.key}] updated document failed verification: {verification['problems']}")
+        summary['backup'] = backup_master(fig, tag='pre-update').as_posix()
+        swap_into_place(tmp, fig)
+        summary['output'] = master.as_posix()
+        summary['result'] = 'updated'
+        conflicts = conflicted_copies(master)
+        if conflicts:
+            summary['dropbox_conflicts'] = conflicts
+        summary['report'] = write_report(client, _report_dir(manifest, fig, 'update'), title=f'{fig.key}: update from {folder.name}', before=Path(summary['backup']), after=master, details=summary).as_posix()
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+    return summary
+
+
+def _thumb(client: VectorCraftClient, pdf: Path, png: Path, ppi: int = 100) -> Optional[str]:
+    try:
+        client.run(input=pdf, exports=[png], ppi=ppi)
+        return png.name
+    except Exception as e:  # a preview is a convenience; its failure must not fail the build
+        warnings.warn(f"preview of '{pdf}' failed: {e}")
+        return None
+
+
+def write_build_index(out_dir: Path, results: Mapping[str, Mapping[str, Any]], *, title: str) -> Path:
+    def cell(r: Mapping[str, Any]) -> str:
+        bits = []
+        upd = r.get('update') or {}
+        if upd.get('result'):
+            bits.append(f"<b>{html.escape(str(upd['result']))}</b> from {html.escape(Path(str(upd.get('inputs', ''))).name)}")
+        if upd.get('report'):
+            bits.append(f"<a href=\"{Path(upd['report']).as_uri()}\">before/after report</a>")
+        ver = r.get('verify') or {}
+        flagged = [('error', [r['error']] if r.get('error') else []),
+                   ('problem', ver.get('problems') or []),
+                   ('warning', list(upd.get('input_warnings') or []) + list(ver.get('warnings') or [])),
+                   ('unused new panel', upd.get('unslotted_inputs') or []),
+                   ('moved/resized', list(((upd.get('verification') or {}).get('bounds_changed') or {}).keys()))]
+        for label, items in flagged:
+            for it in items:
+                bits.append(f"<span class=\"{label.split()[0]}\">{html.escape(label)}: {html.escape(str(it))}</span>")
+        ## END for label, items in ...
+        return '<br>'.join(bits)
+    def row(key: str, r: Mapping[str, Any]) -> str:
+        css = 'ok' if r.get('ok') else 'bad'
+        img = f'<img src="{html.escape(r["preview"])}">' if r.get('preview') else ''
+        return f'<tr class="{css}"><th>{html.escape(key)}<br><small>{html.escape(str(r.get("published", "")))}</small></th><td>{img}</td><td>{cell(r)}</td></tr>'
+    rows = ''.join(row(key, r) for key, r in results.items())
+    page = f"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>{html.escape(title)}</title>
+<style>body{{font:14px system-ui,sans-serif;margin:16px}} table{{border-collapse:collapse}} td,th{{border-top:1px solid #ddd;padding:8px;vertical-align:top;text-align:left}}
+img{{width:320px;border:1px solid #ccc;background:#fff}} tr.bad th{{color:#b00}} .problem,.error{{color:#b00}} .warning,.unused,.moved{{color:#a60}}</style></head>
+<body><h1>{html.escape(title)}</h1><table>{rows}</table></body></html>"""
+    out = out_dir.joinpath('index.html')
+    out.write_text(page, encoding='utf-8')
+    return out
+
+
+def build(client: VectorCraftClient, manifest: Manifest, figs: Sequence[FigureSpec], *, date: Optional[str] = None, rebuild_pdfs: bool = False, settle_seconds: float = 0.0,
+          out_date: Optional[str] = None) -> Dict[str, Any]:
+    """Update every non-static figure, verify all, and copy each finished master (+ preview) to ``<final_dir>/<date>/``."""
+    out_dir = manifest.final_dir.joinpath(out_date or _date.today().isoformat())
+    results: Dict[str, Dict[str, Any]] = {}
+    for fig in figs:
+        r: Dict[str, Any] = {'static': fig.static, 'hold': fig.hold, 'master': fig.master_file.as_posix(), 'published': fig.published_name}
+        try:
+            if fig.relinked:
+                r['update'] = update(client, manifest, fig, date=date, rebuild_pdfs=rebuild_pdfs, settle_seconds=settle_seconds)
+            r['verify'] = verify_figure(client, manifest, fig)
+            r['ok'] = bool(r['verify']['ok'])
+        except Exception as e:  # report every figure, then fail
+            r['ok'], r['error'] = False, f'{type(e).__name__}: {e}'
+        results[fig.key] = r
+    ## END for fig in figs...
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for key, r in results.items():
+        if not r['ok']:
+            continue
+        fig = manifest.select([key])[0]
+        dst = out_dir.joinpath(fig.published_name)
+        shutil.copy2(fig.master_file, dst)
+        r['final'] = file_fingerprint(dst)
+        r['preview'] = _thumb(client, dst, dst.with_suffix('.png'))
+    ## END for key, r in results.items()...
+    summary = {'time': datetime.now().isoformat(timespec='seconds'), 'tree': manifest.tree, 'out_dir': out_dir.as_posix(), 'ok': all(r['ok'] for r in results.values()),
+               'failed': [k for k, r in results.items() if not r['ok']], 'figures': results}
+    ## the day's record covers every figure built into out_dir today: a partial build (--figures) updates its own entries only
+    record_path = out_dir.joinpath('build.json')
+    day: Dict[str, Any] = {}
+    if record_path.is_file():
+        try:
+            day = dict(json.loads(record_path.read_text(encoding='utf-8')).get('figures') or {})
+        except (ValueError, OSError):
+            day = {}
+    day.update(results)
+    day = {f.key: day[f.key] for f in manifest.figures if f.key in day}  ## manifest order
+    record = {**summary, 'ok': all(r.get('ok') for r in day.values()), 'failed': [k for k, r in day.items() if not r.get('ok')], 'figures': day}
+    record_path.write_text(json.dumps(record, indent=2, default=str), encoding='utf-8')
+    summary['index'] = write_build_index(out_dir, day, title=f"Figures build {out_dir.name} ({manifest.tree})").as_posix()
+    log_dir = manifest.reports_dir.joinpath(f"{datetime.now():%Y-%m-%d_%H%M%S}_{manifest.tree}_build")
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_dir.joinpath('build.json').write_text(json.dumps(summary, indent=2, default=str), encoding='utf-8')
+    return summary
+
+
+# ==================================================================================================================== #
+# CLI                                                                                                                  #
+# ==================================================================================================================== #
+
+def _print(obj: Any) -> None:
+    sys.stdout.write(json.dumps(obj, indent=2, default=str, ensure_ascii=False) + '\n')
+
+
+def sync_testing_tree_from_dropbox(sandbox: Path, *, dry_run: bool = False) -> Dict[str, List[str]]:
+    """Refresh the local testing tree from Dropbox via :func:`copy_dropbox_figures.sync` (inputs always; masters kept)."""
+    log = sync_dropbox_figures(DROPBOX_FIGURES_SOURCE, sandbox, n_dates=2, refresh=False, dry_run=dry_run)
+    sys.stderr.write(f"synced Dropbox -> {sandbox.as_posix()}: " + ', '.join(f'{k}={len(v)}' for k, v in log.items()) + '\n')
+    return log
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(prog='python linked_figures.py', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('command', choices=('status', 'layers', 'migrate', 'update', 'verify', 'build'))
+    parser.add_argument('--manifest', type=Path, default=None, help=f'default: {DEFAULT_MANIFEST}')
+    parser.add_argument('--tree', default=None, help="which tree the manifest's paths resolve in: 'testing' (default) or 'deploy'")
+    parser.add_argument('--figures', nargs='*', default=None, help='figure keys (default: all in the manifest)')
+    parser.add_argument('--date', default=None, help='YYYY-MM-DD inputs folder (default: newest complete one per figure)')
+    parser.add_argument('--settle-minutes', type=float, default=DEFAULT_SETTLE_MINUTES, help=f'skip inputs folders changed less than this long ago (default {DEFAULT_SETTLE_MINUTES:g} = off)')
+    parser.add_argument('--dry-run', action='store_true', help='report what would happen; write nothing')
+    parser.add_argument('--apply', action='store_true', help='migrate: rewrite the master itself (backed up) instead of writing a review copy')
+    parser.add_argument('--rebuild-pdfs', action='store_true', help='rebuild every panel PDF from its SVG even when the PDF is newer')
+    parser.add_argument('--force', action='store_true', help='write even though VectorCraft is running (do not save any master it has open)')
+    parser.add_argument('--no-sync', action='store_true', help='skip refreshing the testing tree from Dropbox before update/build (default is to sync)')
+    args = parser.parse_args(argv)
+
+    manifest = load_manifest(args.manifest, tree=args.tree)
+    settle = max(0.0, args.settle_minutes) * 60.0
+    figs = manifest.select(args.figures)
+    if args.command == 'status':
+        _print(status(manifest, args.figures, settle_seconds=settle))
+        return 0
+    client = VectorCraftClient()
+    if args.command == 'layers':
+        for fig in figs:
+            sys.stdout.write(f"===== {fig.key}: {fig.master_file.as_posix()}\n")
+            for r in layers(client, fig):
+                b = r['bounds']
+                flags = ('V' if r['visible'] else '-') + ('' if r['on_artboard'] else ' off-artboard')
+                link = f"  -> {r['link']} [{r['link_status']}]" if r['link'] else ''
+                sys.stdout.write(f"  {flags:14} {r['kind'][:16]:16} {r['name']!r:70} {b.get('width', 0):7.1f} x {b.get('height', 0):6.1f} @ ({b.get('x', 0):.1f}, {b.get('y', 0):.1f}){link}\n")
+        ## END for fig in figs...
+        return 0
+    if args.command == 'verify':
+        out = {fig.key: verify_figure(client, manifest, fig) for fig in figs}
+        _print(out)
+        return 0 if all(v['ok'] for v in out.values()) else 1
+    if args.command in ('update', 'build') and not args.no_sync and manifest.tree == 'testing':
+        sync_testing_tree_from_dropbox(manifest.sandbox)  ## real sync even for `update --dry-run`, so the report sees fresh inputs
+    writes = args.command in ('update', 'build') or (args.command == 'migrate' and args.apply)
+    if writes and not args.dry_run:
+        try:
+            ensure_gui_closed(args.force)
+        except GuiOpenError as e:
+            sys.stderr.write(f'REFUSED: {e}\n')
+            return 2
+    if args.command == 'build':
+        if args.dry_run:
+            sys.stderr.write('build has no --dry-run; use `update --dry-run` and `verify`\n')
+            return 2
+        summary = build(client, manifest, figs, date=args.date, rebuild_pdfs=args.rebuild_pdfs, settle_seconds=settle)
+        brief = {}
+        for k, r in summary['figures'].items():
+            result = (r.get('update') or {}).get('result') or ('static' if r['static'] else ('on hold' if r['hold'] else None))
+            brief[k] = {'ok': r['ok'], 'result': result, 'final': (r.get('final') or {}).get('path'), 'error': r.get('error'), 'problems': (r.get('verify') or {}).get('problems')}
+        ## END for k, r in summary['figures'].items()...
+        _print({k: v for k, v in summary.items() if k != 'figures'} | {'figures': brief})
+        return 0 if summary['ok'] else 1
+    failed = 0
+    for fig in figs:
+        if fig.static:
+            sys.stdout.write(f'[{fig.key}] static: skipped\n')
+            continue
+        if fig.hold and (args.command == 'update' or args.apply):
+            sys.stdout.write(f'[{fig.key}] on hold, skipped ({fig.hold}); remove `hold` from the manifest once decided\n')
+            continue
+        try:
+            if args.command == 'migrate':
+                result = migrate(client, manifest, fig, date=args.date, apply=args.apply, dry_run=args.dry_run, rebuild_pdfs=args.rebuild_pdfs, settle_seconds=settle)
+            else:
+                result = update(client, manifest, fig, date=args.date, dry_run=args.dry_run, rebuild_pdfs=args.rebuild_pdfs, settle_seconds=settle)
+            _print(result)
+        except Exception as e:  # report every figure, then fail
+            failed += 1
+            sys.stderr.write(f'FAILED [{fig.key}]: {e}\n')
+    ## END for fig in figs...
+    return 1 if failed else 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
