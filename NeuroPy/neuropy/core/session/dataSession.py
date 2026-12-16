@@ -120,10 +120,12 @@ class DataSession(HDF_SerializationMixin, DataSessionPanelMixin, NeuronUnitSlica
     
     @property
     def n_neurons(self):
-        return self.neurons.n_neurons
+        return self.neurons.n_neurons if self.neurons is not None else 0
     
     @property
     def spikes_df(self):
+        if self.flattened_spiketrains is None:
+            return pd.DataFrame({'aclu': pd.Series(dtype=np.int64), 't_seconds': pd.Series(dtype=np.float64), 't': pd.Series(dtype=np.float64), 't_rel_seconds': pd.Series(dtype=np.float64), 'neuron_type': pd.Series(dtype=object)})
         return self.flattened_spiketrains.spikes_df
     
     # Epochs properties __________________________________________________________________________________________________ #
@@ -168,9 +170,11 @@ class DataSession(HDF_SerializationMixin, DataSessionPanelMixin, NeuronUnitSlica
         copy_sess.epochs = copy_sess.epochs.time_slice(active_epoch_times[0], active_epoch_times[1])
         
         # update the copy_session's time_sliceable objects
-        copy_sess.neurons = copy_sess.neurons.time_slice(active_epoch_times[0], active_epoch_times[1]) # active_epoch_session_Neurons: Filter by pyramidal cells only, returns a core.
+        if copy_sess.neurons is not None:
+            copy_sess.neurons = copy_sess.neurons.time_slice(active_epoch_times[0], active_epoch_times[1]) # active_epoch_session_Neurons: Filter by pyramidal cells only, returns a core.
         copy_sess.position = copy_sess.position.time_slice(active_epoch_times[0], active_epoch_times[1]) # active_epoch_pos: active_epoch_pos's .time and start/end are all valid
-        copy_sess.flattened_spiketrains = copy_sess.flattened_spiketrains.time_slice(active_epoch_times[0], active_epoch_times[1]) # active_epoch_pos: active_epoch_pos's .time and start/end are all valid  
+        if copy_sess.flattened_spiketrains is not None:
+            copy_sess.flattened_spiketrains = copy_sess.flattened_spiketrains.time_slice(active_epoch_times[0], active_epoch_times[1]) # active_epoch_pos: active_epoch_pos's .time and start/end are all valid  
         
         if copy_sess.ripple is not None:
             copy_sess.ripple = copy_sess.ripple.time_slice(active_epoch_times[0], active_epoch_times[1]) 
@@ -186,6 +190,9 @@ class DataSession(HDF_SerializationMixin, DataSessionPanelMixin, NeuronUnitSlica
         
         if copy_sess.has_replays:            
             copy_sess.replay = copy_sess.replay.time_slicer.time_slice(active_epoch_times[0], active_epoch_times[1])
+
+        if getattr(copy_sess, 'clusterless_spike_events', None) is not None:
+            copy_sess.clusterless_spike_events = copy_sess.clusterless_spike_events.time_slice(active_epoch_times[0], active_epoch_times[1])
 
         return copy_sess
     
@@ -543,7 +550,7 @@ class DataSession(HDF_SerializationMixin, DataSessionPanelMixin, NeuronUnitSlica
     
 
     @classmethod
-    def perform_compute_non_running_epochs(cls, session, max_run_speed: float = 10.0, minimum_epoch_duration: float = 0.20, merging_adjacent_max_separation_sec: float = 0.01, speed_col_name: str = 'speed_xy', active_parameters=None, save_on_compute=False, **additional_df_metdata) -> Epoch:
+    def perform_compute_non_running_epochs(cls, session, max_run_speed: float = 10.0, minimum_epoch_duration: float = 0.20, merging_adjacent_max_separation_sec: float = 0.01, speed_col_name: str = 'speed_xy', active_parameters=None, save_on_compute=False, force_recompute=False, **additional_df_metdata) -> Epoch:
         """computes the low-speed non-running epochs and adds them to the session if they don't already exist there
 
         Args:
@@ -574,11 +581,22 @@ class DataSession(HDF_SerializationMixin, DataSessionPanelMixin, NeuronUnitSlica
 
         """
         extant_non_running_epochs_df = getattr(session, 'non_running_epochs', None)
+        needs_recompute: bool = True
         if (extant_non_running_epochs_df is not None):
-            print(f'already have extant_non_running_epochs_df: {extant_non_running_epochs_df}.\n\tskipping compute and loading previous...')
-            non_running_epochs_df: pd.DataFrame = ensure_dataframe(session.non_running_epochs)
-            epochs_obj = ensure_Epoch(deepcopy(non_running_epochs_df))
-        else:
+            ## check the metadata to see if it changed
+            prev_metadata = getattr(extant_non_running_epochs_df, 'attrs', {})
+            # prev_metadata = extant_non_running_epochs_df.epochs.getting_metadata()
+            max_run_speed_did_change = (prev_metadata is None) or ((prev_metadata.get('max_run_speed', None) != max_run_speed))
+            minimum_epoch_duration_did_change = ((prev_metadata.get('minimum_epoch_duration', None) != minimum_epoch_duration))
+            if (not max_run_speed_did_change) and (not minimum_epoch_duration_did_change) and (not force_recompute):
+                needs_recompute = False
+            
+            if (not needs_recompute):
+                print(f'already have extant_non_running_epochs_df: {extant_non_running_epochs_df}.\n\twith metadata: {prev_metadata}\n\tskipping compute and loading previous...')
+                non_running_epochs_df: pd.DataFrame = ensure_dataframe(session.non_running_epochs)
+                epochs_obj = ensure_Epoch(deepcopy(non_running_epochs_df))
+
+        if needs_recompute:
             print(f'recomputing non_running_epochs_df...')
             non_running_epochs_df: pd.DataFrame = session.position.compute_speed_info().position.detect_general_non_running_epochs(
                 max_run_speed=max_run_speed,

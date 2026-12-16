@@ -766,7 +766,7 @@ def partition(df: pd.DataFrame, partitionColumn: str, return_unique_values: bool
         return np.array([grouped_df.get_group(aValue) for aValue in unique_values], dtype=object) # dataframes split for each unique value in the column
          
 
-def partition_df(df: pd.DataFrame, partitionColumn: str, return_unique_values: bool=True)-> Union[Tuple[NDArray, List[pd.DataFrame]], List[pd.DataFrame]]:
+def partition_df(df: pd.DataFrame, partitionColumn: str, return_unique_values: bool=True, dropna: bool=False)-> Union[Tuple[NDArray, List[pd.DataFrame]], List[pd.DataFrame]]:
     """ splits a DataFrame df on the unique values of a specified column (partitionColumn) to return a unique DataFrame for each unique value in the column.
 
     USEFUL NOTE: to get a dict, do `partitioned_dfs = dict(zip(*partition_df(spikes_df, partitionColumn='new_epoch_IDX')))`
@@ -781,12 +781,30 @@ def partition_df(df: pd.DataFrame, partitionColumn: str, return_unique_values: b
 
     History: refactored from `pyphoplacecellanalysis.PhoPositionalData.analysis.helpers`
     """
-    unique_values = np.unique(df[partitionColumn]) # array([ 0,  1,  2,  3,  4,  7, 11, 12, 13, 14])
-    grouped_df = df.groupby([partitionColumn]) #  Groups on the specified column.
-    if return_unique_values:
-        return unique_values, [grouped_df.get_group(aValue) for aValue in unique_values] # dataframes split for each unique value in the column
+    ## workaround fix for `TypeError: '<' not supported between instances of 'str' and 'float'` when an object-valued column (such a a 'str' column) contains np.nan
+    ### logic from `neuropy.get_column_unique_values_dict(columns_include_subset=[partitionColumn])`
+    col = df[partitionColumn]
+    if (col.dtype == 'object'):
+        unique_values = col.unique()
     else:
-        return [grouped_df.get_group(aValue) for aValue in unique_values] # dataframes split for each unique value in the column
+        unique_values = np.unique(col)
+
+    grouped_df = df.groupby([partitionColumn], dropna=dropna) #  Groups on the specified column.
+    if dropna:
+        unique_values = unique_values[pd.notna(unique_values)]
+
+    partitioned_dfs_list = []
+    for aValue in unique_values:
+        if pd.isna(aValue):
+            partitioned_dfs_list.append(df[col.isna()])
+        else:
+            partitioned_dfs_list.append(grouped_df.get_group(aValue))
+    ## END for aValue in unique_values...
+
+    if return_unique_values:
+        return unique_values, partitioned_dfs_list # dataframes split for each unique value in the column
+    else:
+        return partitioned_dfs_list # dataframes split for each unique value in the column
     
 
 def partition_df_dict(df: pd.DataFrame, partitionColumn: str)-> Dict[Any, pd.DataFrame]:
@@ -1107,8 +1125,8 @@ def _do_partition_df_dict(df: pd.DataFrame, partitionColumn: Union[str, Tuple[st
             ## finished recursively expanding
             return (df, [*prev_keys])
         else:
-            # Make a copy to avoid modifying the original list
-            remaining_columns = partitionColumn.copy()
+            # Copy into a list so tuples work and the original sequence is not mutated
+            remaining_columns = list(partitionColumn)
             # Get the current column to partition on
             curr_partition_column_name = remaining_columns.pop(0)
             
@@ -1121,15 +1139,15 @@ def _do_partition_df_dict(df: pd.DataFrame, partitionColumn: Union[str, Tuple[st
             
             # Otherwise, recursively partition each dataframe in the current dictionary
             out_final_dict = {}
+            current_path = [*prev_keys, curr_partition_column_name]
+            updated_keys = current_path  # fallback if there are no subsets to recurse into
             for key, sub_df in curr_df_dict.items():
                 # Recursively partition the sub-dataframe with remaining columns
-                nested_dict, updated_keys = _do_partition_df_dict(
-                    df=sub_df, 
-                    partitionColumn=remaining_columns, 
-                    prev_keys=[*prev_keys, curr_partition_column_name]
-                )
+                nested_dict, nested_keys = _do_partition_df_dict(df=sub_df, partitionColumn=remaining_columns, prev_keys=current_path)
                 out_final_dict[key] = nested_dict
-                
+                updated_keys = nested_keys  # sibling subsets share the same remaining column path
+            ## END for key, sub_df in curr_df_dict.items()....
+
             return (out_final_dict, updated_keys)
 
 # ## TESTING 2025-03-17 16:15 
@@ -1267,16 +1285,17 @@ class PhoDataframeAccessor:
     #     return partition_df_dict(df=self._df, partitionColumn=partitionColumn) 
     
 
-    def partition_df_dict(self, partitionColumn: Union[str, Tuple[str]]) -> Dict[Any, pd.DataFrame]:
+    def partition_df_dict(self, partitionColumn: Union[str, Tuple[str], List[str]]) -> Dict[Any, pd.DataFrame]:
         """ splits a DataFrame df on the unique values of a specified column (partitionColumn) to return a unique DataFrame for each unique value in the column.
+
+        If `partitionColumn` is a sequence of column names, recursively partitions each subset to build a nested dictionary.
         """
         if isinstance(partitionColumn, str):
-            return partition_df_dict(df=self._df, partitionColumn=partitionColumn) 
+            return partition_df_dict(df=self._df, partitionColumn=partitionColumn)
         else:
             ## a list of columns to partition on, building a nested dictionary
-            for a_partition_column in partitionColumn:
-                a_df_dict: Dict[str, pd.DataFrame] = self._df.pho.partition_df_dict(partitionColumn='known_named_decoding_epochs_type')
-
+            result_dict, _keys_path = _do_partition_df_dict(df=self._df, partitionColumn=list(partitionColumn))
+            return result_dict
 
 
 

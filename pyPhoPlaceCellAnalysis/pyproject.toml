@@ -1,6 +1,6 @@
 [project]
 name = "pyphoplacecellanalysis"
-version = "0.3.7"
+version = "0.3.9"
 description = ""
 authors = [{ name = "Pho Hale", email = "halechr@umich.edu" }]
 requires-python = ">=3.9,<3.12"
@@ -29,7 +29,7 @@ dependencies = [
     "napari[pyqt5]>=0.4.18,<0.5",
     "napari-animated-gif-io>=0.1.2,<0.2",
     "napari-animation>=0.0.8,<0.0.9",
-    "panel>=1.2.3,<2",
+    "panel>=1.4,<2",
     "params>=0.9.0,<0.10",
     "jupyter-bokeh>=3.0.7,<4",
     "pyqt-builder>=1.15.3,<2",
@@ -45,10 +45,19 @@ dependencies = [
     "numpy>=1.23.5",
     "pyclustering>=0.10.1.2",
     "silx>=2.2.0,<3",
+    "numba>=0.57,<0.62",
+    "replay-trajectory-classification>=1.4.1",
+    "spyglass-neuro",
+    "non-local-detector>=0.6.9",
+    "wandb>=0.26.1",
+    "awkward>=2.8.12",
+    "diptest>=0.12.0",
+    "figure-scale>=0.1.0",
 ]
 
 [dependency-groups]
 dev = [
+    "lxml-html-clean>=0.4.0,<1",
     "pytest>=7.2.1,<8",
     "ipython>=8.9.0,<9",
     "viztracer>=0.15.6,<0.16",
@@ -69,8 +78,9 @@ gui = [
     "loguru>=0.6.0,<0.7",
     "pyopengl>=3.1.6,<4",
     "mpl-multitab",
-    "patchworklib>=0.6.1,<0.7",
+    "patchworklib>=0.5.2,<0.6",
     "pyqt-responsive-label>=0.0.3,<0.0.4",
+    "vedo",
 ]
 testing = [
     "bcubed>=1.5",
@@ -88,13 +98,11 @@ default-groups = [
 [tool.uv.sources]
 ansi2html = { git = "https://github.com/CommanderPho/ansi2html.git", rev = "main" }
 mpl-multitab = { git = "https://github.com/CommanderPho/mpl-multitab.git", rev = "pho_compat" }
-neuropy = { workspace = true }
+neuropy = { path = "../NeuroPy", editable = true }
 pybursts = { git = "https://github.com/CommanderPho/pybursts.git", rev = "master" }
-pyphocorehelpers = { workspace = true }
-silx = { workspace = true }
-
-pyqode-core = {path = "../pyqode.core/dist/current.whl"} # pyqode_core-3.0.0-py2.py3-none-any.whl
-pyqode-python = {path = "../pyqode.python/dist/current.whl"}
+pyphocorehelpers = { path = "../pyPhoCoreHelpers", editable = true }
+vedo = { git = "https://github.com/CommanderPho/vedo.git", rev = "feature/merge-upstream" }
+spyglass-neuro = { path = "../spyglass", editable = true }
 
 [build-system]
 requires = ["hatchling"]

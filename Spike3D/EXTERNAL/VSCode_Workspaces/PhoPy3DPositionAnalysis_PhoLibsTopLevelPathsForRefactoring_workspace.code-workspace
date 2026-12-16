@@ -15,6 +15,15 @@
 		},
 		{
 			"path": "../../../SCRIPTS"
+		},
+		{
+			"path": "../../../bapun_sess_init_scripts"
+		},
+		{
+			"path": "../../../bombcell"
+		},
+		{
+			"path": "../../../spyglass"
 		}
 	],
 	"settings": {

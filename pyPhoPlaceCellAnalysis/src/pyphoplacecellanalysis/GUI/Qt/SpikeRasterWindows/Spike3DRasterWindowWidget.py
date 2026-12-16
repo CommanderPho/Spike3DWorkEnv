@@ -63,8 +63,7 @@ class Spike3DRasterWindowWidget(GlobalConnectionManagerAccessingMixin, SpikeRast
     
     # enable_debug_print = True
     enable_debug_print = False
-    enable_interaction_events_debug_print = True
-    # enable_interaction_events_debug_print = False
+    enable_interaction_events_debug_print = False
     
     enable_smooth_scrolling_animation = False # if True, scrolling will be animated
     
@@ -225,6 +224,19 @@ class Spike3DRasterWindowWidget(GlobalConnectionManagerAccessingMixin, SpikeRast
             parent (_type_, optional): _description_. Defaults to None.
         """
         QtWidgets.QWidget.__init__(self, parent=parent) # note kwargs (`self=self`), as in `QtWidgets.QWidget.__init__(self=self, parent=parent)` results in `TypeError: descriptor '__init__' of 'sip.simplewrapper' object needs an argument`
+
+        if params_kwargs is None:
+            params_kwargs = {}
+
+        self.params = VisualizationParameters(self.applicationName, _menu_action_history_list=[], type_of_3d_plotter=type_of_3d_plotter, is_crosshair_trace_enabled=False, debug_print=False, **params_kwargs)
+        self.params.type_of_3d_plotter = type_of_3d_plotter
+        self.params._menu_action_history_list = []
+        self.params.base_context_window_title = None
+        self.params.dynamic_dock_window_title_suffix = None
+        self.params.launcher_display_suffix = None
+        self.params.window_title = self.applicationName
+
+        ## .params is needed before `self.ui.setupUi(self)` to allow titles to work
         self.ui = Ui_RootWidget()
         self.ui.setupUi(self) # builds the design from the .ui onto this widget.
         
@@ -242,12 +254,7 @@ class Spike3DRasterWindowWidget(GlobalConnectionManagerAccessingMixin, SpikeRast
         # self.ui.splitter.setStretchFactor(0, 5) # have the top widget by 3x the height as the bottom widget
         # self.ui.splitter.setStretchFactor(1, 1) # have the top widget by 3x the height as the bottom widget        
         
-        if params_kwargs is None:
-            params_kwargs = {}
 
-        self.params = VisualizationParameters(self.applicationName, _menu_action_history_list=[], type_of_3d_plotter=type_of_3d_plotter, is_crosshair_trace_enabled=False, debug_print=False, **params_kwargs)
-        self.params.type_of_3d_plotter = type_of_3d_plotter
-        self.params._menu_action_history_list = []
         # Helper Mixins: INIT:
         
         self.SpikeRasterBottomFrameControlsMixin_on_init()
@@ -259,6 +266,10 @@ class Spike3DRasterWindowWidget(GlobalConnectionManagerAccessingMixin, SpikeRast
         self.SpikeRasterLeftSidebarControlsMixin_on_setup()
         self.SpikeRasterRightSidebarOwningMixin_on_setup()
         
+        ## fix spikes_df's time_variable_name and time columns so that it uses 't_rel_second' on kdiba sessions
+        curr_spikes_df = curr_spikes_df.spikes.fixing_time_column()
+        active_time_variable_name = curr_spikes_df.spikes.time_variable_name
+        print(f'\tactive_time_variable_name: "{active_time_variable_name}"')
         self.initUI(curr_spikes_df, core_app_name=application_name, window_duration=window_duration, window_start_time=window_start_time, neuron_colors=neuron_colors, neuron_sort_order=neuron_sort_order, type_of_3d_plotter=self.params.type_of_3d_plotter)
         
         # Update the windows once before showing the UI:
@@ -383,8 +394,7 @@ class Spike3DRasterWindowWidget(GlobalConnectionManagerAccessingMixin, SpikeRast
             
             self.ui.bottom_bar_connections.append(self.ui.bottomPlaybackControlBarWidget.jump_specific_time.connect(self.perform_jump_specific_timestamp_only))
             self.ui.bottom_bar_connections.append(self.ui.bottomPlaybackControlBarWidget.jump_specific_time_window.connect(lambda start_t, end_t: self.perform_jump_specific_timestamp(start_t, (end_t - start_t))))
-            
-
+            self.ui.bottom_bar_connections.append(self.ui.spike_raster_plt_2d.spikes_window.timeWindow.window_changed_signal.connect(self._on_drive_spikes_window_time_changed))
 
             # self.ui.bottom_bar_connections.append(self.ui.bottomPlaybackControlBarWidget.jump_specific_time.connect(self.update_animation)
             # self.ui.bottom_bar_connections.append(self.ui.bottomPlaybackControlBarWidget.jump_specific_time.connect((lambda new_time: self.update_animation(new_time))))
@@ -412,7 +422,7 @@ class Spike3DRasterWindowWidget(GlobalConnectionManagerAccessingMixin, SpikeRast
         # Set Window Title Options:
         if self.applicationName is not None:
             # self.setWindowFilePath(str(sess.filePrefix.resolve()))
-            self.setWindowTitle(f'{self.applicationName}') # f'Spike Raster Window - {secondary_active_config_name} - {str(sess.filePrefix.resolve())}'
+            self.set_base_context_window_title(f'{self.applicationName}', clear_dynamic_suffix=True) # f'Spike Raster Window - {secondary_active_config_name} - {str(sess.filePrefix.resolve())}'
 
         ## Scrolling Properties:
         self._scheduledAnimationSteps = 0
@@ -459,27 +469,27 @@ class Spike3DRasterWindowWidget(GlobalConnectionManagerAccessingMixin, SpikeRast
 
     @function_attributes(short_name=None, tags=['interactivity', 'event', 'scrolling', 'children'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2024-12-18 10:29', related_items=[])
     def update_scrolling_event_filters(self, debug_print=False):
-        """ enables scrollability in the added matplotlib views just like the two upper views 
-        
-        Needs to be done when any new child widget is added, right?
-        
-        """
-        #   .installEventFilter(self)
-        ## Install the event filter in the 2D View to enable scroll wheel events:
+        """ enables scrollability in the added matplotlib and pyqtgraph docked views just like the upper views """
         if self.ui.spike_raster_plt_2d is not None: 
             if self.ui.spike_raster_plt_2d.ui.matplotlib_view_widgets is not None:
                 for a_name, a_time_sync_widget in self.ui.spike_raster_plt_2d.ui.matplotlib_view_widgets.items():
                     if debug_print:
                         print(f'a_name: {a_name}')
-                        
+                    # Skip overview scroller so wheel scrolling over docked active-window tracks drives timeline smoothly:
+                    if a_name in ('rasters[raster_overview]', 'interval_overview'):
+                        continue
                     try:
-                        # a_time_sync_widget.installEventFilter(self) # plots.preview_overview_scatter_plot is a ScatterPlotItem ... does it have to be a pyqtgraph subclass to do this? I'm worried it does
-                        a_time_sync_widget.ui.canvas.installEventFilter(self)
-                    except KeyError as e:
-                        ## expect `KeyError: 'canvas'` for pyqtgraph-based sync widgets (as opposed to matplotlib-based ones)
-                        pass ## just skip
-                    except Exception as e:
+                        if hasattr(a_time_sync_widget, 'is_pyqtgraph_based') and a_time_sync_widget.is_pyqtgraph_based():
+                            root_gfx = a_time_sync_widget.getRootGraphicsLayoutWidget()
+                            if (root_gfx is not None) and (root_gfx.viewport() is not None):
+                                root_gfx.viewport().installEventFilter(self)
+                        else:
+                            a_time_sync_widget.ui.canvas.installEventFilter(self)
+                    except (KeyError, AttributeError):
+                        pass
+                    except Exception:
                         raise
+                ## END for a_name, a_time_sync_widget in self.ui.spike_raster_plt_2d.ui.matplotlib_view_widgets.items()....
 
 
 
@@ -574,6 +584,16 @@ class Spike3DRasterWindowWidget(GlobalConnectionManagerAccessingMixin, SpikeRast
     ##################################
     
 
+    @pyqtExceptionPrintingSlot(float, float)
+    def _on_drive_spikes_window_time_changed(self, start_t: float, end_t: float = None):
+        """Refresh bottom and left playback controls when the 2D driver spikes_window TimeWindow changes (region drag, wheel via window_scrolled, jumps, duration edits)."""
+        # SignalProxy packs (start_t, end_t) into a single tuple arg — unpack if needed:
+        if end_t is None and isinstance(start_t, (tuple, list)) and len(start_t) == 2:
+            start_t, end_t = start_t
+        self.SpikeRasterBottomFrameControlsMixin_on_window_update(start_t, end_t)
+        self.SpikeRasterLeftSidebarControlsMixin_on_window_update(start_t, end_t)
+
+
     @pyqtExceptionPrintingSlot(float)
     def update_animation(self, next_start_timestamp: float):
         """ Actually updates the animation given the next_start_timestep
@@ -588,12 +608,8 @@ class Spike3DRasterWindowWidget(GlobalConnectionManagerAccessingMixin, SpikeRast
         self.spike_raster_plt_2d.update_scroll_window_region(next_start_timestamp, next_end_timestamp, block_signals=True) # self.spike_raster_plt_2d.window_scrolled should be emitted        
         # signal emit:
         self.spike_raster_plt_2d.window_scrolled.emit(next_start_timestamp, next_end_timestamp)
-        # update_scroll_window_region
-        # self.ui.spike_raster_plt_3d.spikes_window.update_window_start_end(self.ui.spike_raster_plt_2d.spikes_window.active_time_window[0], self.ui.spike_raster_plt_2d.spikes_window.active_time_window[1])
-        # self.bottom_playback_control_bar_widget.on_window_changed(next_start_timestamp, next_end_timestamp) ## direct
-        self.SpikeRasterBottomFrameControlsMixin_on_window_update(next_start_timestamp, next_end_timestamp) ## indirect 
-        self.SpikeRasterLeftSidebarControlsMixin_on_window_update(next_start_timestamp, next_end_timestamp)
-        
+        # Bottom/left bars: refreshed via spikes_window.timeWindow.window_changed_signal -> _on_drive_spikes_window_time_changed
+
 
     @pyqtExceptionPrintingSlot(int)
     def shift_animation_frame_val(self, shift_frames: int):
@@ -685,26 +701,27 @@ class Spike3DRasterWindowWidget(GlobalConnectionManagerAccessingMixin, SpikeRast
     def on_render_window_duration_valueChanged(self, updated_val):
         if self.enable_debug_print:
             print(f'Spike3DRasterWindowWidget.on_render_window_duration_valueChanged(updated_val: {updated_val})')
-
-        # Add a guard to prevent circular updates
-        if abs(self.render_window_duration - updated_val) < 1e-6:
-            # Skip if value is essentially the same
+        if getattr(self, '_updating_window_programmatically', False):
             return
-            
-        old_value = deepcopy(self.render_window_duration)
-        self.render_window_duration = updated_val
-        
-        window_duration = float(updated_val)
-        if window_duration is not None:
-            if abs(window_duration - self.animation_active_time_window.window_duration) > 1e-6:
-                if self.enable_debug_print:
-                    print(f'\ton_render_window_duration_valueChanged(updated_val: {updated_val}): window_duration changed: new_window_duration {window_duration} != self.animation_active_time_window.window_duration: {self.animation_active_time_window.window_duration}')
-                # Block programmatic updates from triggering more signals
-                self._updating_window_programmatically = True
-                try:
-                    self.animation_active_time_window.timeWindow.window_duration = window_duration
-                finally:
-                    self._updating_window_programmatically = False
+        try:
+            window_duration = float(updated_val)
+        except (TypeError, ValueError):
+            return
+        if not np.isfinite(window_duration):
+            return
+        max_dur = max(1.0, float(self.total_data_duration) * 1.05) if np.isfinite(self.total_data_duration) and (self.total_data_duration > 0) else 100000.0
+        window_duration = float(np.clip(window_duration, 0.005, max_dur))
+        # Add a guard to prevent circular updates
+        if abs(self.render_window_duration - window_duration) < 1e-6:
+            return
+        self._updating_window_programmatically = True
+        try:
+            curr_start = float(self.animation_active_time_window.active_window_start_time)
+            next_end = curr_start + window_duration
+            self.spike_raster_plt_2d.update_scroll_window_region(curr_start, next_end, block_signals=True)
+            self.spike_raster_plt_2d.window_scrolled.emit(curr_start, next_end)
+        finally:
+            self._updating_window_programmatically = False
                     
 
         # old_value = deepcopy(self.render_window_duration)
@@ -875,15 +892,16 @@ class Spike3DRasterWindowWidget(GlobalConnectionManagerAccessingMixin, SpikeRast
         """
         if self.enable_debug_print:
             print(f'Spike3DRasterWindowWidget.perform_jump_specific_timestamp(next_start_timestamp: {next_start_timestamp}, window_duration: {window_duration})')
-        
-        # Set the window_duration first so it fits the window:
-        if window_duration is not None:
-            if window_duration != self.animation_active_time_window.window_duration:
-                if self.enable_debug_print:
-                    print(f'perform_jump_specific_timestamp(): window_duration changed: new_window_duration {window_duration} != self.animation_active_time_window.window_duration: {self.animation_active_time_window.window_duration}')
-                self.animation_active_time_window.timeWindow.window_duration = window_duration
-                # TODO 2023-03-29 19:18: - [ ] See if anything needs to be updated manually when window duration changes.
-        self.update_animation(next_start_timestamp)
+        if (next_start_timestamp is None) or (not np.isfinite(next_start_timestamp)):
+            return
+        if (window_duration is not None) and np.isfinite(window_duration) and (window_duration > 0.0):
+            max_dur = max(1.0, float(self.total_data_duration) * 1.05) if np.isfinite(self.total_data_duration) and (self.total_data_duration > 0) else 100000.0
+            clamped_dur = float(np.clip(window_duration, 0.005, max_dur))
+            next_end_timestamp = float(next_start_timestamp) + clamped_dur
+            self.spike_raster_plt_2d.update_scroll_window_region(float(next_start_timestamp), next_end_timestamp, block_signals=True)
+            self.spike_raster_plt_2d.window_scrolled.emit(float(next_start_timestamp), next_end_timestamp)
+            return
+        self.update_animation(float(next_start_timestamp))
         
 
 
@@ -1154,6 +1172,15 @@ class Spike3DRasterWindowWidget(GlobalConnectionManagerAccessingMixin, SpikeRast
         # _out_args = []
         # _out_args = {}
         _all_outputs_dict = {}
+
+        ## unless other context is provided, default to using the global context
+        active_session_configuration_context = kwargs.get('active_session_configuration_context', None)
+        if (active_session_configuration_context is None):
+            ## get default global context:
+            global_epoch_name: str = curr_active_pipeline.find_Global_epoch_name()
+            global_epoch_context = curr_active_pipeline.filtered_contexts[global_epoch_name]
+            active_session_configuration_context = deepcopy(global_epoch_context) # e.g. IdentifyingContext(format_name='bapun',animal='RatJ',session_name='Day3TwoNovel',filter_name='maze_GLOBAL')
+            kwargs['active_session_configuration_context'] = active_session_configuration_context
         
         if len(found_spike_raster_windows) < 1:
             # no existing spike_raster_windows. Make a new one
@@ -1218,7 +1245,7 @@ class Spike3DRasterWindowWidget(GlobalConnectionManagerAccessingMixin, SpikeRast
         complete_session_context_window_title_str: str = complete_session_context.get_description(separator='|', include_property_names=False) # 'kdiba|gor01|two|2006-6-07_16-40-19|normal_computed|[1, 2, 4, 6, 7, 8, 9]|5.0'
         spike_raster_window.params.window_title = f"Spike Raster Window - {complete_session_context_window_title_str}" # Updates `spike_raster_window.params.window_title`
         # spike_raster_window.window().setWindowTitle(spike_raster_window.params.window_title) ## sets the window title
-        spike_raster_window.setWindowTitle(spike_raster_window.params.window_title)
+        spike_raster_window.set_base_context_window_title(spike_raster_window.params.window_title, clear_dynamic_suffix=True)
         # return spike_raster_window, (active_2d_plot, active_3d_plot, main_graphics_layout_widget, main_plot_widget, background_static_scroll_plot_widget)
         
 
@@ -1559,11 +1586,7 @@ class Spike3DRasterWindowWidget(GlobalConnectionManagerAccessingMixin, SpikeRast
             active_raster_plot = self.spike_raster_plt_3d # <pyphoplacecellanalysis.GUI.PyQtPlot.Widgets.SpikeRasterWidgets.Spike2DRaster.Spike2DRaster at 0x196c7244280>
             assert active_raster_plot is not None
 
-
-        ## Backup Existing Colors:
-        # _plot_backup_colors = ColorData.backup_raster_colors(active_raster_plot) # note that they are all 0.0-1.0 format. RGBA
-        # deepcopy(active_raster_plot.params.neuron_qcolors) #, active_raster_plot.params.neuron_qcolors_map
-
+        ## get the widgets:
         rightSideContainerWidget = self.ui.rightSideContainerWidget # pyphoplacecellanalysis.GUI.Qt.ZoomAndNavigationSidebarControls.Spike3DRasterRightSidebarWidget.Spike3DRasterRightSidebarWidget
         right_sidebar_contents_container_dockarea = rightSideContainerWidget.right_sidebar_contents_container_dockarea
 
@@ -1642,6 +1665,8 @@ class Spike3DRasterWindowWidget(GlobalConnectionManagerAccessingMixin, SpikeRast
             ## Build Connections to signals:
             _connections_list = []
             def _on_update_rendered_intervals(active_2d_plot):
+                """ I believe used to update the epoch items after updating them in UI
+                """
                 print(f'_on_update_rendered_intervals(...)')
                 _legends_dict = active_2d_plot.build_or_update_all_epoch_interval_rect_legends()
                 epoch_display_configs = active_2d_plot.extract_interval_display_config_lists()
@@ -1672,21 +1697,6 @@ class Spike3DRasterWindowWidget(GlobalConnectionManagerAccessingMixin, SpikeRast
 
         # Display the sidebar:
         self.set_right_sidebar_visibility(True)
-
-
-    # @property
-    # def dock_tree_sidebar_widget(self) -> Optional[DockAreaDocksTree]:
-    #     """The dock_tree_sidebar_widget property."""
-    #     ## Get 2D or 3D Raster from spike_raster_window
-    #     active_raster_plot = self.spike_raster_plt_2d # <pyphoplacecellanalysis.GUI.PyQtPlot.Widgets.SpikeRasterWidgets.Spike2DRaster.Spike2DRaster at 0x196c7244280>
-    #     if active_raster_plot is None:
-    #         active_raster_plot = self.spike_raster_plt_3d # <pyphoplacecellanalysis.GUI.PyQtPlot.Widgets.SpikeRasterWidgets.Spike2DRaster.Spike2DRaster at 0x196c7244280>
-    #         if active_raster_plot is None:
-    #             ## no available raster plots
-    #             return None
-
-    #     return active_raster_plot.ui.dockarea_dock_managing_tree_widget
-    
 
 
     @function_attributes(short_name=None, tags=['widget', 'dock_area_managing_tree', 'interactive', 'right-sidebar'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2025-01-28 07:22', related_items=['DockAreaDocksTree'])
@@ -1974,8 +1984,51 @@ class Spike3DRasterWindowWidget(GlobalConnectionManagerAccessingMixin, SpikeRast
             
 
 
+    def _set_window_title_direct(self, desired_window_title: str):
+        """Direct window title setter that bypasses title policy composition."""
+        win = self.window()
+        if win is self:
+            super().setWindowTitle(desired_window_title)
+        else:
+            win.setWindowTitle(desired_window_title)
+
+    def compose_window_title(self, base_context_title: Optional[str], dynamic_dock_title: Optional[str] = None, launcher_display_suffix: Optional[str] = None) -> str:
+        """Composes final title as `<base> - <suffix>` when suffix exists."""
+        active_base_context_title: str = (base_context_title or self.applicationName or "Spike Raster Window")
+        active_dynamic_dock_title = (dynamic_dock_title or "").strip()
+        if len(active_dynamic_dock_title) > 0:
+            active_base_context_title = f"{active_base_context_title} - {active_dynamic_dock_title}"
+        active_launcher_display_suffix = (launcher_display_suffix or "").strip()
+        if len(active_launcher_display_suffix) == 0:
+            return active_base_context_title
+        return f"{active_base_context_title} - {active_launcher_display_suffix}"
+
+    def _apply_composed_window_title(self):
+        """Rebuilds the window title from immutable base + optional dynamic suffix."""
+        active_composed_window_title: str = self.compose_window_title(self.params.base_context_window_title, self.params.dynamic_dock_window_title_suffix, self.params.launcher_display_suffix)
+        self.params.window_title = active_composed_window_title
+        self._set_window_title_direct(active_composed_window_title)
+        return active_composed_window_title
+
+    def set_base_context_window_title(self, base_context_title: str, clear_dynamic_suffix: bool = False):
+        """Sets immutable base context title and reapplies composed title."""
+        self.params.base_context_window_title = base_context_title
+        if clear_dynamic_suffix:
+            self.params.dynamic_dock_window_title_suffix = None
+        return self._apply_composed_window_title()
+
+    def set_dynamic_window_title_suffix(self, dynamic_dock_title: Optional[str]):
+        """Sets dock/operation suffix while preserving base session context."""
+        self.params.dynamic_dock_window_title_suffix = dynamic_dock_title
+        return self._apply_composed_window_title()
+
+    def set_launcher_display_suffix(self, launcher_display_suffix: Optional[str]):
+        """Sets launcher/notebook suffix while preserving base session context."""
+        self.params.launcher_display_suffix = (launcher_display_suffix.strip() or None) if (launcher_display_suffix is not None) else None
+        return self._apply_composed_window_title()
+
     def setWindowTitle(self, desired_window_title: str):
-        """ passthrough support for setting the window title
+        """Policy-aware window title setter.
         
         Prevents having to use `spike_raster_window.window().setWindowTitle(desired_window_title)`.
         
@@ -1984,13 +2037,21 @@ class Spike3DRasterWindowWidget(GlobalConnectionManagerAccessingMixin, SpikeRast
             desired_window_title: str = curr_active_pipeline.get_complete_session_identifier_string() # 'kdiba_gor01_two_2006-6-07_16-40-19__withNormalComputedReplays-qclu_[1, 2, 4, 6, 7, 8, 9]-frateThresh_5.0'
             spike_raster_window.setWindowTitle(desired_window_title)
             
+        Any caller-provided title becomes the dynamic suffix once base context exists.
         """
-        # self.window().setWindowTitle(desired_window_title) ## causes kernel crashes
-        win = self.window()        
-        if win is self:
-            super().setWindowTitle(desired_window_title) 
-        else:
-            win.setWindowTitle(desired_window_title)
+        existing_base_context_title = self.params.base_context_window_title
+        if existing_base_context_title is None:
+            return self.set_base_context_window_title(desired_window_title, clear_dynamic_suffix=True)
+
+        desired_window_title = (desired_window_title or "").strip()
+        if (len(desired_window_title) == 0) or (desired_window_title == existing_base_context_title):
+            return self.set_dynamic_window_title_suffix(None)
+
+        base_title_prefix = f"{existing_base_context_title} - "
+        if desired_window_title.startswith(base_title_prefix):
+            desired_window_title = desired_window_title[len(base_title_prefix):]
+
+        return self.set_dynamic_window_title_suffix(desired_window_title)
 
 
 

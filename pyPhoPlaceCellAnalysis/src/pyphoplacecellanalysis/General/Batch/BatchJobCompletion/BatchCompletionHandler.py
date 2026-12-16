@@ -1,9 +1,10 @@
+import json
 import sys
 from copy import deepcopy
 from datetime import timedelta, datetime
 from enum import unique, Enum
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 import numpy as np
 
 import tables as tb
@@ -26,6 +27,12 @@ from neuropy.utils.mixins.HDF5_representable import HDF_SerializationMixin
 from neuropy.utils.result_context import IdentifyingContext
 
 from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions import DirectionalLapsHelpers
+
+_KDIBA_PIPELINE_COMPLETION_RESULT_FIELD_NAMES = frozenset({'long_epoch_name', 'long_laps', 'long_replays', 'short_epoch_name', 'short_laps', 'short_replays'})
+_KDIBA_PIPELINE_COMPLETION_RESULT_TABLE_COLUMN_NAMES = frozenset({'long_epoch_name', 'long_n_laps', 'long_n_replays', 'short_epoch_name', 'short_n_laps', 'short_n_replays'})
+_KDIBA_ONLY_EXTENDED_COMPUTATIONS = frozenset({'long_short_decoding_analyses', 'jonathan_firing_rate_analysis', 'long_short_fr_indicies_analyses', 'short_long_pf_overlap_analyses', 'long_short_post_decoding', 'long_short_inst_spike_rate_groups', 'long_short_endcap_analysis', 'rank_order_shuffle_analysis', 'perform_wcorr_shuffle_analysis', 'wcorr_shuffle_analysis', 'perform_epoch_score_shuffle_analysis', 'epoch_score_shuffle_analysis', 'extended_pf_peak_information', 'pf_dt_sequential_surprise',
+                                                # directional analyses depend on `find_LongShortGlobal_epoch_names()` (long/short track structure), which is kdiba-only; skip them for non-kdiba (e.g. bapun) sessions to avoid hard errors.
+                                                'split_to_directional_laps', 'merged_directional_placefields', 'directional_decoders_decode_continuous', 'directional_decoders_evaluate_epochs', 'directional_decoders_epoch_heuristic_scoring'})
 
 @unique
 class SavingOptions(Enum):
@@ -65,19 +72,34 @@ class BatchComputationProcessOptions(HDF_SerializationMixin, AttrsBasedClassHelp
 @custom_define(slots=False)
 class PipelineCompletionResult(HDF_SerializationMixin, AttrsBasedClassHelperMixin):
     """ Class representing the specific results extracted from the loaded pipeline and returned as return values from the post-execution callback function. """
-    long_epoch_name: str = serialized_attribute_field()
-    long_laps: Epoch = serialized_field()
-    long_replays: Epoch = serialized_field()
-
-    short_epoch_name: str = serialized_attribute_field()
-    short_laps: Epoch = serialized_field()
-    short_replays: Epoch = serialized_field()
-
     delta_since_last_compute: timedelta = non_serialized_field() #serialized_attribute_field(serialization_fn=HDF_Converter._prepare_datetime_timedelta_value_to_for_hdf_fn)
     outputs_local: Dict[str, Optional[Path]] = non_serialized_field() # serialization_fn=(lambda f, k, v: f[f'{key}/{sub_k}'] = str(sub_v) for sub_k, sub_v in value.items()), is_hdf_handled_custom=True
     outputs_global: Dict[str, Optional[Path]] = non_serialized_field()
 
     across_session_results: Dict[str, Optional[object]] = non_serialized_field()
+
+    def __setstate__(self, state):
+        if type(self) is PipelineCompletionResult and _KDIBA_PIPELINE_COMPLETION_RESULT_FIELD_NAMES.intersection(state):
+            self.__class__ = KDibaPipelineCompletionResult
+        self.__dict__.update(state)
+        loaded_keys = list(state.keys())
+        modern_keys = [a.name for a in self.__class__.__attrs_attrs__]
+        for a in self.__class__.__attrs_attrs__:
+            if a.name not in loaded_keys and a.default is not None:
+                self.__dict__[a.name] = a.default
+
+
+    @classmethod
+    def migrate_session_batch_output(cls, result: Optional["PipelineCompletionResult"]) -> Optional["PipelineCompletionResult"]:
+        """Upgrade in-memory legacy instances after pickle load."""
+        if result is None:
+            return None
+        if isinstance(result, KDibaPipelineCompletionResult):
+            return result
+        if _KDIBA_PIPELINE_COMPLETION_RESULT_FIELD_NAMES.intersection(result.__dict__):
+            return KDibaPipelineCompletionResult.from_legacy_pipeline_completion_result(result)
+        return result
+
 
      # HDFMixin Conformances ______________________________________________________________________________________________ #
 
@@ -104,25 +126,82 @@ class PipelineCompletionResult(HDF_SerializationMixin, AttrsBasedClassHelperMixi
         #         an_outputs_global_group[f'{outputs_global_key}/{sub_k}'] = str(sub_v)
 
 
+
+@custom_define(slots=False)
+class KDibaPipelineCompletionResult(PipelineCompletionResult):
+    """ KDiba-specific pipeline completion results with long/short epoch laps and replays. """
+    long_epoch_name: str = serialized_attribute_field()
+    long_laps: Epoch = serialized_field()
+    long_replays: Epoch = serialized_field()
+
+    short_epoch_name: str = serialized_attribute_field()
+    short_laps: Epoch = serialized_field()
+    short_replays: Epoch = serialized_field()
+
+
+    @classmethod
+    def from_legacy_pipeline_completion_result(cls, obj: PipelineCompletionResult) -> "KDibaPipelineCompletionResult":
+        """Build KDiba subclass from a legacy base instance that still carries KDiba attrs in __dict__."""
+        if isinstance(obj, cls):
+            return obj
+        kdiba_kwargs = {a_field_name: getattr(obj, a_field_name) for a_field_name in _KDIBA_PIPELINE_COMPLETION_RESULT_FIELD_NAMES if hasattr(obj, a_field_name)}
+        if not _KDIBA_PIPELINE_COMPLETION_RESULT_FIELD_NAMES.issubset(kdiba_kwargs.keys()):
+            raise TypeError(f"Cannot migrate {type(obj).__name__} to {cls.__name__}: missing kdiba fields {sorted(_KDIBA_PIPELINE_COMPLETION_RESULT_FIELD_NAMES - kdiba_kwargs.keys())}")
+        return cls(long_epoch_name=kdiba_kwargs['long_epoch_name'], long_laps=kdiba_kwargs['long_laps'], long_replays=kdiba_kwargs['long_replays'], short_epoch_name=kdiba_kwargs['short_epoch_name'], short_laps=kdiba_kwargs['short_laps'], short_replays=kdiba_kwargs['short_replays'], delta_since_last_compute=obj.delta_since_last_compute, outputs_local=obj.outputs_local, outputs_global=obj.outputs_global, across_session_results=obj.across_session_results)
+
+
+
+
+
 class PipelineCompletionResultTable(tb.IsDescription):
-    """ PyTables class representing epoch data built from a dictionary. """
+    """PyTables row schema for format-agnostic pipeline completion summary."""
+    delta_since_last_compute = tb.Time64Col()  # Use tb.Time64Col for timedelta
+
+
+
+class KDibaPipelineCompletionResultTable(PipelineCompletionResultTable):
+    """PyTables row schema for KDiba long/short lap/replay counts."""
     long_epoch_name = tb.StringCol(itemsize=100)
-    # long_laps = EpochTable()
-    # long_replays = EpochTable()
     long_n_laps = tb.UInt16Col()
     long_n_replays = tb.UInt16Col()
     short_epoch_name = tb.StringCol(itemsize=100)
-    # short_laps = EpochTable()
-    # short_replays = EpochTable()
     short_n_laps = tb.UInt16Col()
     short_n_replays = tb.UInt16Col()
 
-    delta_since_last_compute = tb.Time64Col()  # Use tb.Time64Col for timedelta
 
-    # outputs_local = OutputFilesTable()
-    # outputs_global = OutputFilesTable()
 
-    # across_sessions_batch_results_inst_fr_comps = tb.StringCol(itemsize=100)
+def fill_pipeline_completion_result_table_common_row_fields(row, a_result: PipelineCompletionResult):
+    time_in_nanoseconds = int(a_result.delta_since_last_compute.total_seconds() * 1e9)
+    row['delta_since_last_compute'] = np.int64(time_in_nanoseconds)
+
+
+def fill_kdiba_pipeline_completion_result_table_kdiba_row_fields(row, a_result: KDibaPipelineCompletionResult):
+    row['long_epoch_name'] = a_result.long_epoch_name
+    row['long_n_laps'] = a_result.long_laps.n_epochs
+    row['long_n_replays'] = a_result.long_replays.n_epochs
+    row['short_epoch_name'] = a_result.short_epoch_name
+    row['short_n_laps'] = a_result.short_laps.n_epochs
+    row['short_n_replays'] = a_result.short_replays.n_epochs
+
+
+def fill_kdiba_pipeline_completion_result_table_row_from_result(row, a_result: PipelineCompletionResult):
+    if isinstance(a_result, KDibaPipelineCompletionResult):
+        fill_kdiba_pipeline_completion_result_table_kdiba_row_fields(row, a_result)
+    else:
+        row['long_epoch_name'] = ''
+        row['long_n_laps'] = 0
+        row['long_n_replays'] = 0
+        row['short_epoch_name'] = ''
+        row['short_n_laps'] = 0
+        row['short_n_replays'] = 0
+    fill_pipeline_completion_result_table_common_row_fields(row, a_result)
+
+
+def resolve_pipeline_completion_result_table_class_from_hdf_colnames(colnames) -> type:
+    """Return KDiba subclass if legacy/full schema columns are present."""
+    if _KDIBA_PIPELINE_COMPLETION_RESULT_TABLE_COLUMN_NAMES.intersection(colnames):
+        return KDibaPipelineCompletionResultTable
+    return PipelineCompletionResultTable
 
 
 @define(slots=False, repr=False)
@@ -197,6 +276,20 @@ class BatchSessionCompletionHandler:
     force_recompute_override_computations_includelist: list = field(default=Factory(list)) # empty list by default. For example self.force_recompute_override_computations_includelist = ['rank_order_shuffle_analysis'] would force recomputation of that global computation function
     force_recompute_override_computation_kwargs_dict: list = field(default=Factory(dict))
 
+    apply_track_body_aclu_filter: bool = field(default=False)
+    track_body_filter_minimum_inclusion_fr_Hz: Optional[float] = field(default=None)
+    track_body_filter_included_qclu_values: Optional[List] = field(default=None)
+
+    export_filename_extra_suffix_parts: List[str] = field(default=Factory(list)) # e.g. ['variant_trackBodyPeakOnly'] - parser-safe extra suffix parts appended to export filenames (each part must contain an underscore separating key and value)
+
+    # Post-complete Globus transfer (Scratch → Apogee); opt-in via ProcessBatchOutputs --globus-transfer
+    session_run_output_paths: List[Path] = field(default=Factory(list))
+    enable_post_complete_globus_transfer: bool = field(default=False)
+    globus_include_session_files: bool = field(default=False)
+    last_run_outputs_manifest_path: Optional[Path] = field(default=None)
+    last_globus_task_ids: List[str] = field(default=Factory(list))
+    last_hdf5_output_path: Optional[Path] = field(default=None)
+
     # @property
     # def override_session_computation_results_pickle_filename(self) -> Optional[str]:
     #     return self.session_computations_options.override_file
@@ -216,7 +309,7 @@ class BatchSessionCompletionHandler:
 
     # Figures:
     should_perform_figure_generation_to_file: bool = field(default=True) # controls whether figures are generated to file
-    should_generate_all_plots: bool = field(default=True) # controls whether all plots are generated (when True) or if only non-Neptune paper figure specific plots are generated. Has no effect if self.should_perform_figure_generation_to_file is False.
+    should_generate_all_plots: bool = field(default=True) # controls whether all plots are generated (when True) or if only paper figure specific plots are generated. Has no effect if self.should_perform_figure_generation_to_file is False.
 
 
     # Cross-session Results:
@@ -261,7 +354,7 @@ class BatchSessionCompletionHandler:
             """ 2023-05-24 - Adds the previously missing `sess.config.preprocessing_parameters` to a single session. Called only by `_update_pipeline_missing_preprocessing_parameters` """
             preprocessing_parameters = getattr(sess.config, 'preprocessing_parameters', None)
             if preprocessing_parameters is None:
-                print(f'No existing preprocessing parameters! Assigning them!')
+                print(f'\t\tNo existing preprocessing parameters! Assigning them!')
                 default_lap_estimation_parameters = DynamicContainer(N=20, should_backup_extant_laps_obj=True, use_direction_dependent_laps=True) # Passed as arguments to `sess.replace_session_laps_with_estimates(...)`
                 default_PBE_estimation_parameters = DynamicContainer(sigma=0.030, thresh=(0, 1.5), min_dur=0.030, merge_dur=0.100, max_dur=0.600) # 2023-10-05 Kamran's imposed Parameters, wants to remove the effect of the max_dur which was previously at 0.300
                 default_replay_estimation_parameters = DynamicContainer(require_intersecting_epoch=None, min_epoch_included_duration=0.06, max_epoch_included_duration=0.600, maximum_speed_thresh=None, min_inclusion_fr_active_thresh=0.01, min_num_unique_aclu_inclusions=5)
@@ -272,18 +365,23 @@ class BatchSessionCompletionHandler:
                         'replays': default_replay_estimation_parameters
                     }))
                 return True
-            else:
-                if debug_print:
-                    print(f'preprocessing parameters exist.')
-                # TODO: update them as needed?
-                return False
+            format_name = getattr(sess.config, 'format_name', None)
+            active_data_session_types_registered_classes_dict = DataSessionFormatRegistryHolder.get_registry_data_session_type_class_name_dict()
+            if format_name in active_data_session_types_registered_classes_dict:
+                active_format_class = active_data_session_types_registered_classes_dict[format_name]
+                ensure_fn = getattr(active_format_class, 'ensure_preprocessing_epoch_estimation_parameters', None)
+                if ensure_fn is not None and ensure_fn(sess):
+                    return True
+            if debug_print:
+                print(f'\t\tpreprocessing parameters exist.')
+            return False
             
 
         def _subfn_update_session_missing_loaded_track_limits(curr_active_pipeline, always_reload_from_file:bool):
             """ 2024-04-09 - Adds the previously missing `sess.config.loaded_track_limits` to a single session. Called only by `_update_pipeline_missing_preprocessing_parameters` """
             loaded_track_limits = getattr(curr_active_pipeline.sess.config, 'loaded_track_limits', None)
             if (loaded_track_limits is None) or always_reload_from_file:
-                print(f'No existing loaded_track_limits parameters! Assigning them!')
+                print(f'\tNo existing loaded_track_limits parameters! Assigning them!')
                 active_data_mode_name: str = curr_active_pipeline.session_data_type
                 active_data_session_types_registered_classes_dict = DataSessionFormatRegistryHolder.get_registry_data_session_type_class_name_dict()
                 active_data_mode_registered_class = active_data_session_types_registered_classes_dict[active_data_mode_name]
@@ -298,7 +396,7 @@ class BatchSessionCompletionHandler:
                 return True
             else:
                 if debug_print:
-                    print(f'loaded_track_limits parameters exist.')
+                    print(f'\tloaded_track_limits parameters exist.')
                 # TODO: update them as needed?
                 return False
             
@@ -321,7 +419,7 @@ class BatchSessionCompletionHandler:
             print(f'WARN: `_update_pipeline_missing_preprocessing_parameters(...): non-KDIBA format curr_active_pipeline.active_sess_config.format_name "{curr_active_pipeline.active_sess_config.format_name}" is not currently fully implemented/checked for all parameters. Filtered sessions might ahve wrong params.')
             for an_epoch_name, a_sess in curr_active_pipeline.filtered_sessions.items():
                 ## override
-                print(f'trying to process for {an_epoch_name}..')
+                print(f'\ttrying to process for {an_epoch_name}..')
                 was_updated = was_updated | _subfn_update_session_missing_preprocessing_parameters(a_sess)
 
 
@@ -333,10 +431,12 @@ class BatchSessionCompletionHandler:
 
     @function_attributes(short_name=None, tags=['MAIN'], input_requires=[], output_provides=[], uses=['cls._update_pipeline_missing_preprocessing_parameters', 'cls._post_fix_filtered_contexts', 'ComputationKWargParameters', 'PostHocPipelineFixup'], used_by=['on_load_local', 'on_complete_success_execution_session'], creation_date='2025-02-19 19:09', related_items=[])
     @classmethod
-    def post_compute_validate(cls, curr_active_pipeline) -> bool:
+    def post_compute_validate(cls, curr_active_pipeline) -> Tuple[bool, bool]:
         """ 2023-05-16 - Ensures that the laps are used for the placefield computation epochs, the number of bins are the same between the long and short tracks. 
         
-        NOTE: returns `was_updated`, not `is_valid` or something similar.
+        NOTE: returns `(was_updated, needs_global_recompute)`, not `is_valid` or something similar.
+            was_updated: True if anything on the pipeline changed and it should be re-saved (includes metadata-only fixes like basepaths / non-PBE epoch tables).
+            needs_global_recompute: True only if an input to the computed results changed (preprocessing parameters, filtered contexts, grid_bin_bounds, laps overrides, directional configs), so the global computations must be recomputed.
 
         Several sessions are failing here. 
         
@@ -346,10 +446,11 @@ class BatchSessionCompletionHandler:
         
         is_kdiba_session: bool = (curr_active_pipeline.active_sess_config.format_name.lower() in ['kdiba'])
         
+        needs_global_recompute: bool = False
         if (is_kdiba_session):
             if not LongShortPipelineTests(curr_active_pipeline=curr_active_pipeline).validate():
                 print(f'ERROR!! Pipeline is invalid according to LongShortPipelineTests!!')
-                return False
+                return False, False
         
             # 2023-05-24 - Adds the previously missing `sess.config.preprocessing_parameters` to each session (filtered and base) in the pipeline.
             was_updated = cls._update_pipeline_missing_preprocessing_parameters(curr_active_pipeline)
@@ -357,6 +458,7 @@ class BatchSessionCompletionHandler:
 
             ## BUG 2023-05-25 - Found ERROR for a loaded pipeline where for some reason the filtered_contexts[long_epoch_name]'s actual context was the same as the short maze ('...maze2'). Unsure how this happened.
             was_updated = was_updated or cls._post_fix_filtered_contexts(curr_active_pipeline) #TODO 2024-11-01 19:39: - [ ] This is where things go amiss it seems
+            needs_global_recompute = was_updated # preprocessing-parameter / filtered-context fixes change computation inputs
 
             # long_epoch_name, short_epoch_name, global_epoch_name = curr_active_pipeline.find_LongShortGlobal_epoch_names()
             # long_epoch_context, short_epoch_context, global_epoch_context = [curr_active_pipeline.filtered_contexts[a_name] for a_name in (long_epoch_name, short_epoch_name, global_epoch_name)]
@@ -370,7 +472,9 @@ class BatchSessionCompletionHandler:
             
 
             ## call `PostHocPipelineFixup.FINAL_UPDATE_ALL(...)`'s fixup function:
-            was_updated = was_updated or PostHocPipelineFixup.FINAL_UPDATE_ALL(curr_active_pipeline, force_recompute=False, is_dry_run=False)
+            did_fixup_any_change, did_fixup_computation_affecting_change = PostHocPipelineFixup.FINAL_UPDATE_ALL(curr_active_pipeline, force_recompute=False, is_dry_run=False)
+            was_updated = was_updated or did_fixup_any_change
+            needs_global_recompute = needs_global_recompute or did_fixup_computation_affecting_change # metadata-only fixups (basepaths, non-PBE epoch tables) require a re-save but NOT a global recompute
         else:
             ## Bapun-type session
             # 2023-05-24 - Adds the previously missing `sess.config.preprocessing_parameters` to each session (filtered and base) in the pipeline.
@@ -379,6 +483,7 @@ class BatchSessionCompletionHandler:
 
             ## BUG 2023-05-25 - Found ERROR for a loaded pipeline where for some reason the filtered_contexts[long_epoch_name]'s actual context was the same as the short maze ('...maze2'). Unsure how this happened.
             was_updated = was_updated or cls._post_fix_filtered_contexts(curr_active_pipeline) #TODO 2024-11-01 19:39: - [ ] This is where things go amiss it seems
+            needs_global_recompute = was_updated
 
 
 
@@ -389,34 +494,70 @@ class BatchSessionCompletionHandler:
             print(f'\tdone. Pipeline needs resave!')
             was_updated = was_updated | True
 
-        return was_updated
+        return was_updated, needs_global_recompute
 
     
     # Plotting/Figures Helpers ___________________________________________________________________________________________ #
     @function_attributes(short_name=None, tags=['MAIN', 'figures', 'batch'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2025-07-02 09:29', related_items=[])
-    def try_complete_figure_generation_to_file(self, curr_active_pipeline, enable_default_neptune_plots=False):
-        try:
-            ## To file only:
-            with matplotlib_file_only():
-                # Perform non-interactive Matplotlib operations with 'AGG' backend
-                # neptuner = batch_perform_all_plots(curr_active_pipeline, enable_neptune=True, neptuner=None)
-                main_complete_figure_generations(curr_active_pipeline, enable_default_neptune_plots=enable_default_neptune_plots, save_figures_only=True, save_figure=True, )
+    def try_complete_figure_generation_to_file(self, curr_active_pipeline, enable_default_wandb_plots=False):
+        if not curr_active_pipeline.is_kdiba_session():
+            ## Non-KDiba session
+            #TODO 2026-06-20 07:10: - [ ] All non-KDiba sessions assumed to be Bapun
+            from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import BapunBatchHelpers
 
-            # IF thst's done, clear all the plots:
-            # from matplotlib import pyplot as plt
-            # plt.close('all') # this takes care of the matplotlib-backed figures.
-            curr_active_pipeline.clear_display_outputs()
-            curr_active_pipeline.clear_registered_output_files()
-            return True # completed successfully (without raising an error at least).
+            # print(f'\tskipping main_complete_figure_generations for non-kdiba session (format_name: {curr_active_pipeline.active_sess_config.format_name})')
+            print(f'\ttrying main_complete_figure_generations for non-kdiba session (format_name: {curr_active_pipeline.active_sess_config.format_name})...')
 
-        except Exception as e:
-            exception_info = sys.exc_info()
-            e = CapturedException(e, exception_info)
-            print(f'main_complete_figure_generations failed with exception: {e}')
-            if self.fail_on_exception:
-                raise e.exc
+            try:
+                ## To file only:
+                with matplotlib_file_only():
+                    # Perform non-interactive Matplotlib operations with 'AGG' backend
+                    # main_complete_figure_generations(curr_active_pipeline, enable_default_wandb_plots=enable_default_wandb_plots, save_figures_only=True, save_figure=True, )
+                    _rendering_out_dict = BapunBatchHelpers.run_all_rendering(curr_active_pipeline=curr_active_pipeline, save_figures_only=True)
 
-            return False
+                # IF thst's done, clear all the plots:
+                # from matplotlib import pyplot as plt
+                # plt.close('all') # this takes care of the matplotlib-backed figures.
+                curr_active_pipeline.clear_display_outputs()
+                curr_active_pipeline.clear_registered_output_files()
+                return True # completed successfully (without raising an error at least).
+
+            except Exception as e:
+                exception_info = sys.exc_info()
+                e = CapturedException(e, exception_info)
+                print(f'\tmain_complete_figure_generations failed with exception: {e}')
+                if self.fail_on_exception:
+                    raise e.exc
+
+                return False
+
+
+            # return False
+
+        else:
+            ## KDiba-specific session:
+            try:
+                ## To file only:
+                with matplotlib_file_only():
+                    # Perform non-interactive Matplotlib operations with 'AGG' backend
+                    # wandb_logger = batch_perform_all_plots(curr_active_pipeline, enable_wandb=True, wandb_logger=None)
+                    main_complete_figure_generations(curr_active_pipeline, enable_default_wandb_plots=enable_default_wandb_plots, save_figures_only=True, save_figure=True, )
+
+                # IF thst's done, clear all the plots:
+                # from matplotlib import pyplot as plt
+                # plt.close('all') # this takes care of the matplotlib-backed figures.
+                curr_active_pipeline.clear_display_outputs()
+                curr_active_pipeline.clear_registered_output_files()
+                return True # completed successfully (without raising an error at least).
+
+            except Exception as e:
+                exception_info = sys.exc_info()
+                e = CapturedException(e, exception_info)
+                print(f'main_complete_figure_generations failed with exception: {e}')
+                if self.fail_on_exception:
+                    raise e.exc
+
+                return False
 
 
     def try_output_neruon_identity_table_to_File(self, file_path, curr_active_pipeline):
@@ -439,8 +580,10 @@ class BatchSessionCompletionHandler:
     def _try_save_global_computations_if_needed(self, curr_active_pipeline, curr_session_context, newly_computed_values):
         if (len(newly_computed_values) > 0):
             print(f'newly_computed_values: {newly_computed_values}. Saving global results...')
-            if (self.saving_mode.value == 'skip_saving'):
+            if (self.saving_mode.value == 'skip_saving') and (self.global_computations_options.should_save == SavingOptions.NEVER):
                 print(f'WARNING: supposed to skip_saving because of self.saving_mode: {self.saving_mode} but supposedly has new global results! Figure out if these are actually new.')
+            elif (self.saving_mode.value == 'skip_saving'):
+                print(f'saving_mode is SKIP_SAVING (local pickle skipped); still saving global results because global_computations_options.should_save == {self.global_computations_options.should_save}')
             if self.global_computations_options.should_save != SavingOptions.NEVER:
                 try:
                     # curr_active_pipeline.global_computation_results.persist_time = datetime.now()
@@ -536,8 +679,21 @@ class BatchSessionCompletionHandler:
 
         # Computation ________________________________________________________________________________________________________ #
         if self.global_computations_options.should_compute:
+            if self.apply_track_body_aclu_filter:
+                from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import determine_good_aclus_by_track_body_prop, apply_included_aclus_filter_to_pipeline
+                included_aclus = determine_good_aclus_by_track_body_prop(curr_active_pipeline, minimum_inclusion_fr_Hz=self.track_body_filter_minimum_inclusion_fr_Hz, included_qclu_values=self.track_body_filter_included_qclu_values)
+                apply_included_aclus_filter_to_pipeline(curr_active_pipeline, included_aclus=included_aclus, debug_print=True)
+
             # build computation functions to compute list:
             active_extended_computations_include_includelist = deepcopy(self.extended_computations_include_includelist)
+            is_kdiba_session: bool = curr_active_pipeline.is_kdiba_session()
+            batch_extended_fail_on_exception: bool = True
+            if not is_kdiba_session:
+                dropped_kdiba_only_computations = [a_name for a_name in active_extended_computations_include_includelist if a_name in _KDIBA_ONLY_EXTENDED_COMPUTATIONS]
+                if len(dropped_kdiba_only_computations) > 0:
+                    print(f'\tskipping kdiba-only extended computations for non-kdiba session: {dropped_kdiba_only_computations}')
+                active_extended_computations_include_includelist = [a_name for a_name in active_extended_computations_include_includelist if a_name not in _KDIBA_ONLY_EXTENDED_COMPUTATIONS]
+                batch_extended_fail_on_exception = False
             force_recompute_override_computations_includelist = self.force_recompute_override_computations_includelist or []
             force_recompute_override_computation_kwargs_dict = self.force_recompute_override_computation_kwargs_dict or {} # #TODO 2024-10-30 08:35: - [ ] is `force_recompute_override_computation_kwargs_dict` actually only used when forcing a recompute, or does passing it when it's the same as the already computed values force it to recompute? It seems to force it to recompute
             # ## #TODO 2024-11-06 14:21: - [ ] I think we should use `batch_evaluate_required_computations` instead of `batch_extended_computations` to avoid forcing recomputations.
@@ -549,7 +705,7 @@ class BatchSessionCompletionHandler:
                 with ExceptionPrintingContext(suppress=(not self.fail_on_exception)):
                     curr_active_pipeline.reload_default_computation_functions()
                     #TODO 2024-11-06 13:44: - [ ] `force_recompute_override_computations_includelist` is actually comming in with the specified override (when I was just trying to override the parameters)`
-                    newly_computed_values += batch_extended_computations(curr_active_pipeline, include_includelist=active_extended_computations_include_includelist, include_global_functions=True, fail_on_exception=True, progress_print=True, # #TODO 2024-11-01 19:33: - [ ] self.force_recompute is True for some reason!?!
+                    newly_computed_values += batch_extended_computations(curr_active_pipeline, include_includelist=active_extended_computations_include_includelist, include_global_functions=True, fail_on_exception=batch_extended_fail_on_exception, progress_print=True, # #TODO 2024-11-01 19:33: - [ ] self.force_recompute is True for some reason!?!
                                                                         force_recompute=self.force_global_recompute, force_recompute_override_computations_includelist=force_recompute_override_computations_includelist,
                                                                         computation_kwargs_dict=force_recompute_override_computation_kwargs_dict, debug_print=False)
                     #TODO 2023-07-11 19:20: - [ ] We want to save the global results if they are computed, but we don't want them to be needlessly written to disk even when they aren't changed.
@@ -655,22 +811,31 @@ class BatchSessionCompletionHandler:
         """
         print(f'>>> on_complete_success_execution_session(curr_session_context: {curr_session_context}, curr_session_basedir: {str(curr_session_basedir)}, ...): BEGIN ======')
         # print(f'curr_session_context: {curr_session_context}, curr_session_basedir: {str(curr_session_basedir)}')
-        long_epoch_name, short_epoch_name, global_epoch_name = curr_active_pipeline.find_LongShortGlobal_epoch_names()
-        # Get existing laps from session:
-        long_laps, short_laps, global_laps = [curr_active_pipeline.filtered_sessions[an_epoch_name].laps.as_epoch_obj() for an_epoch_name in [long_epoch_name, short_epoch_name, global_epoch_name]]
-        long_replays, short_replays, global_replays = [Epoch(curr_active_pipeline.filtered_sessions[an_epoch_name].replay.epochs.get_valid_df()) for an_epoch_name in [long_epoch_name, short_epoch_name, global_epoch_name]]
-        # short_laps.n_epochs: 40, n_long_laps.n_epochs: 40
-        # short_replays.n_epochs: 6, long_replays.n_epochs: 8
-        if self.debug_print:
-            print(f'\tshort_laps.n_epochs: {short_laps.n_epochs}, n_long_laps.n_epochs: {long_laps.n_epochs}')
-            print(f'\tshort_replays.n_epochs: {short_replays.n_epochs}, long_replays.n_epochs: {long_replays.n_epochs}')
+        self.session_run_output_paths = []
+        self.last_run_outputs_manifest_path = None
+        self.last_globus_task_ids = []
+        self.last_hdf5_output_path = None
+        is_kdiba_session: bool = (curr_active_pipeline.active_sess_config.format_name.lower() in ['kdiba'])
+        if is_kdiba_session:
+            long_epoch_name, short_epoch_name, global_epoch_name = curr_active_pipeline.find_LongShortGlobal_epoch_names()
+            # Get existing laps from session:
+            long_laps, short_laps, global_laps = [curr_active_pipeline.filtered_sessions[an_epoch_name].laps.as_epoch_obj() for an_epoch_name in [long_epoch_name, short_epoch_name, global_epoch_name]]
+            long_replays, short_replays, global_replays = [Epoch(curr_active_pipeline.filtered_sessions[an_epoch_name].replay.epochs.get_valid_df()) for an_epoch_name in [long_epoch_name, short_epoch_name, global_epoch_name]]
+            # short_laps.n_epochs: 40, n_long_laps.n_epochs: 40
+            # short_replays.n_epochs: 6, long_replays.n_epochs: 8
+            if self.debug_print:
+                print(f'\tshort_laps.n_epochs: {short_laps.n_epochs}, n_long_laps.n_epochs: {long_laps.n_epochs}')
+                print(f'\tshort_replays.n_epochs: {short_replays.n_epochs}, long_replays.n_epochs: {long_replays.n_epochs}')
 
 
         was_updated = False
+        needs_global_recompute = False
 
         # ## Post Compute Validate 2023-05-16:
         try:
-            was_updated = was_updated | self.post_compute_validate(curr_active_pipeline)
+            _validate_was_updated, _validate_needs_global_recompute = self.post_compute_validate(curr_active_pipeline)
+            was_updated = was_updated | _validate_was_updated
+            needs_global_recompute = needs_global_recompute | _validate_needs_global_recompute
         except Exception as e:
             exception_info = sys.exc_info()
             an_err = CapturedException(e, exception_info)
@@ -678,30 +843,35 @@ class BatchSessionCompletionHandler:
             raise
 
         ## Save the pipeline since that's disabled by default now:
-        if was_updated and (self.session_computations_options.should_save != SavingOptions.NEVER):
-            # override the saving mode:
-            print(f'\tWARNING: basic pipleine was updated by post_compute_validate and needs to be saved to be correct.Overriding self.save_mode to ensure pipeline is saved!')
-            self.saving_mode = PipelineSavingScheme.TEMP_THEN_OVERWRITE
+        if self.session_computations_options.should_save == SavingOptions.NEVER:
+            print(f'\tskipping local pipeline pickle save because session_computations_options.should_save == SavingOptions.NEVER (was_updated: {was_updated}).')
+        else:
+            if was_updated:
+                # override the saving mode:
+                print(f'\tWARNING: basic pipleine was updated by post_compute_validate and needs to be saved to be correct.Overriding self.save_mode to ensure pipeline is saved!')
+                self.saving_mode = PipelineSavingScheme.TEMP_THEN_OVERWRITE
 
-        try:
-            # self.session_computations_options.override_file
-            curr_active_pipeline.save_pipeline(saving_mode=self.saving_mode, active_pickle_filename=self.session_computations_options.override_output_file) # AttributeError: 'PfND_TimeDependent' object has no attribute '_included_thresh_neurons_indx'
-        except Exception as e:
-            ## TODO: catch/log saving error and indicate that it isn't saved.
-            exception_info = sys.exc_info()
-            e = CapturedException(e, exception_info)
-            print(f'ERROR SAVING PIPELINE for curr_session_context: {curr_session_context}. error: {e}')
-            if self.fail_on_exception:
-                raise e.exc
+            try:
+                # self.session_computations_options.override_file
+                curr_active_pipeline.save_pipeline(saving_mode=self.saving_mode, active_pickle_filename=self.session_computations_options.override_output_file) # AttributeError: 'PfND_TimeDependent' object has no attribute '_included_thresh_neurons_indx'
+            except Exception as e:
+                ## TODO: catch/log saving error and indicate that it isn't saved.
+                exception_info = sys.exc_info()
+                e = CapturedException(e, exception_info)
+                print(f'ERROR SAVING PIPELINE for curr_session_context: {curr_session_context}. error: {e}')
+                if self.fail_on_exception:
+                    raise e.exc
 
         ## GLOBAL FUNCTION:
         if self.force_reload_all and (not self.force_global_recompute):
             print(f'\tWARNING: self.force_global_recompute was False but self.force_reload_all was true. The global properties must be recomputed when the local functions change, so self.force_global_recompute will be set to True and computation will continue.')
             self.force_global_recompute = True
 
-        if was_updated and (not self.force_global_recompute):
-            print(f'\tWARNING: self.force_global_recompute was False but pipeline was_updated. The global properties must be recomputed when the local functions change, so self.force_global_recompute will be set to True and computation will continue.')
+        if needs_global_recompute and (not self.force_global_recompute):
+            print(f'\tWARNING: self.force_global_recompute was False but pipeline computation inputs were updated by post_compute_validate. The global properties must be recomputed when the local functions change, so self.force_global_recompute will be set to True and computation will continue.')
             self.force_global_recompute = True
+        elif was_updated and (not needs_global_recompute):
+            print(f'\tpost_compute_validate made metadata-only changes (was_updated: {was_updated}); local pipeline pickle skip/save follows session_computations_options.should_save ({self.session_computations_options.should_save}); global results are NOT invalidated, so self.force_global_recompute is left unchanged ({self.force_global_recompute}).')
 
         newly_computed_values = self.try_compute_global_computations_if_needed(curr_active_pipeline, curr_session_context=curr_session_context)
         ## Try to ensure the 2023-09-29 LxC and SxCs are "refined" by the rate remapping firing rate:
@@ -711,7 +881,7 @@ class BatchSessionCompletionHandler:
 
         # ### Programmatic Figure Outputs:
         if self.should_perform_figure_generation_to_file:
-            self.try_complete_figure_generation_to_file(curr_active_pipeline, enable_default_neptune_plots=self.should_generate_all_plots)
+            self.try_complete_figure_generation_to_file(curr_active_pipeline, enable_default_wandb_plots=self.should_generate_all_plots)
         else:
             print(f'\tskipping figure generation because should_perform_figure_generation_to_file == False')
 
@@ -727,6 +897,7 @@ class BatchSessionCompletionHandler:
             hdf5_output_path, hdf5_output_err = self.try_export_pipeline_hdf5_if_needed(curr_active_pipeline=curr_active_pipeline, curr_session_context=curr_session_context)
         else:
             hdf5_output_path, hdf5_output_err = None, None
+        self.last_hdf5_output_path = hdf5_output_path
 
 
         # print(f'\t doing specific instantaneous firing rate computation for context: {curr_session_context}...')
@@ -735,30 +906,34 @@ class BatchSessionCompletionHandler:
         # print(f'common_file_path: {common_file_path}')
         # InstantaneousFiringRatesDataframeAccessor.add_results_to_inst_fr_results_table(curr_active_pipeline, common_file_path, file_mode='a')
 
-        try:
-            print(f'\t doing specific instantaneous firing rate computation for context: {curr_session_context}...')
-            _out_recomputed_inst_fr_comps = InstantaneousSpikeRateGroupsComputation(instantaneous_time_bin_size_seconds=0.003) # 3ms, 10ms
-            _out_recomputed_inst_fr_comps.compute(curr_active_pipeline=curr_active_pipeline, active_context=curr_active_pipeline.sess.get_context())
-            _out_inst_fr_comps = curr_active_pipeline.global_computation_results.computed_data['long_short_inst_spike_rate_groups']
+        _out_inst_fr_comps = None
+        _out_recomputed_inst_fr_comps = None
+        if is_kdiba_session:
+            try:
+                print(f'\t doing specific instantaneous firing rate computation for context: {curr_session_context}...')
+                _out_recomputed_inst_fr_comps = InstantaneousSpikeRateGroupsComputation(instantaneous_time_bin_size_seconds=0.003) # 3ms, 10ms
+                _out_recomputed_inst_fr_comps.compute(curr_active_pipeline=curr_active_pipeline, active_context=curr_active_pipeline.sess.get_context())
+                _out_inst_fr_comps = curr_active_pipeline.global_computation_results.computed_data['long_short_inst_spike_rate_groups']
 
-            if not self.use_multiprocessing:
-                # Only modify self in non-multiprocessing mode (only shows 1 always).
-                self.across_sessions_instantaneous_fr_dict[curr_session_context] = _out_inst_fr_comps # instantaneous firing rates for this session, doesn't work in multiprocessing mode.
-                print(f'\t\t Now have {len(self.across_sessions_instantaneous_fr_dict)} entries in self.across_sessions_instantaneous_fr_dict!')
+                if not self.use_multiprocessing:
+                    # Only modify self in non-multiprocessing mode (only shows 1 always).
+                    self.across_sessions_instantaneous_fr_dict[curr_session_context] = _out_inst_fr_comps # instantaneous firing rates for this session, doesn't work in multiprocessing mode.
+                    print(f'\t\t Now have {len(self.across_sessions_instantaneous_fr_dict)} entries in self.across_sessions_instantaneous_fr_dict!')
 
-            # LxC_ReplayDeltaMinus, LxC_ReplayDeltaPlus, SxC_ReplayDeltaMinus, SxC_ReplayDeltaPlus = _out_inst_fr_comps.LxC_ReplayDeltaMinus, _out_inst_fr_comps.LxC_ReplayDeltaPlus, _out_inst_fr_comps.SxC_ReplayDeltaMinus, _out_inst_fr_comps.SxC_ReplayDeltaPlus
-            # LxC_ThetaDeltaMinus, LxC_ThetaDeltaPlus, SxC_ThetaDeltaMinus, SxC_ThetaDeltaPlus = _out_inst_fr_comps.LxC_ThetaDeltaMinus, _out_inst_fr_comps.LxC_ThetaDeltaPlus, _out_inst_fr_comps.SxC_ThetaDeltaMinus, _out_inst_fr_comps.SxC_ThetaDeltaPlus
-            print(f'\t\t done (success).')
+                # LxC_ReplayDeltaMinus, LxC_ReplayDeltaPlus, SxC_ReplayDeltaMinus, SxC_ReplayDeltaPlus = _out_inst_fr_comps.LxC_ReplayDeltaMinus, _out_inst_fr_comps.LxC_ReplayDeltaPlus, _out_inst_fr_comps.SxC_ReplayDeltaMinus, _out_inst_fr_comps.SxC_ReplayDeltaPlus
+                # LxC_ThetaDeltaMinus, LxC_ThetaDeltaPlus, SxC_ThetaDeltaMinus, SxC_ThetaDeltaPlus = _out_inst_fr_comps.LxC_ThetaDeltaMinus, _out_inst_fr_comps.LxC_ThetaDeltaPlus, _out_inst_fr_comps.SxC_ThetaDeltaMinus, _out_inst_fr_comps.SxC_ThetaDeltaPlus
+                print(f'\t\t done (success).')
 
-        except Exception as e:
-            exception_info = sys.exc_info()
-            e = CapturedException(e, exception_info)
-            print(f"\t\tWARN: on_complete_success_execution_session: encountered exception {e} while trying to compute the instantaneous firing rates and set self.across_sessions_instantaneous_fr_dict[{curr_session_context}]")
-            # if self.fail_on_exception:
-            #     raise e.exc
-            _out_inst_fr_comps = None
-            _out_recomputed_inst_fr_comps = None
-            pass
+            except Exception as e:
+                exception_info = sys.exc_info()
+                e = CapturedException(e, exception_info)
+                print(f"\t\tWARN: on_complete_success_execution_session: encountered exception {e} while trying to compute the instantaneous firing rates and set self.across_sessions_instantaneous_fr_dict[{curr_session_context}]")
+                # if self.fail_on_exception:
+                #     raise e.exc
+                _out_inst_fr_comps = None
+                _out_recomputed_inst_fr_comps = None
+        else:
+            print(f'\tskipping InstantaneousSpikeRateGroupsComputation for non-kdiba session (format_name: {curr_active_pipeline.active_sess_config.format_name})')
 
         
         # On large ram systems, we can return the whole pipeline? No, because the whole pipeline can't be pickled.
@@ -767,6 +942,12 @@ class BatchSessionCompletionHandler:
         ## get override kwargs
         override_user_completion_function_kwargs_dict = deepcopy(self.override_user_completion_function_kwargs_dict) ## previously used a blank override config, making it useless. {}
         
+        ## apply any extra export filename suffix parts (e.g. ['variant_trackBodyPeakOnly']) to the pipeline so completion function exports are disambiguated:
+        if len(self.export_filename_extra_suffix_parts) > 0:
+            from pyphoplacecellanalysis.General.Batch.BatchJobCompletion.UserCompletionHelpers.batch_user_completion_helpers import apply_export_filename_extra_suffix_parts_to_pipeline
+            print(f'\t\t applying export_filename_extra_suffix_parts: {self.export_filename_extra_suffix_parts} to pipeline...')
+            apply_export_filename_extra_suffix_parts_to_pipeline(curr_active_pipeline, export_filename_extra_suffix_parts=self.export_filename_extra_suffix_parts)
+
         print(f'\t\t ---- on_complete_success_execution_session(...): starting self.completion_functions execution...')
 
         ## run external completion functions:
@@ -783,15 +964,126 @@ class BatchSessionCompletionHandler:
                     a_found_override_kwargs = {} # no override
 
                 across_session_results_extended_dict = a_fn(self, global_data_root_parent_path, curr_session_context, curr_session_basedir, curr_active_pipeline, across_session_results_extended_dict, **a_found_override_kwargs)
+
+        ## Persist this-run output manifest (collected_outputs + optional session pickles/h5):
+        try:
+            self.last_run_outputs_manifest_path = self.write_session_run_outputs_manifest(curr_active_pipeline=curr_active_pipeline, curr_session_context=curr_session_context, curr_session_basedir=curr_session_basedir, across_session_results_extended_dict=across_session_results_extended_dict, hdf5_output_path=hdf5_output_path)
+            if self.last_run_outputs_manifest_path is not None:
+                across_session_results_extended_dict['run_outputs_manifest_path'] = str(self.last_run_outputs_manifest_path)
+        except Exception as e:
+            print(f'WARN: write_session_run_outputs_manifest failed: {e}')
             
         print(f'<<< on_complete_success_execution_session(curr_session_context: {curr_session_context}, curr_session_basedir: {str(curr_session_basedir)}, ...): COMPLETED ======')
 
-        return PipelineCompletionResult(long_epoch_name=long_epoch_name, long_laps=long_laps, long_replays=long_replays,
-                                           short_epoch_name=short_epoch_name, short_laps=short_laps, short_replays=short_replays,
-                                           delta_since_last_compute=delta_since_last_compute,
-                                           outputs_local={'pkl': curr_active_pipeline.pickle_path},
-                                            outputs_global={'pkl': curr_active_pipeline.global_computation_results_pickle_path, 'hdf5': hdf5_output_path},
-                                            across_session_results={'inst_fr_comps': _out_inst_fr_comps, 'recomputed_inst_fr_comps': _out_recomputed_inst_fr_comps, **across_session_results_extended_dict})
+        common_completion_result_kwargs = dict(delta_since_last_compute=delta_since_last_compute, outputs_local={'pkl': curr_active_pipeline.pickle_path}, outputs_global={'pkl': curr_active_pipeline.global_computation_results_pickle_path, 'hdf5': hdf5_output_path}, across_session_results={'inst_fr_comps': _out_inst_fr_comps, 'recomputed_inst_fr_comps': _out_recomputed_inst_fr_comps, **across_session_results_extended_dict})
+        if is_kdiba_session:
+            return KDibaPipelineCompletionResult(long_epoch_name=long_epoch_name, long_laps=long_laps, long_replays=long_replays, short_epoch_name=short_epoch_name, short_laps=short_laps, short_replays=short_replays, **common_completion_result_kwargs)
+        return PipelineCompletionResult(**common_completion_result_kwargs)
+
+
+    def _collect_session_run_output_entries(self, curr_active_pipeline, curr_session_context: IdentifyingContext, across_session_results_extended_dict: Optional[Dict]=None, hdf5_output_path: Optional[Path]=None) -> List[Dict[str, Any]]:
+        """Build manifest entries from tracked paths (+ optional session pickle/h5 when globus_include_session_files)."""
+        collected_root: Optional[Path] = Path(self.collected_outputs_path).resolve() if self.collected_outputs_path is not None else None
+        entries: List[Dict[str, Any]] = []
+        seen = set()
+
+        def _add(path_like, kind: str, metadata: Optional[Dict]=None):
+            if path_like is None:
+                return
+            try:
+                p = Path(path_like).resolve()
+            except Exception:
+                return
+            key = str(p)
+            if key in seen:
+                return
+            seen.add(key)
+            entries.append({'path': key, 'kind': kind, 'metadata': metadata or {}})
+
+        ## END def _add...
+
+        for p in list(getattr(self, 'session_run_output_paths', None) or []):
+            kind = 'collected_outputs'
+            try:
+                if collected_root is not None and collected_root in Path(p).resolve().parents:
+                    kind = 'collected_outputs'
+                else:
+                    kind = 'other'
+            except Exception:
+                kind = 'other'
+            _add(p, kind=kind)
+        ## END for p in list(...)...
+
+        try:
+            for p, meta in (curr_active_pipeline.registered_output_files or {}).items():
+                kind = 'collected_outputs'
+                try:
+                    if collected_root is not None and collected_root in Path(p).resolve().parents:
+                        kind = 'collected_outputs'
+                    else:
+                        kind = 'registered_output'
+                except Exception:
+                    kind = 'registered_output'
+                _add(p, kind=kind, metadata=dict(meta) if isinstance(meta, dict) else {})
+        except Exception as e:
+            print(f'WARN: could not read registered_output_files: {e}')
+
+        if bool(self.globus_include_session_files):
+            _add(getattr(curr_active_pipeline, 'pickle_path', None), kind='session_data', metadata={'artifact': 'loadedSessPickle'})
+            _add(getattr(curr_active_pipeline, 'global_computation_results_pickle_path', None), kind='session_data', metadata={'artifact': 'global_computation_results'})
+            _add(hdf5_output_path, kind='session_data', metadata={'artifact': 'pipeline_results_h5'})
+
+        return entries
+
+
+    def write_session_run_outputs_manifest(self, curr_active_pipeline, curr_session_context: IdentifyingContext, curr_session_basedir: Path, across_session_results_extended_dict: Optional[Dict]=None, hdf5_output_path: Optional[Path]=None) -> Optional[Path]:
+        """Write run_outputs_manifest.json for this session run; return path or None."""
+        entries = self._collect_session_run_output_entries(curr_active_pipeline=curr_active_pipeline, curr_session_context=curr_session_context, across_session_results_extended_dict=across_session_results_extended_dict, hdf5_output_path=hdf5_output_path)
+        if not bool(self.globus_include_session_files):
+            # Default A: only collected_outputs (+ registered under that root)
+            collected_root: Optional[Path] = Path(self.collected_outputs_path).resolve() if self.collected_outputs_path is not None else None
+            if collected_root is not None:
+                filtered = []
+                for e in entries:
+                    try:
+                        p = Path(e['path']).resolve()
+                        if collected_root == p or collected_root in p.parents:
+                            filtered.append(e)
+                    except Exception:
+                        continue
+                ## END for e in entries...
+                entries = filtered
+
+        session_desc = curr_session_context.get_description(separator='_', include_property_names=False)
+        manifest_name = f'{session_desc}_run_outputs_manifest.json'
+        out_path: Optional[Path] = None
+        # Prefer gen_scripts run dir when basedir has a sibling script folder pattern; else collected_outputs dated folder
+        try:
+            script_parent = Path(sys.argv[0]).resolve().parent if sys.argv and sys.argv[0] else None
+            if script_parent is not None and script_parent.exists():
+                out_path = script_parent.joinpath(manifest_name)
+        except Exception:
+            out_path = None
+        if out_path is None:
+            if self.collected_outputs_path is None:
+                print('WARN: no collected_outputs_path; skipping run_outputs_manifest write')
+                return None
+            dated_dir = Path(self.collected_outputs_path).joinpath(str(self.BATCH_DATE_TO_USE))
+            dated_dir.mkdir(parents=True, exist_ok=True)
+            out_path = dated_dir.joinpath(manifest_name)
+
+        payload = {
+            'batch_date_to_use': self.BATCH_DATE_TO_USE,
+            'session_context': curr_session_context.get_description(separator='/', include_property_names=False),
+            'session_basedir': Path(curr_session_basedir).as_posix() if curr_session_basedir is not None else None,
+            'include_session_files': bool(self.globus_include_session_files),
+            'globus_task_ids': list(getattr(self, 'last_globus_task_ids', None) or []),
+            'files': entries,
+        }
+        with open(out_path, 'w', encoding='utf-8') as f:
+            json.dump(payload, f, indent=2)
+        print(f'Wrote run_outputs_manifest ({len(entries)} file(s)): {out_path}')
+        return out_path
 
 
 

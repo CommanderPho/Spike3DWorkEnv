@@ -15,6 +15,7 @@ from neuropy.utils.mixins.dataframe_representable import DataFrameRepresentable,
 from .datawriter import DataWriter
 from neuropy.utils.mixins.print_helpers import SimplePrintable, OrderedMeta
 from neuropy.utils.mixins.time_slicing import StartStopTimesMixin, TimeSlicableObjectProtocol, TimeSlicedMixin, TimeColumnAliasesProtocol
+from neuropy.utils.mixins.metadata_helpers import DataframeMetadataProtocol, MetadataAccessor
 from neuropy.utils.efficient_interval_search import get_non_overlapping_epochs, deduplicate_epochs # for EpochsAccessor's .get_non_overlapping_df()
 from neuropy.utils.mixins.AttrsClassHelpers import AttrsBasedClassHelperMixin, serialized_field, serialized_attribute_field, non_serialized_field
 from neuropy.utils.mixins.HDF5_representable import HDF_DeserializationMixin, post_deserialize, HDF_SerializationMixin, HDFMixin
@@ -46,19 +47,19 @@ def find_epochs_overlapping_other_epochs(epochs_df: pd.DataFrame, epochs_df_requ
     """
     return EpochHelpers.find_epochs_overlapping_other_epochs(epochs_df, epochs_df_required_to_overlap)
 
-def sample_random_period_from_epoch(epoch_start: float, epoch_stop: float, training_data_portion: float, *additional_lap_columns, debug_print=False, debug_override_training_start_t=None):
+def sample_random_period_from_epoch(epoch_start: float, epoch_stop: float, training_data_portion: float, *additional_lap_columns, time_bin_size: Optional[float] = None, debug_print=False, debug_override_training_start_t=None):
     """DEPRECATED: Use EpochHelpers.sample_random_period_from_epoch instead.
     
     This is a compatibility wrapper that delegates to EpochHelpers.sample_random_period_from_epoch.
     """
-    return EpochHelpers.sample_random_period_from_epoch(epoch_start, epoch_stop, training_data_portion, *additional_lap_columns, debug_print=debug_print, debug_override_training_start_t=debug_override_training_start_t)
+    return EpochHelpers.sample_random_period_from_epoch(epoch_start, epoch_stop, training_data_portion, *additional_lap_columns, time_bin_size=time_bin_size, debug_print=debug_print, debug_override_training_start_t=debug_override_training_start_t)
 
-def split_epochs_into_training_and_test(epochs_df: pd.DataFrame, training_data_portion: float=5.0/6.0, group_column_name: str='lap_id', additional_epoch_identity_column_names=['label', 'lap_id', 'lap_dir'], debug_print: bool = False):
+def split_epochs_into_training_and_test(epochs_df: pd.DataFrame, training_data_portion: float=9.0/10.0, group_column_name: str='lap_id', additional_epoch_identity_column_names=['label', 'lap_id', 'lap_dir'], train_test_full_lap: bool = False, time_bin_size: Optional[float] = None, debug_print: bool = False):
     """DEPRECATED: Use EpochHelpers.split_epochs_into_training_and_test instead.
     
     This is a compatibility wrapper that delegates to EpochHelpers.split_epochs_into_training_and_test.
     """
-    return EpochHelpers.split_epochs_into_training_and_test(epochs_df, training_data_portion=training_data_portion, group_column_name=group_column_name, additional_epoch_identity_column_names=additional_epoch_identity_column_names, debug_print=debug_print)
+    return EpochHelpers.split_epochs_into_training_and_test(epochs_df, training_data_portion=training_data_portion, group_column_name=group_column_name, additional_epoch_identity_column_names=additional_epoch_identity_column_names, train_test_full_lap=train_test_full_lap, time_bin_size=time_bin_size, debug_print=debug_print)
 
 def subdivide_epochs(df: pd.DataFrame, subdivide_bin_size: float, start_col='start', stop_col='stop') -> pd.DataFrame:
     """DEPRECATED: Use EpochHelpers.subdivide_epochs instead.
@@ -588,11 +589,41 @@ class EpochHelpers:
 
 
     @classmethod
-    def sample_random_period_from_epoch(cls, epoch_start: float, epoch_stop: float, training_data_portion: float, *additional_lap_columns, debug_print=False, debug_override_training_start_t=None):
+    def sample_random_period_from_epoch(cls, epoch_start: float, epoch_stop: float, training_data_portion: float, *additional_lap_columns, time_bin_size: Optional[float] = None, debug_print=False, debug_override_training_start_t=None):
         """ randomly sample a portion of each lap. Draw a random period of duration (duration[i] * training_data_portion) from the lap.
 
+        When ``time_bin_size`` is provided (> 0), snaps the held-out test window to the lap's ``epoch_start + k * time_bin_size`` bin grid, rounding train/test counts to the nearest integer number of full bins, and returns the training complement inside ``[epoch_start, epoch_stop]``.
         """
-        total_epoch_duration: float = (epoch_stop - epoch_start)
+        epoch_start_f: float = float(epoch_start)
+        epoch_stop_f: float = float(epoch_stop)
+        total_epoch_duration: float = (epoch_stop_f - epoch_start_f)
+
+        if (time_bin_size is not None) and (float(time_bin_size) > 0.0):
+            dt: float = float(time_bin_size)
+            n_full_bins: int = int(np.floor((total_epoch_duration / dt) + 1e-9))
+            if n_full_bins <= 1:
+                return [(epoch_start_f, epoch_stop_f, *additional_lap_columns)]
+            n_test_bins: int = int(np.round(n_full_bins * (1.0 - float(training_data_portion))))
+            n_test_bins = min(max(n_test_bins, 1), n_full_bins - 1)
+            if debug_override_training_start_t is not None:
+                print(f'debug_override_training_start_t: {debug_override_training_start_t} provided, so not generating random number.')
+                k_train_start: int = int(np.round((float(debug_override_training_start_t) - epoch_start_f) / dt)) % n_full_bins
+                k_test_start: int = (k_train_start + (n_full_bins - n_test_bins)) % n_full_bins
+                k_test_start = min(max(k_test_start, 0), n_full_bins - n_test_bins)
+            else:
+                k_test_start = int(np.random.randint(0, n_full_bins - n_test_bins + 1))
+            test_start: float = epoch_start_f + (k_test_start * dt)
+            test_stop: float = epoch_start_f + ((k_test_start + n_test_bins) * dt)
+            train_outputs = []
+            if k_test_start > 0:
+                train_outputs.append((epoch_start_f, test_start, *additional_lap_columns))
+            if test_stop < (epoch_stop_f - 1e-12):
+                train_outputs.append((test_stop, epoch_stop_f, *additional_lap_columns))
+            if debug_print:
+                print(f'bin-aligned split: n_full_bins={n_full_bins}, n_test_bins={n_test_bins}, k_test_start={k_test_start}, test=[{test_start}, {test_stop}]')
+            train_outputs.sort(key=lambda i: (i[0], i[1]))
+            return train_outputs
+
         training_duration: float = total_epoch_duration * training_data_portion
         test_duration: float = total_epoch_duration - training_duration
 
@@ -604,22 +635,22 @@ class EpochHelpers:
             print(f'debug_override_training_start_t: {debug_override_training_start_t} provided, so not generating random number.')
             training_start_t = debug_override_training_start_t
         else:
-            training_start_t = np.random.uniform(epoch_start, epoch_stop)
+            training_start_t = np.random.uniform(epoch_start_f, epoch_stop_f)
         
         training_end_t = (training_start_t + training_duration)
         
         if debug_print:
             print(f'training_start_t: {training_start_t}, training_end_t: {training_end_t}') # , training_wrap_duration: {training_wrap_duration}
 
-        if training_end_t > epoch_stop:
+        if training_end_t > epoch_stop_f:
             # Wrap around if training_end_t is beyond the period (wrap required):
             # CASE: [train[0], test[0], train[1]] - train[1] = (train
             # Calculate how much time should wrap to the beginning
-            wrap_duration = training_end_t - epoch_stop
+            wrap_duration = training_end_t - epoch_stop_f
             
             # Define the training periods
-            train_period_1 = (training_start_t, epoch_stop, *additional_lap_columns) # training spans to the end of the lap
-            train_period_2 = (epoch_start, (epoch_start + wrap_duration), *additional_lap_columns) ## new period is crated for training at start of lap
+            train_period_1 = (training_start_t, epoch_stop_f, *additional_lap_columns) # training spans to the end of the lap
+            train_period_2 = (epoch_start_f, (epoch_start_f + wrap_duration), *additional_lap_columns) ## new period is crated for training at start of lap
             
             # Return both training periods
             train_outputs = [train_period_1, train_period_2]
@@ -633,22 +664,28 @@ class EpochHelpers:
 
 
     @classmethod
-    def split_epochs_into_training_and_test(cls, epochs_df: pd.DataFrame, training_data_portion: float=5.0/6.0, group_column_name: str='lap_id', additional_epoch_identity_column_names=['label', 'lap_id', 'lap_dir'], debug_print: bool = False):
-        """ Splits laps into separate training and test sections
-        
+    def split_epochs_into_training_and_test(cls, epochs_df: pd.DataFrame, training_data_portion: float=9.0/10.0, group_column_name: str='lap_id', additional_epoch_identity_column_names=['label', 'lap_id', 'lap_dir'], train_test_full_lap: bool = False, time_bin_size: Optional[float] = None, debug_print: bool = False):
+        """ Splits laps into separate training and test sections.
+
+        train_test_full_lap (bool):
+            True: hold out whole groups (e.g. entire laps). Approximately ``(1 - training_data_portion)`` of unique ``group_column_name`` values are randomly selected as test; remaining whole epochs are train.
+            False (default): within each group, randomly sample a contiguous train window of duration ``duration * training_data_portion``; the complement within that lap is test.
+        time_bin_size (float, optional):
+            When provided (> 0) with ``train_test_full_lap=False``, aligns held-out test windows to ``lap_start + k * time_bin_size`` and rounds train/test ratios to the nearest integer number of full time bins (any ``< time_bin_size`` remainder stays in train).
+
         Usage:
 
             from neuropy.core.epoch import EpochHelpers
 
             ### Get the laps to train on
-            training_data_portion: float = 5.0/6.0
-            test_data_portion: float = 1.0 - training_data_portion # test data portion is 1/6 of the total duration
+            training_data_portion: float = 9.0/10.0
+            test_data_portion: float = 1.0 - training_data_portion # test data portion is 1/10 of the total duration
 
             print(f'training_data_portion: {training_data_portion}, test_data_portion: {test_data_portion}')
 
             laps_df: pd.DataFrame = deepcopy(global_any_laps_epochs_obj.to_dataframe())
 
-            laps_training_df, laps_test_df = EpochHelpers.split_epochs_into_training_and_test(laps_df=laps_df, training_data_portion=training_data_portion, debug_print=False)
+            laps_training_df, laps_test_df = EpochHelpers.split_epochs_into_training_and_test(laps_df=laps_df, training_data_portion=training_data_portion, train_test_full_lap=False, debug_print=False)
 
             laps_df
             laps_training_df
@@ -658,41 +695,95 @@ class EpochHelpers:
         from neuropy.core.epoch import Epoch, ensure_dataframe
 
         # BEGIN FUNCTION BODY ________________________________________________________________________________________________ #
+        test_data_portion: float = 1.0 - training_data_portion
+
+        if train_test_full_lap:
+            ## Hold out whole groups (entire laps) as test:
+            unique_group_ids = pd.unique(epochs_df[group_column_name])
+            n_groups: int = len(unique_group_ids)
+            if n_groups <= 1:
+                if debug_print:
+                    print(f'train_test_full_lap=True but only n_groups={n_groups}; assigning all to train (empty test).')
+                epochs_training_df = epochs_df.copy().reset_index(drop=True)
+                epochs_test_df = epochs_df.iloc[0:0].copy().reset_index(drop=True)
+            else:
+                n_test: int = int(np.round(n_groups * test_data_portion))
+                n_test = min(max(n_test, 1), n_groups - 1)  # at least 1 test and 1 train when possible
+                test_group_ids = np.random.choice(unique_group_ids, size=n_test, replace=False)
+                test_mask = epochs_df[group_column_name].isin(test_group_ids)
+                epochs_test_df = epochs_df.loc[test_mask].copy().reset_index(drop=True)
+                epochs_training_df = epochs_df.loc[~test_mask].copy().reset_index(drop=True)
+                if debug_print:
+                    print(f'train_test_full_lap=True: n_groups={n_groups}, n_test={n_test}, n_train={n_groups - n_test}, test_group_ids={list(test_group_ids)}')
+            ## END if n_groups <= 1...
+
+            for _df in (epochs_training_df, epochs_test_df):
+                if (len(_df) > 0) and ('duration' not in _df.columns):
+                    _df['duration'] = _df['stop'] - _df['start']
+            ## END for _df in (epochs_training_df, epochs_test_df)...
+
+            return epochs_training_df, epochs_test_df
 
         # Randomly sample a portion of each lap. Draw a random period of duration (duration[i] * training_data_portion) from the lap.
         train_rows = []
         test_rows = []
+        use_bin_aligned: bool = (time_bin_size is not None) and (float(time_bin_size) > 0.0)
 
         for epoch_id, group in epochs_df.groupby(group_column_name):
-            lap_start = group['start'].min()
-            lap_stop = group['stop'].max()
+            lap_start = float(group['start'].min())
+            lap_stop = float(group['stop'].max())
             curr_lap_duration: float = lap_stop - lap_start
             if debug_print:
                 print(f'lap_id: {epoch_id} - group: {group}')
             curr_additional_lap_column_values = [group[a_col].to_numpy()[0] for a_col in additional_epoch_identity_column_names]
             if debug_print:
                 print(f'\tcurr_additional_lap_column_values: {curr_additional_lap_column_values}')
-            # Get the random training start and stop times for the lap.
-            # Define your period as an interval
-            curr_lap_period = P.closed(lap_start, lap_stop)
-            epoch_start_stop_tuple_list = cls.sample_random_period_from_epoch(lap_start, lap_stop, training_data_portion, *curr_additional_lap_column_values)
 
-            a_combined_intervals = P.empty()
-            for an_epoch_start_stop_tuple in epoch_start_stop_tuple_list:
-                a_combined_intervals = a_combined_intervals.union(P.closed(an_epoch_start_stop_tuple[0], an_epoch_start_stop_tuple[1]))
-                train_rows.append(an_epoch_start_stop_tuple)
-            
-            # Calculate the difference between the period and the combined interval
-            complement_intervals = curr_lap_period.difference(a_combined_intervals)
-            _temp_test_epochs_df = EpochsAccessor.from_PortionInterval(complement_intervals)
-            _temp_test_epochs_df[additional_epoch_identity_column_names] = curr_additional_lap_column_values ## add in the additional columns
-            test_rows.append(_temp_test_epochs_df)
+            if use_bin_aligned:
+                dt: float = float(time_bin_size)
+                n_full_bins: int = int(np.floor((curr_lap_duration / dt) + 1e-9))
+                if n_full_bins <= 1:
+                    epoch_start_stop_tuple_list = [(lap_start, lap_stop, *curr_additional_lap_column_values)]
+                    train_rows.extend(epoch_start_stop_tuple_list)
+                    _temp_test_epochs_df = pd.DataFrame(columns=['start', 'stop', 'duration', *additional_epoch_identity_column_names])
+                else:
+                    n_test_bins: int = int(np.round(n_full_bins * (1.0 - float(training_data_portion))))
+                    n_test_bins = min(max(n_test_bins, 1), n_full_bins - 1)
+                    k_test_start: int = int(np.random.randint(0, n_full_bins - n_test_bins + 1))
+                    test_start: float = lap_start + (k_test_start * dt)
+                    test_stop: float = lap_start + ((k_test_start + n_test_bins) * dt)
+                    epoch_start_stop_tuple_list = []
+                    if k_test_start > 0:
+                        epoch_start_stop_tuple_list.append((lap_start, test_start, *curr_additional_lap_column_values))
+                    if test_stop < (lap_stop - 1e-12):
+                        epoch_start_stop_tuple_list.append((test_stop, lap_stop, *curr_additional_lap_column_values))
+                    train_rows.extend(epoch_start_stop_tuple_list)
+                    _temp_test_epochs_df = pd.DataFrame([{'start': test_start, 'stop': test_stop, 'duration': float(test_stop - test_start), **dict(zip(additional_epoch_identity_column_names, curr_additional_lap_column_values))}])
+                    test_rows.append(_temp_test_epochs_df)
+            else:
+                # Get the random training start and stop times for the lap.
+                # Define your period as an interval
+                curr_lap_period = P.closed(lap_start, lap_stop)
+                epoch_start_stop_tuple_list = cls.sample_random_period_from_epoch(lap_start, lap_stop, training_data_portion, *curr_additional_lap_column_values)
+
+                a_combined_intervals = P.empty()
+                for an_epoch_start_stop_tuple in epoch_start_stop_tuple_list:
+                    a_combined_intervals = a_combined_intervals.union(P.closed(an_epoch_start_stop_tuple[0], an_epoch_start_stop_tuple[1]))
+                    train_rows.append(an_epoch_start_stop_tuple)
+                ## END for an_epoch_start_stop_tuple in epoch_start_stop_tuple_list...
+                
+                # Calculate the difference between the period and the combined interval
+                complement_intervals = curr_lap_period.difference(a_combined_intervals)
+                _temp_test_epochs_df = EpochsAccessor.from_PortionInterval(complement_intervals)
+                _temp_test_epochs_df[additional_epoch_identity_column_names] = curr_additional_lap_column_values ## add in the additional columns
+                test_rows.append(_temp_test_epochs_df)
 
             ## VALIDATE:
             a_train_durations = [(an_epoch_start_stop_tuple[1]-an_epoch_start_stop_tuple[0]) for an_epoch_start_stop_tuple in epoch_start_stop_tuple_list]
             all_train_durations: float = np.sum(a_train_durations)
-            all_test_durations: float = _temp_test_epochs_df['duration'].sum()
+            all_test_durations: float = float(_temp_test_epochs_df['duration'].sum()) if (len(_temp_test_epochs_df) > 0) else 0.0
             assert np.isclose(curr_lap_duration, (all_train_durations+all_test_durations)), f"(all_train_durations: {all_train_durations} + all_test_durations: {all_test_durations}) should equal curr_lap_duration: {curr_lap_duration}, but instead it equals {(all_train_durations+all_test_durations)}"
+        ## END for epoch_id, group in epochs_df.groupby(group_column_name)...
 
 
         ## INPUTS: laps_df, laps_df
@@ -704,7 +795,10 @@ class EpochHelpers:
 
 
         # Convert to DataFrame and reset indices
-        epochs_test_df = pd.concat(test_rows)
+        if len(test_rows) > 0:
+            epochs_test_df = pd.concat(test_rows)
+        else:
+            epochs_test_df = pd.DataFrame(columns=['start', 'stop', 'duration', *additional_epoch_identity_column_names])
         epochs_training_df.reset_index(drop=True, inplace=True)
         epochs_test_df.reset_index(drop=True, inplace=True)
 
@@ -834,10 +928,10 @@ class NamedTimerange(SimplePrintable, metaclass=OrderedMeta):
         
 
 @pd.api.extensions.register_dataframe_accessor("epochs")
-class EpochsAccessor(TimeColumnAliasesProtocol, TimeSlicedMixin, StartStopTimesMixin, TimeSlicableObjectProtocol):
+class EpochsAccessor(TimeColumnAliasesProtocol, TimeSlicedMixin, StartStopTimesMixin, TimeSlicableObjectProtocol, DataframeMetadataProtocol):
     """ A Pandas pd.DataFrame representation of [start, stop, label] epoch intervals """
     
-    _time_column_name_synonyms = {"start":{'begin','start_t'},
+    _time_column_name_synonyms = {"start":['begin','start_t'],
             "stop":['end','stop_t'],
             "label":['name', 'id', 'flat_replay_idx','lap_id']
         }
@@ -1639,26 +1733,29 @@ class EpochsAccessor(TimeColumnAliasesProtocol, TimeSlicedMixin, StartStopTimesM
             return epochs_df[epochs_df[is_in_key]].drop(columns=[is_in_key], inplace=False)
 
 
-    def split_into_training_and_test(self, training_data_portion: float=5.0/6.0, group_column_name: str='label', additional_epoch_identity_column_names:List[str]=['label'], skip_get_non_overlapping:bool=False, debug_print: bool = False) -> Tuple[pd.DataFrame, pd.DataFrame]:
-        """ Splits laps into separate training and test sections
+    def split_into_training_and_test(self, training_data_portion: float=9.0/10.0, group_column_name: str='label', additional_epoch_identity_column_names:List[str]=['label'], skip_get_non_overlapping:bool=False, train_test_full_lap: bool = False, time_bin_size: Optional[float] = None, debug_print: bool = False) -> Tuple[pd.DataFrame, pd.DataFrame]:
+        """ Splits laps into separate training and test sections.
+
+        train_test_full_lap: if True, hold out whole groups as test; if False (default), leave out a temporal fraction within each group.
+        time_bin_size: when provided (> 0) with train_test_full_lap=False, aligns held-out test intervals to lap_start + k * time_bin_size and rounds ratios to integer time bins.
         
         Usage:
 
             ### Get the laps to train on
-            training_data_portion: float = 5.0/6.0
-            test_data_portion: float = 1.0 - training_data_portion # test data portion is 1/6 of the total duration
+            training_data_portion: float = 9.0/10.0
+            test_data_portion: float = 1.0 - training_data_portion # test data portion is 1/10 of the total duration
 
             print(f'training_data_portion: {training_data_portion}, test_data_portion: {test_data_portion}')
 
             a_laps_df: pd.DataFrame = ensure_dataframe(deepcopy(a_config['pf_params'].computation_epochs))
-            a_laps_training_df, a_laps_test_df = a_laps_df.epochs.split_into_training_and_test(training_data_portion=training_data_portion, group_column_name ='lap_id', additional_epoch_identity_column_names=['label', 'lap_id', 'lap_dir'], skip_get_non_overlapping=False, debug_print=False) # a_laps_training_df, a_laps_test_df both comeback good here.
+            a_laps_training_df, a_laps_test_df = a_laps_df.epochs.split_into_training_and_test(training_data_portion=training_data_portion, group_column_name ='lap_id', additional_epoch_identity_column_names=['label', 'lap_id', 'lap_dir'], skip_get_non_overlapping=False, train_test_full_lap=False, debug_print=False) # a_laps_training_df, a_laps_test_df both comeback good here.
 
             laps_df
             laps_training_df
             laps_test_df 
             
         Usage 2:
-            training_data_portion: float = 5.0/6.0
+            training_data_portion: float = 9.0/10.0
             a_new_training_df, a_new_test_df = global_epoch_only_non_PBE_epoch_df.epochs.split_into_training_and_test(training_data_portion=training_data_portion, group_column_name ='label', additional_epoch_identity_column_names=['label'], skip_get_non_overlapping=False, debug_print=False) # a_laps_training_df, a_laps_test_df both comeback good here.
 
             a_new_training_df
@@ -1672,7 +1769,7 @@ class EpochsAccessor(TimeColumnAliasesProtocol, TimeSlicedMixin, StartStopTimesM
         else:
             epochs_df: pd.DataFrame = self.get_valid_df()        
 
-        return EpochHelpers.split_epochs_into_training_and_test(epochs_df=epochs_df, training_data_portion=training_data_portion, group_column_name=group_column_name, additional_epoch_identity_column_names=additional_epoch_identity_column_names, debug_print=debug_print)
+        return EpochHelpers.split_epochs_into_training_and_test(epochs_df=epochs_df, training_data_portion=training_data_portion, group_column_name=group_column_name, additional_epoch_identity_column_names=additional_epoch_identity_column_names, train_test_full_lap=train_test_full_lap, time_bin_size=time_bin_size, debug_print=debug_print)
 
     
     # Column Adding/Updating Methods _____________________________________________________________________________________ #
@@ -1739,6 +1836,7 @@ epochs_df
         if (is_missing_column or replace_existing):
             # Create the maze_id column:
             if active_maze_epochs_df is not None:
+                active_maze_epochs_df = ensure_dataframe(active_maze_epochs_df)
                 epochs_df['maze_id'] = '' # all empty string to start
                 epochs_df = add_fully_overlapping_epochs_id_identity_to_epochs(query_child_epochs = epochs_df, potential_fully_enclosing_epochs_df = active_maze_epochs_df, epoch_id_key_name = 'maze_id', epoch_label_column_name=labels_column_name, start_time_col_name=start_time_col_name, end_time_col_name=end_time_col_name, no_interval_fill_value=no_interval_fill_value)
                 ## These will be string values
@@ -1799,12 +1897,8 @@ epochs_df
         """
         all_epoch_names = list(self.get_unique_labels()) # all_epoch_names # ['maze1', 'maze2']
         if global_epoch_name in all_epoch_names:
-            global_epoch_name = f"{global_epoch_name}_GLOBAL"
-            print(f'WARNING: name collision "{global_epoch_name}" already exists in all_epoch_names: {all_epoch_names}! Using {global_epoch_name} instead.')
-            if (global_epoch_name in all_epoch_names):
-                print(F'\t\tDOUBLE-WARNING: already had the _GLOBAL suffixed one too! Skipping and returning unaltered!')
-                return self._obj
-                
+            print(f'adding_global_epoch_row: skipping, label {global_epoch_name!r} already in epochs (names={all_epoch_names}).')
+            return self._obj
 
         if (included_epoch_names is not None) and (len(included_epoch_names) >= 2):
             ## valid
@@ -1824,8 +1918,13 @@ epochs_df
             else:
                 last_included_epoch_name = self.get_unique_labels()[-1]
         
-        maze_epochs_df =  pd.DataFrame({'start': [*self.starts, self._obj.iloc[(self.labels == first_included_epoch_name)]['start'].tolist()[0]], 
-                                        'stop': [*self.stops, self._obj.iloc[(self.labels == last_included_epoch_name)]['stop'].tolist()[0]],
+        first_matches = self._obj.iloc[(self.labels == first_included_epoch_name)]
+        last_matches = self._obj.iloc[(self.labels == last_included_epoch_name)]
+        if len(first_matches) < 1 or len(last_matches) < 1:
+            raise ValueError(f"Cannot add global epoch {global_epoch_name!r}: missing first/last included labels. first_included_epoch_name={first_included_epoch_name!r}, last_included_epoch_name={last_included_epoch_name!r}, actual_labels={all_epoch_names}")
+
+        maze_epochs_df =  pd.DataFrame({'start': [*self.starts, first_matches['start'].tolist()[0]], 
+                                        'stop': [*self.stops, last_matches['stop'].tolist()[0]],
         # 'stop': [*self.stops, self._obj[self.labels == last_included_epoch_name][1]],
         'label': [*self.labels, global_epoch_name],
         }) # .epochs.get_valid_df()    
@@ -1860,6 +1959,17 @@ epochs_df
         self._obj = self._obj.reset_index(drop=True, inplace=False)
         
         return self._obj
+
+
+
+    def getting_metadata(self) -> Dict:
+        """ gets the dataframe's `df.attrs` dictionary metadata
+        """
+        ## Add the metadata:
+        if self._obj.attrs is None:
+            return {}
+        else:
+            return self._obj.attrs
 
 
     def adding_or_updating_metadata(self, **metadata_update_kwargs) -> pd.DataFrame:
@@ -2000,21 +2110,21 @@ class Epoch(HDFMixin, StartStopTimesMixin, TimeSlicableObjectProtocol, DataFrame
 
     def __repr__(self) -> str:
         # return f"{len(self.starts)} epochs"
-        # return f"{len(self.starts)} epochs\n{self.as_array().__repr__()}\n"    
+        # return f"{len(self.starts)} epochs\n{self.as_array().__repr__()}\n"
         # """
         # 1 epochs
         # array([[7125, 11745]])
         # """
         # return self.to_dataframe()[['label', 'start', 'stop']].values
         # return self.to_dataframe()[['label', 'start', 'stop']].itertuples(index=False)
-        column_names: List[str] = ['label', 'start', 'stop']
-        code_value: str = list(tuple(v) for v in an_epoch.to_dataframe()[column_names].itertuples(index=False))
-        return code_value
-        # return f"pd.DataFrame.from_records({code_value}, columns={column_names})" ## return whole initialization code
+        # column_names: List[str] = ['label', 'start', 'stop']
+        # records = [tuple(v) for v in self.to_dataframe()[column_names].itertuples(index=False)]
+        # return f"pd.DataFrame.from_records({records!r}, columns={column_names!r})"  ## return whole initialization code
         # """
         # array([['roam', 7125.0, 9590.999999],
         # ['sprinkle', 9591.0, 11745.0]], dtype=object)
         # """
+        return f"{type(self).__name__}({self.str_for_concise_display()})"
 
 
 
@@ -2061,9 +2171,14 @@ class Epoch(HDFMixin, StartStopTimesMixin, TimeSlicableObjectProtocol, DataFrame
                Occurs because `_slice == ['lap_id']` which doesn't pass the first check because it's a list of strings not a string itself
         Example:
             Error line `laps_df[['lap_id']] = laps_df[['lap_id']].astype('int')`
+
+        Named-epoch label lookup (`epochs['maze1']`) is unchanged when the key matches `self.labels`.
+        An empty label match whose key(s) are real `_df` column names raises IndexError advising `ensure_dataframe(...)`.
         """
         if isinstance(slice_, str):
             indices = np.where(self.labels == slice_)[0]
+            if (len(indices) == 0) and (slice_ in self._df.columns):
+                raise IndexError(f"PHO: Epoch.__getitem__({slice_!r}) matched no epoch labels, but {slice_!r} is a column of the internal dataframe. You are probably treating an Epoch like a pd.DataFrame — wrap with ensure_dataframe(...), e.g. ensure_dataframe(epochs)[{slice_!r}].")
             if len(indices) > 1:
                 return np.vstack((self.starts[indices], self.stops[indices])).T
             else:
@@ -2074,78 +2189,16 @@ class Epoch(HDFMixin, StartStopTimesMixin, TimeSlicableObjectProtocol, DataFrame
             # IndexError: only integers, slices (`:`), ellipsis (`...`), numpy.newaxis (`None`) and integer or boolean arrays are valid indices
             #     Occurs because `_slice == ['lap_id']` which doesn't pass the first check because it's a list of strings not a string itself
             # Example:
-            #     Error line `laps_df[['lap_id']] = laps_df[['lap_id']].astype('int')`                
-            raise IndexError(f"PHO: you're probably trying to treat the epochs as if they are in the pd.DataFrame format but they are an Epoch object! Use `actual_laps_df = incorrectly_assumed_laps_df.epochs.to_dataframe()` to convert.")
+            #     Error line `laps_df[['lap_id']] = laps_df[['lap_id']].astype('int')`
+            requested = list(slice_)
+            empty_label_match: bool = all((len(np.where(self.labels == s)[0]) == 0) for s in requested)
+            all_are_columns: bool = all((s in self._df.columns) for s in requested)
+            if empty_label_match and all_are_columns:
+                raise IndexError(f"PHO: Epoch.__getitem__({requested!r}) matched no epoch labels, but those keys are columns of the internal dataframe. You are probably treating an Epoch like a pd.DataFrame — wrap with ensure_dataframe(...), e.g. ensure_dataframe(epochs)[{requested!r}].")
+            raise IndexError(f"PHO: you're probably trying to treat the epochs as if they are in the pd.DataFrame format but they are an Epoch object! Use `ensure_dataframe(...)` to convert, e.g. `actual_laps_df = ensure_dataframe(incorrectly_assumed_laps_df)`.")
             
         else:
             return np.vstack((self.starts[slice_], self.stops[slice_])).T
-
-
-    # def adding_global_epoch_row(self, global_epoch_name='maze_GLOBAL', first_included_epoch_name=None, last_included_epoch_name=None, included_epoch_names=None, inplace: bool=False) -> "Epoch":
-    #     """ builds the 'global' epoch row for the entire session that includes by default the times from all other epochs in epochs_df. 
-    #     e.g. builds the 'maze' epoch from ['maze1', 'maze2'] epochs
-        
-    #     Based off of `neuropy.core.session.Formats.BaseDataSessionFormats.DataSessionFormatBaseRegisteredClass.build_global_epoch_filter_config_dict` on 2025-01-15 15:56 
-        
-    #     Usage:
-    #         from neuropy.core.epoch import Epoch, EpochsAccessor, NamedTimerange, ensure_dataframe, ensure_Epoch
-
-    #         maze_epochs_obj = ensure_Epoch(deepcopy(curr_active_pipeline.sess.epochs).to_dataframe())
-    #         maze_epochs_obj.adding_global_epoch_row(global_epoch_name='maze', first_included_epoch_name=None, last_included_epoch_name=None)
-    #         maze_epochs_obj
-            
-    #     """
-    #     all_epoch_names = list(self.get_unique_labels()) # all_epoch_names # ['maze1', 'maze2']
-    #     if global_epoch_name in all_epoch_names:
-    #         global_epoch_name = f"{global_epoch_name}_GLOBAL"
-    #         print(f'WARNING: name collision "{global_epoch_name}" already exists in all_epoch_names: {all_epoch_names}! Using {global_epoch_name} instead.')
-        
-
-    #     if (included_epoch_names is not None) and (len(included_epoch_names) >= 2):
-    #         ## valid
-    #         raise NotImplementedError(f'this mode is not yet implemented!')
-            
-    #     else:
-    #         if first_included_epoch_name is not None:
-    #             # global_start_end_times[0] = sess.epochs[first_included_epoch_name][0] # 'maze1'
-    #             pass
-    #         else:
-    #             first_included_epoch_name = self.get_unique_labels()[0]
-                
-    #         if last_included_epoch_name is not None:
-    #             # global_start_end_times[1] = sess.epochs[last_included_epoch_name][1] # 'maze2'
-    #             pass
-    #         else:
-    #             last_included_epoch_name = self.get_unique_labels()[-1]
-    
-    #     # global_start_end_times = [epochs.t_start, epochs.t_stop]
-    #     # global_start_end_times = [self[first_included_epoch_name][0], self[last_included_epoch_name][1]]
-    #     # self.t_start, self.t_stop
-    #     # maze_epochs_df = deepcopy(curr_active_pipeline.sess.epochs).to_dataframe()[['start', 'stop', 'label']] # ['start', 'stop', 'label', 'duration']
-    #     # maze_epochs_numpy = maze_epochs_df.to_numpy()
-    #     # maze_epochs_numpy.shape
-
-    #     # new_df =  pd.DataFrame({'start': np.stack([self.starts, [self[first_included_epoch_name][0]]]), 
-    #     # 'stop': np.stack([self.stops, [self[last_included_epoch_name][1]]]),
-    #     # 'label': [*self.labels, global_epoch_name],
-    #     # }).epochs.get_valid_df()
-        
-    #     maze_epochs_df =  pd.DataFrame({'start': [*self.starts, self[first_included_epoch_name][0]], 
-    #     'stop': [*self.stops, self[last_included_epoch_name][1]],
-    #     'label': [*self.labels, global_epoch_name],
-    #     }) # .epochs.get_valid_df()    
-    #     maze_epochs_df[['start', 'stop']] = maze_epochs_df[['start', 'stop']].astype(float) 
-    #     maze_epochs_df['duration'] = maze_epochs_df['stop'] - maze_epochs_df['start']
-
-    #     if inplace:        
-    #         self._df = maze_epochs_df
-    #         return self
-    #     else:
-    #         ## make a copy
-    #         _epoch_copy: "Epoch" = deepcopy(self)
-    #         _epoch_copy._df = deepcopy(maze_epochs_df)
-    #         # return Epoch(deepcopy(maze_epochs_df), metadata=self.metadata)
-    #         return _epoch_copy
             
 
     def adding_global_epoch_row(self, global_epoch_name='maze_GLOBAL', first_included_epoch_name=None, last_included_epoch_name=None, included_epoch_names=None, inplace: bool=False) -> "Epoch":
@@ -2467,33 +2520,36 @@ class Epoch(HDFMixin, StartStopTimesMixin, TimeSlicableObjectProtocol, DataFrame
         return Epoch(epochs=self._df.epochs.subtracting(other_epochs_df=other_epochs_df, skip_get_overlapping=skip_get_non_overlapping), metadata=self.metadata)
         
 
-    def split_into_training_and_test(self, training_data_portion: float=5.0/6.0, group_column_name: str='label', additional_epoch_identity_column_names:List[str]=['label'], skip_get_non_overlapping:bool=False, debug_print: bool = False) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    def split_into_training_and_test(self, training_data_portion: float=9.0/10.0, group_column_name: str='label', additional_epoch_identity_column_names:List[str]=['label'], skip_get_non_overlapping:bool=False, train_test_full_lap: bool = False, time_bin_size: Optional[float] = None, debug_print: bool = False) -> Tuple[pd.DataFrame, pd.DataFrame]:
         """ Splits laps into separate training and test sections
+
+        train_test_full_lap: if True, hold out whole groups as test; if False (default), leave out a temporal fraction within each group.
+        time_bin_size: when provided (> 0) with train_test_full_lap=False, aligns held-out test intervals to lap_start + k * time_bin_size and rounds ratios to integer time bins.
         
         Usage:
 
             ### Get the laps to train on
-            training_data_portion: float = 5.0/6.0
-            test_data_portion: float = 1.0 - training_data_portion # test data portion is 1/6 of the total duration
+            training_data_portion: float = 9.0/10.0
+            test_data_portion: float = 1.0 - training_data_portion # test data portion is 1/10 of the total duration
 
             print(f'training_data_portion: {training_data_portion}, test_data_portion: {test_data_portion}')
 
             a_laps_df: pd.DataFrame = ensure_dataframe(deepcopy(a_config['pf_params'].computation_epochs))
-            a_laps_training_df, a_laps_test_df = a_laps_df.epochs.split_into_training_and_test(training_data_portion=training_data_portion, group_column_name ='lap_id', additional_epoch_identity_column_names=['label', 'lap_id', 'lap_dir'], skip_get_non_overlapping=False, debug_print=False) # a_laps_training_df, a_laps_test_df both comeback good here.
+            a_laps_training_df, a_laps_test_df = a_laps_df.epochs.split_into_training_and_test(training_data_portion=training_data_portion, group_column_name ='lap_id', additional_epoch_identity_column_names=['label', 'lap_id', 'lap_dir'], skip_get_non_overlapping=False, train_test_full_lap=False, debug_print=False) # a_laps_training_df, a_laps_test_df both comeback good here.
 
             laps_df
             laps_training_df
             laps_test_df 
             
         Usage 2:
-            training_data_portion: float = 5.0/6.0
+            training_data_portion: float = 9.0/10.0
             a_new_training_df, a_new_test_df = global_epoch_only_non_PBE_epoch_df.epochs.split_into_training_and_test(training_data_portion=training_data_portion, group_column_name ='label', additional_epoch_identity_column_names=['label'], skip_get_non_overlapping=False, debug_print=False) # a_laps_training_df, a_laps_test_df both comeback good here.
 
             a_new_training_df
             a_new_test_df
 
         """
-        return Epoch(epochs=self._df.epochs.split_into_training_and_test(training_data_portion=training_data_portion, group_column_name=group_column_name, additional_epoch_identity_column_names=additional_epoch_identity_column_names, skip_get_overlapping=skip_get_non_overlapping, debug_print=debug_print), metadata=self.metadata)
+        return Epoch(epochs=self._df.epochs.split_into_training_and_test(training_data_portion=training_data_portion, group_column_name=group_column_name, additional_epoch_identity_column_names=additional_epoch_identity_column_names, skip_get_overlapping=skip_get_non_overlapping, train_test_full_lap=train_test_full_lap, time_bin_size=time_bin_size, debug_print=debug_print), metadata=self.metadata)
 
 
     # HDF5 Serialization _________________________________________________________________________________________________ #

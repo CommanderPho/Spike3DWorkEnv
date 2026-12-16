@@ -4,6 +4,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     ## typehinting only imports here
     from pyphoplacecellanalysis.Pho2D.data_exporting import HeatmapExportKind
+    from plotly.graph_objects import Figure as PlotlyFigure # required for `fig_to_clipboard`
+    from neuropy.utils.result_context import IdentifyingContext
 
 import os
 import io
@@ -21,7 +23,7 @@ import matplotlib.pyplot as plt # for export_array_as_image
 from PIL import Image, ImageOps, ImageFilter # for export_array_as_image
 from PIL import ImageDraw, ImageFont
 
-from plotly.graph_objects import Figure as PlotlyFigure # required for `fig_to_clipboard`
+
 from matplotlib.figure import FigureBase
 # from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import copy_image_to_clipboard # required for `fig_to_clipboard`
 
@@ -353,24 +355,38 @@ class ImageOperationsAndEffects:
         if padding is None:
             padding = max(int(ref_dim * relative_padding), 0)
 
-        # Load font
+        # Load font (absolute path, ImageHelpers bundle name, then fallbacks)
         try:
-            font_obj = ImageHelpers.get_font(font, size=font_size, allow_caching=True)
-        except IOError:
+            from pathlib import Path as _Path
+            if _Path(font).is_file():
+                font_obj = ImageFont.truetype(font, font_size)
+            else:
+                font_obj = ImageHelpers.get_font(font, size=font_size, allow_caching=True)
+        except (IOError, OSError, FileNotFoundError):
             try:
                 font_obj = ImageFont.truetype("DejaVuSans.ttf", font_size)
             except IOError:
                 font_obj = ImageFont.load_default()
 
-        # Measure text
+        # Measure text (multiline-aware)
         tmp_img = Image.new('RGBA', (1, 1))
         tmp_draw = ImageDraw.Draw(tmp_img)
-        text_w, text_h = tmp_draw.textsize(label_text, font=font_obj, **text_kwargs)
+        is_multiline = ('\n' in label_text)
+        if is_multiline and hasattr(tmp_draw, 'multiline_textbbox'):
+            bbox = tmp_draw.multiline_textbbox((0, 0), label_text, font=font_obj, **text_kwargs)
+            text_w, text_h = bbox[2] - bbox[0], bbox[3] - bbox[1]
+        elif is_multiline and hasattr(tmp_draw, 'multiline_textsize'):
+            text_w, text_h = tmp_draw.multiline_textsize(label_text, font=font_obj, **text_kwargs)
+        elif hasattr(tmp_draw, 'textbbox'):
+            bbox = tmp_draw.textbbox((0, 0), label_text, font=font_obj, **text_kwargs)
+            text_w, text_h = bbox[2] - bbox[0], bbox[3] - bbox[1]
+        else:
+            text_w, text_h = tmp_draw.textsize(label_text, font=font_obj, **text_kwargs)
 
         # Determine label box size
         fw, fh = fixed_label_region_size if fixed_label_region_size else (None, None)
         if image_edge in ('top', 'bottom'):
-            label_box_w = fw if fw is not None else original_width
+            label_box_w = fw if fw is not None else max(original_width, text_w + 2 * padding)
             label_box_h = fh if fh is not None else text_h + 2 * padding
         else:
             label_box_w = fw if fw is not None else text_h + 2 * padding
@@ -378,27 +394,35 @@ class ImageOperationsAndEffects:
 
         label_img = Image.new('RGBA', (label_box_w, label_box_h), background_color)
         draw_label = ImageDraw.Draw(label_img)
+        _draw_text_fn = draw_label.multiline_text if is_multiline else draw_label.text
 
         # Draw text (orientation aware)
         if image_edge in ('top', 'bottom'):
-            tx, ty = (label_box_w - text_w) // 2, (label_box_h - text_h) // 2
+            # Multiline control/table bands read better left-aligned; single-line stays centered
+            tx = padding if is_multiline else (label_box_w - text_w) // 2
+            ty = (label_box_h - text_h) // 2
             if text_outline_shadow_color:
                 border_thickness = max(1, int(font_size * 0.05))
                 for dx in range(-border_thickness, border_thickness + 1):
                     for dy in range(-border_thickness, border_thickness + 1):
                         if dx or dy:
-                            draw_label.text((tx + dx, ty + dy), label_text, fill=text_outline_shadow_color, font=font_obj, **text_kwargs)
-            draw_label.text((tx, ty), label_text, fill=text_color, font=font_obj, **text_kwargs)
+                            _draw_text_fn((tx + dx, ty + dy), label_text, fill=text_outline_shadow_color, font=font_obj, **text_kwargs)
+                    ## END for dy in range(-border_thickness, border_thickness + 1)....
+                ## END for dx in range(-border_thickness, border_thickness + 1)....
+            _draw_text_fn((tx, ty), label_text, fill=text_color, font=font_obj, **text_kwargs)
         else:
             vert_img = Image.new('RGBA', (text_w + 2 * padding, text_h + 2 * padding), (0, 0, 0, 0))
             vert_draw = ImageDraw.Draw(vert_img)
+            _vert_draw_text_fn = vert_draw.multiline_text if is_multiline else vert_draw.text
             if text_outline_shadow_color:
                 border_thickness = max(1, int(font_size * 0.05))
                 for dx in range(-border_thickness, border_thickness + 1):
                     for dy in range(-border_thickness, border_thickness + 1):
                         if dx or dy:
-                            vert_draw.text((padding + dx, padding + dy), label_text, fill=text_outline_shadow_color, font=font_obj, **text_kwargs)
-            vert_draw.text((padding, padding), label_text, fill=text_color, font=font_obj, **text_kwargs)
+                            _vert_draw_text_fn((padding + dx, padding + dy), label_text, fill=text_outline_shadow_color, font=font_obj, **text_kwargs)
+                    ## END for dy in range(-border_thickness, border_thickness + 1)....
+                ## END for dx in range(-border_thickness, border_thickness + 1)....
+            _vert_draw_text_fn((padding, padding), label_text, fill=text_color, font=font_obj, **text_kwargs)
             if image_edge == 'left':
                 vert_img = vert_img.rotate(90, expand=True)
             else:
@@ -988,6 +1012,8 @@ class ImagePostRenderFunctionSets:
 
             # Prepare a multi-line, sideways label _______________________________________________________________________________________________________________________________________________________________________________________________________________________________________________ #
             complete_epoch_identifier_str = ''
+            is_post_delta: bool = (is_epoch_pre_post_delta[i] > 0)
+            track_prefix: str = 'S' if is_post_delta else 'L'
 
             ## mode to use
             curr_epoch_info_dict = active_captured_single_epoch_result.epoch_info_tuple._asdict()
@@ -995,7 +1021,7 @@ class ImagePostRenderFunctionSets:
             if active_epoch_id is not None:
                 active_epoch_id = int(active_epoch_id)
                 # complete_epoch_identifier_str = f"{complete_epoch_identifier_str}lbl[{active_epoch_id:03d}]" # 2025-06-03 - 'p_x_given_n[067]'
-                complete_epoch_identifier_str = f"{complete_epoch_identifier_str}L{active_epoch_id:03d}"
+                complete_epoch_identifier_str = f"{complete_epoch_identifier_str}{track_prefix}{active_epoch_id:03d}"
             else:
                 print(f'falling back to plain epoch IDXs because label was not found!')
                 active_epoch_data_IDX: int = active_captured_single_epoch_result.epoch_data_index
@@ -1003,7 +1029,6 @@ class ImagePostRenderFunctionSets:
                     complete_epoch_identifier_str = f'{complete_epoch_identifier_str}IDX{active_epoch_data_IDX:03d}'
 
             ## OUTPUTS: complete_epoch_identifier_str
-            is_post_delta: bool = (is_epoch_pre_post_delta[i] > 0)
 
             ## get pre/post delta label:
             earliest_t = active_captured_single_epoch_result.time_bin_edges[0]
@@ -1486,6 +1511,303 @@ def image_grid(imgs: List[List[Image.Image]], v_padding=None, h_padding=None, pa
 
 
 
+@function_attributes(short_name=None, tags=['image', 'contact_sheet', 'concatenation', 'XnView'], input_requires=[], output_provides=[], uses=['ImageHelpers'], used_by=['build_contact_sheets_for_session_contexts'], creation_date='2026-09-16 00:00', related_items=['image_grid', 'horizontal_image_stack'])
+def contact_sheet_concatenation(imgs: List[Image.Image], columns: int, rows: Optional[int] = None,
+                                margin: Tuple[int, int] = (0, 22), spacing: Tuple[int, int] = (4, 22),
+                                background_color=(255, 255, 204, 255), thumbnail_background_color=(200, 255, 200, 255), fill_mode: bool = False, separator_color=None,
+                                show_information: bool = False, information_template: str = "{Filename}", filenames: Optional[List[str]] = None,
+                                text_color=(0, 0, 0, 255), font: str = "DejaVuSansMono.ttf", font_size: Optional[int] = None,
+                                cell_size: Optional[Tuple[int, int]] = None, output_path: Optional[Path] = None, dpi: int = 600) -> Image.Image:
+    """Builds a content-sized XnView-style contact sheet (no fixed canvas / multipage paging).
+
+    Sheet size is derived from cell size × grid + spacing + margins (+ optional caption band).
+    Grid fills row-major (left→right, top→bottom). If `rows` is None, uses ceil(n/columns).
+    If both are set and n_images exceeds columns*rows, grows rows (still one output image).
+
+    Usage:
+        from pyphocorehelpers.plotting.media_output_helpers import contact_sheet_concatenation
+
+        tiles = [Image.new('RGBA', (40, 80), (30 * i, 80, 160, 255)) for i in range(6)]
+        sheet = contact_sheet_concatenation(tiles, columns=3, rows=2, margin=(0, 22), spacing=(4, 22), fill_mode=False)
+        # sheet.size == content-derived; letterboxed cells use thumbnail_background_color when fill_mode=False
+    """
+    assert columns >= 1, f"columns must be >= 1, got {columns}"
+    assert len(imgs) >= 1, "imgs must be non-empty"
+
+    def _subfn_fit_image_to_cell(img: Image.Image, cell_w: int, cell_h: int) -> Image.Image:
+        cell = Image.new('RGBA', (cell_w, cell_h), thumbnail_background_color)
+        src = img.convert('RGBA') if img.mode != 'RGBA' else img
+        src_w, src_h = src.size
+        if (src_w <= 0) or (src_h <= 0):
+            return cell
+        if fill_mode:
+            scale = max(cell_w / float(src_w), cell_h / float(src_h))
+            new_w = max(1, int(round(src_w * scale)))
+            new_h = max(1, int(round(src_h * scale)))
+            resized = src.resize((new_w, new_h), Image.LANCZOS)
+            left = max(0, (new_w - cell_w) // 2)
+            top = max(0, (new_h - cell_h) // 2)
+            cropped = resized.crop((left, top, left + cell_w, top + cell_h))
+            cell.paste(cropped, (0, 0), cropped)
+        else:
+            scale = min(cell_w / float(src_w), cell_h / float(src_h))
+            new_w = max(1, int(round(src_w * scale)))
+            new_h = max(1, int(round(src_h * scale)))
+            resized = src.resize((new_w, new_h), Image.LANCZOS)
+            paste_x = (cell_w - new_w) // 2
+            paste_y = (cell_h - new_h) // 2
+            cell.paste(resized, (paste_x, paste_y), resized)
+        return cell
+
+
+    def _subfn_format_caption(index: int) -> str:
+        filename = ''
+        if (filenames is not None) and (index < len(filenames)) and (filenames[index] is not None):
+            filename = str(filenames[index])
+        filename_number = Path(filename).stem if (filename != '') else str(index + 1)
+        return (information_template
+                .replace('{Filename Number}', filename_number)
+                .replace('{Filename}', filename if (filename != '') else filename_number)
+                .replace('{Index}', str(index)))
+
+
+    imgs_rgba = [img.convert('RGBA') if img.mode != 'RGBA' else img for img in imgs]
+    n_images = len(imgs_rgba)
+    if rows is None:
+        n_rows = int(np.ceil(n_images / float(columns)))
+    else:
+        assert rows >= 1, f"rows must be >= 1, got {rows}"
+        n_rows = int(rows)
+        if n_images > (columns * n_rows):
+            n_rows = int(np.ceil(n_images / float(columns)))
+
+    margin_h, margin_v = int(margin[0]), int(margin[1])
+    spacing_h, spacing_v = int(spacing[0]), int(spacing[1])
+
+    if cell_size is None:
+        cell_w = int(np.max([img.size[0] for img in imgs_rgba]))
+        cell_h = int(np.max([img.size[1] for img in imgs_rgba]))
+    else:
+        cell_w, cell_h = int(cell_size[0]), int(cell_size[1])
+
+    caption_band_h = 0
+    font_obj = None
+    if show_information:
+        if font_size is None:
+            font_size = max(8, int(round(cell_h * 0.08)))
+        try:
+            font_obj = ImageHelpers.get_font(font, size=font_size, allow_caching=True)
+        except Exception:
+            try:
+                font_obj = ImageFont.truetype(font, font_size)
+            except (IOError, OSError):
+                try:
+                    font_obj = ImageFont.truetype("DejaVuSansMono.ttf", font_size)
+                except (IOError, OSError):
+                    font_obj = ImageFont.load_default()
+        sample_caption = _subfn_format_caption(0)
+        _tmp_measure = Image.new('RGBA', (1, 1), (0, 0, 0, 0))
+        _tmp_draw = ImageDraw.Draw(_tmp_measure)
+        try:
+            bbox = _tmp_draw.textbbox((0, 0), sample_caption, font=font_obj)
+            caption_band_h = max(font_size + 4, (bbox[3] - bbox[1]) + 4)
+        except AttributeError:
+            caption_band_h = font_size + 4
+
+    grid_w = (columns * cell_w) + ((columns - 1) * spacing_h)
+    grid_h = (n_rows * (cell_h + caption_band_h)) + ((n_rows - 1) * spacing_v)
+    sheet_w = grid_w + (2 * margin_h)
+    sheet_h = grid_h + (2 * margin_v)
+    output_img = Image.new('RGBA', (sheet_w, sheet_h), background_color)
+
+    if separator_color is not None:
+        if spacing_h > 0:
+            for col_i in range(columns - 1):
+                x0 = margin_h + ((col_i + 1) * cell_w) + (col_i * spacing_h)
+                gutter = Image.new('RGBA', (spacing_h, grid_h), separator_color)
+                output_img.paste(gutter, (x0, margin_v), gutter)
+            ## END for col_i in range(columns - 1)...
+
+        if spacing_v > 0:
+            for row_i in range(n_rows - 1):
+                y0 = margin_v + ((row_i + 1) * (cell_h + caption_band_h)) + (row_i * spacing_v)
+                gutter = Image.new('RGBA', (grid_w, spacing_v), separator_color)
+                output_img.paste(gutter, (margin_h, y0), gutter)
+            ## END for row_i in range(n_rows - 1)...
+
+
+    draw = ImageDraw.Draw(output_img) if show_information else None
+    for index, img in enumerate(imgs_rgba):
+        row_i = index // columns
+        col_i = index % columns
+        x = margin_h + (col_i * (cell_w + spacing_h))
+        y = margin_v + (row_i * (cell_h + caption_band_h + spacing_v))
+        cell_img = _subfn_fit_image_to_cell(img, cell_w, cell_h)
+        output_img.paste(cell_img, (x, y), cell_img)
+        if show_information and (draw is not None):
+            caption = _subfn_format_caption(index)
+            try:
+                bbox = draw.textbbox((0, 0), caption, font=font_obj)
+                text_w = bbox[2] - bbox[0]
+            except AttributeError:
+                text_w, _text_h = draw.textsize(caption, font=font_obj)
+            text_x = x + max(0, (cell_w - text_w) // 2)
+            text_y = y + cell_h + 2
+            draw.text((text_x, text_y), caption, font=font_obj, fill=text_color)
+    ## END for index, img in enumerate(imgs_rgba)...
+
+    if output_path is not None:
+        out_path = Path(output_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        output_img.save(out_path, dpi=(dpi, dpi))
+
+    return output_img
+
+
+@function_attributes(short_name=None, tags=['contact_sheet', 'image', 'concat'], input_requires=[], output_provides=[], uses=['contact_sheet_concatenation'], used_by=[], creation_date='2026-09-18 13:05', related_items=[])
+def build_contact_sheets_for_session_contexts(included_session_contexts: List[IdentifyingContext], posteriors_root: Union[str, Path] = Path(r'K:\scratch\collected_outputs\figures\_temp_individual_posteriors\2026-09-16'),
+    output_dir: Union[str, Path] = Path(r'E:\Dropbox (Personal)\Active\Kamran Diba Lab\Pho-Kamran-Meetings\2026-08-27 - KDiba Linear Sessions Again\2026-09-15_LinearTrackResults'), epoch_name: str = 'ripple', combined_subdir: str = 'combined/multi', image_glob: str = '*.png',
+    strip_date_prefix: str = '2026-09-17', strip_suffix: str = 'PBEs',
+    example_PBE_ids_dict: Optional[Dict[IdentifyingContext, List[int]]] = None,
+    columns: Optional[int] = None, rows: Optional[int] = None, skip_missing: bool = True, debug_print: bool = True, **contact_sheet_kwargs) -> Tuple[Dict[IdentifyingContext, Path], Dict[IdentifyingContext, Image.Image]]:
+    """For each session context, load `.../{animal}_{exper}_{session}/{epoch}/combined/multi/*.png` and write a Strip-from-multi contact sheet.
+
+    Defaults match XnView-style `contact_sheet_concatenation` kwargs. Pass `columns=` to override the single-wide-strip layout.
+    Pass `example_PBE_ids_dict={ctxt: [8, 12, ...]}` to export only specific PBE indices (matched via `[N]` in filenames like `p_x_given_n[8].png`), preserving caller order.
+
+    Usage:
+
+        from pathlib import Path
+        from typing import Dict, List, Optional, Tuple, Union
+        from PIL import Image
+        from neuropy.utils.result_context import IdentifyingContext
+        from pyphocorehelpers.image_helpers import ImageHelpers
+        from pyphocorehelpers.plotting.media_output_helpers import contact_sheet_concatenation, build_contact_sheets_for_session_contexts
+
+
+        # Usage with your list:
+        # src_dir = Path(r'K:/scratch/collected_outputs/figures/_temp_individual_posteriors/2026-09-17') # 'gor01_one_2006-6-08_14-26-15/ripple/combined/multi'
+        src_dir = Path(r'K:/scratch/collected_outputs/figures/_temp_individual_posteriors/2026-09-18') # 'gor01_one_2006-6-09_1-22-43/ripple/combined/multi' 
+        # out_path = Path(r'E:/Dropbox (Personal)/Active/Kamran Diba Lab/Pho-Kamran-Meetings/2026-08-27 - KDiba Linear Sessions Again/2026-09-15_LinearTrackResults/contact_sheets/raw_rgba') # '_Strip-from-multi_gor01_one_2006-6-08_14-26-15_PBEs.png'
+        out_path = Path(r'E:/Dropbox (Personal)/Active/Kamran Diba Lab/Pho-Kamran-Meetings/2026-08-27 - KDiba Linear Sessions Again/2026-09-15_LinearTrackResults/contact_sheets/2026-09-18_20ms') # '_Strip-from-multi_gor01_one_2006-6-08_14-26-15_PBEs.png'
+
+        included_session_contexts = [
+            IdentifyingContext(format_name='kdiba',animal='gor01',exper_name='one',session_name='2006-6-09_1-22-43'),
+        ]
+        active_example_PBE_ids_dict = {
+            IdentifyingContext(format_name='kdiba',animal='gor01',exper_name='one',session_name='2006-6-09_1-22-43'): [8, 12, 28, 32, 48, 62, 63, 70, 71, 128, 131, 180, 199, 200, 206, 246, 268, 276, 322, 323, 329, 332, 355, 392, 409, 410, 416, 422],
+        }
+
+        out_paths, out_images = build_contact_sheets_for_session_contexts(included_session_contexts,
+                                        posteriors_root=src_dir,
+                                        output_dir=out_path,
+                                        combined_subdir='combined/multi',
+                                        # combined_subdir='psuedo2D_ignore/raw_rgba',
+                                        example_PBE_ids_dict=active_example_PBE_ids_dict,
+                                    )
+
+    """
+    import re
+    from neuropy.utils.result_context import IdentifyingContext
+
+    def _subfn_extract_index(key: str) -> Optional[int]:
+        match = re.search(r'\[(\d+)\]', key)
+        if match:
+            return int(match.group(1))
+        return None
+
+    posteriors_root = Path(posteriors_root)
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    out_paths: Dict[IdentifyingContext, Path] = {}
+    out_images: Dict[IdentifyingContext, Image.Image] = {}
+
+    for a_ctxt in included_session_contexts:
+        session_folder_name: str = a_ctxt.get_description(subset_includelist=['animal', 'exper_name', 'session_name'], separator='_')
+        src_dir = posteriors_root.joinpath(session_folder_name, epoch_name, *Path(combined_subdir).parts)
+        out_path = output_dir.joinpath(f'{strip_date_prefix}_Strip-from-multi_{session_folder_name}_{strip_suffix}.png')
+
+        if (not src_dir.exists()) or (len(list(src_dir.glob(image_glob))) == 0):
+            msg = f'skip missing/empty multi folder: "{src_dir}"'
+            if skip_missing:
+                if debug_print:
+                    print(msg)
+                continue
+            raise FileNotFoundError(msg)
+
+        images_dict = ImageHelpers.load_png_images_pathlib(src_dir, image_glob=image_glob)
+
+        if (example_PBE_ids_dict is not None) and (a_ctxt in example_PBE_ids_dict):
+            wanted_ids: List[int] = list(example_PBE_ids_dict[a_ctxt])
+            idx_to_item: Dict[int, Tuple[str, Image.Image]] = {}
+            for stem, img in images_dict.items():
+                pbe_idx = _subfn_extract_index(stem)
+                if pbe_idx is not None:
+                    idx_to_item[pbe_idx] = (stem, img)
+            ## END for stem, img in images_dict.items()...
+
+            imgs = []
+            filenames = []
+            missing_ids: List[int] = []
+            for pbe_id in wanted_ids:
+                item = idx_to_item.get(pbe_id)
+                if item is None:
+                    missing_ids.append(pbe_id)
+                    continue
+                stem, img = item
+                imgs.append(img)
+                filenames.append(f'{stem}.png')
+            ## END for pbe_id in wanted_ids...
+
+            if len(missing_ids) > 0:
+                msg = f'{session_folder_name}: missing PBE ids {missing_ids} (found {len(imgs)}/{len(wanted_ids)} requested)'
+                if skip_missing:
+                    if debug_print:
+                        print(msg)
+                else:
+                    raise FileNotFoundError(msg)
+            elif debug_print:
+                print(f'{session_folder_name}: {len(imgs)}/{len(wanted_ids)} requested example PBEs')
+
+            if len(imgs) == 0:
+                msg = f'skip empty after example_PBE_ids filter: "{src_dir}" (requested {wanted_ids})'
+                if skip_missing:
+                    if debug_print:
+                        print(msg)
+                    continue
+                raise FileNotFoundError(msg)
+        else:
+            imgs = list(images_dict.values())
+            filenames = [f'{k}.png' for k in images_dict.keys()]
+
+        n_cols = columns if (columns is not None) else len(imgs)
+
+        if debug_print:
+            print(f'{session_folder_name}: {len(imgs)} images -> "{out_path}" (columns={n_cols})')
+
+        sheet = contact_sheet_concatenation(imgs, columns=n_cols, rows=rows, filenames=filenames, output_path=out_path, **contact_sheet_kwargs)
+        out_paths[a_ctxt] = out_path
+        out_images[a_ctxt] = sheet
+    ## END for a_ctxt in included_session_contexts...
+
+    return out_paths, out_images
+
+
+def crop_xywh(img: Image.Image, crop_box_xywh: Tuple[int, int, int, int]) -> Image.Image:
+    """ Crops the image to the specified crop_box_xywh specified as (x, y, width, height).
+
+        from pyphocorehelpers.plotting.media_output_helpers import crop_xywh
+
+        crop_box_xywh = (109, 39, 1691, 386)  # (x, y, width, height)
+    
+    """
+    x, y, w, h = crop_box_xywh
+    return img.crop((x, y, x + w, y + h))  # PIL: (left, upper, right, lower)
+
+
+
+
 # @function_attributes(short_name=None, tags=['image', 'stack', 'batch', 'file', 'stack'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2024-01-12 00:00', related_items=[])
 def save_array_as_image_stack(images: List[Path], offset=10, single_image_alpha_level:float=0.5):
     """ 
@@ -1723,7 +2045,8 @@ def fig_to_clipboard(a_fig: Union[PlotlyFigure, FigureBase], format="png", **kwa
 
     """
     from pyphocorehelpers.programming_helpers import copy_image_to_clipboard
-    
+    from plotly.graph_objects import Figure as PlotlyFigure # required for `fig_to_clipboard`
+
     _fig_save_fn = None
     if isinstance(a_fig, FigureBase):
         # Matplotlib Figure:
@@ -1748,7 +2071,7 @@ def fig_to_clipboard(a_fig: Union[PlotlyFigure, FigureBase], format="png", **kwa
             
 
 def figure_to_pil_image(a_fig: Union[PlotlyFigure, FigureBase], format="png", **kwargs) -> Optional[Image.Image]:
-    """ Convert a Matplotlib Figure to a PIL Image.
+    """ Convert a Matplotlib or Plotly Figure to a PIL Image.
 
     Parameters:
         fig (matplotlib.figure.Figure): The Matplotlib figure to convert.
@@ -1761,6 +2084,8 @@ def figure_to_pil_image(a_fig: Union[PlotlyFigure, FigureBase], format="png", **
     
         fig_img = figure_to_pil_image(a_fig=fig)
     """
+    from plotly.graph_objects import Figure as PlotlyFigure # required for `fig_to_clipboard`
+
     _fig_save_fn = None
     img = None
     if isinstance(a_fig, FigureBase):
@@ -1769,8 +2094,8 @@ def figure_to_pil_image(a_fig: Union[PlotlyFigure, FigureBase], format="png", **
         if format == 'png':
             kwargs.setdefault('bbox_inches', 'tight') # crops off the empty white margins
 
-    elif isinstance(a_fig, PlotlyFigure):
-        # Plotly Figure:
+    elif isinstance(a_fig, PlotlyFigure) or hasattr(a_fig, 'write_image'):
+        # Plotly Figure / FigureWidget:
         _fig_save_fn = a_fig.write_image
     else:
         raise NotImplementedError(f"type(a_fig): {type(a_fig)}, a_fig: {a_fig}")
@@ -2096,35 +2421,18 @@ class SVGHelpers:
     @classmethod 
     def _parse_svg_dimensions(cls, svg_path: Union[str, Path]) -> Tuple[float, float]:
         """
-        Extract width and height from an SVG file.
+        Extract width and height from an SVG file in user units (viewBox / drawing coordinates).
+
+        Prefer viewBox so concatenation still works after `set_physical_size_inches` stamps `width`/`height` in inches.
 
         Returns:
         --------
         Tuple[float, float]
-            (width, height) in pixels
+            (width, height) in SVG user units
         """
         try:
             tree = ET.parse(svg_path)
             root = tree.getroot()
-
-            width = root.get('width', '100')
-            height = root.get('height', '100')
-
-            # Parse viewBox if width/height are not specified or are percentages
-            viewbox = root.get('viewBox')
-            if viewbox:
-                try:
-                    vb_values = [float(x) for x in viewbox.split()]
-                    if len(vb_values) >= 4:
-                        vb_width, vb_height = vb_values[2], vb_values[3]
-
-                        # If width/height are percentages or missing, use viewBox
-                        if '%' in str(width) or 'em' in str(width) or width == '100':
-                            width = vb_width
-                        if '%' in str(height) or 'em' in str(height) or height == '100':
-                            height = vb_height
-                except ValueError:
-                    pass  # fallback to default parsing
 
             # Convert to float, removing units
             def parse_dimension(dim):
@@ -2138,10 +2446,119 @@ class SVGHelpers:
                 except ValueError:
                     return 100.0  # fallback
 
+            # User-unit space is viewBox; physical width="5.3956in" must not be used as concat offsets
+            viewbox = root.get('viewBox')
+            if viewbox:
+                try:
+                    vb_values = [float(x) for x in viewbox.replace(',', ' ').split()]
+                    if len(vb_values) >= 4:
+                        return float(vb_values[2]), float(vb_values[3])
+                except ValueError:
+                    pass  # fallback to width/height parsing
+
+            width = root.get('width', '100')
+            height = root.get('height', '100')
             return parse_dimension(width), parse_dimension(height)
         except Exception as e:
             print(f"Error parsing SVG dimensions from {svg_path}: {e}")
             return 100.0, 100.0  # fallback dimensions
+
+
+    @classmethod
+    def set_physical_size_inches(cls, svg_path: Union[str, Path], width_in: float, height_in: float) -> Path:
+        """Set the SVG print/CSS size to `width_in` x `height_in` inches without changing drawing coordinates.
+
+        Kaleido writes unitless width/height (px vs pt depends on the app: cairosvg PDF was 0.75x). Keep/create a viewBox in user units, then stamp `in` so Illustrator/Inkscape/cairosvg honor the intended page size.
+
+        Usage:
+            SVGHelpers.set_physical_size_inches(svg_path, width_in=5.3956, height_in=2.18)
+        """
+        svg_path = Path(svg_path)
+        text = svg_path.read_text(encoding='utf-8')
+        svg_start = re.search(r'<svg\b[^>]*>', text, flags=re.DOTALL | re.IGNORECASE)
+        if svg_start is None:
+            raise ValueError(f'No <svg> root in {svg_path}')
+        tag = svg_start.group(0)
+
+        def _subfn_attr(tag_text: str, name: str) -> Optional[str]:
+            match = re.search(rf'\b{name}=(["\'])(.*?)\1', tag_text, flags=re.IGNORECASE)
+            return None if match is None else match.group(2)
+
+        def _subfn_set_attr(tag_text: str, name: str, value: str) -> str:
+            if re.search(rf'\b{name}=', tag_text, flags=re.IGNORECASE):
+                return re.sub(rf'\b{name}=(["\'])(.*?)\1', f'{name}="{value}"', tag_text, count=1, flags=re.IGNORECASE)
+            return tag_text[:-1].rstrip() + f' {name}="{value}">'
+
+        def _subfn_parse_user_len(raw: Optional[str]) -> Optional[float]:
+            if raw is None:
+                return None
+            num = re.sub(r'[a-z%]+$', '', str(raw).strip().lower())
+            try:
+                return float(num)
+            except ValueError:
+                return None
+
+        viewbox = _subfn_attr(tag, 'viewBox')
+        if viewbox:
+            vb_parts = viewbox.replace(',', ' ').split()
+            if len(vb_parts) < 4:
+                viewbox = None
+        if not viewbox:
+            user_w = _subfn_parse_user_len(_subfn_attr(tag, 'width')) or 100.0
+            user_h = _subfn_parse_user_len(_subfn_attr(tag, 'height')) or 100.0
+            tag = _subfn_set_attr(tag, 'viewBox', f'0 0 {user_w} {user_h}')
+        tag = _subfn_set_attr(tag, 'width', f'{width_in}in')
+        tag = _subfn_set_attr(tag, 'height', f'{height_in}in')
+        text = text[:svg_start.start()] + tag + text[svg_start.end():]
+        svg_path.write_text(text, encoding='utf-8')
+        return svg_path
+
+
+    @classmethod
+    def _combined_svg_root_namespace_attrs(cls, svg_contents: List[str]) -> str:
+        """Keep xmlns:* from source roots. Plotly/Kaleido SVGs use `xmlns:xlink` + `xlink:href`."""
+        namespaces = {
+            None: 'http://www.w3.org/2000/svg',
+            'xlink': 'http://www.w3.org/1999/xlink',
+        }
+        xmlns_pattern = re.compile(r'\sxmlns(?::([A-Za-z_][\w.-]*))?=(["\'])(.*?)\2')
+        for svg_content in svg_contents:
+            svg_start_match = re.search(r'<svg\b[^>]*>', svg_content, flags=re.DOTALL | re.IGNORECASE)
+            if svg_start_match is None:
+                continue
+            for ns_match in xmlns_pattern.finditer(svg_start_match.group(0)):
+                prefix = ns_match.group(1)
+                uri = ns_match.group(3)
+                if prefix not in namespaces:
+                    namespaces[prefix] = uri
+            ## END for ns_match in xmlns_pattern.finditer(svg_start_match.group(0))...
+        ## END for svg_content in svg_contents...
+
+        attr_parts = [f'xmlns="{namespaces[None]}"']
+        for prefix, uri in namespaces.items():
+            if prefix is None:
+                continue
+            attr_parts.append(f'xmlns:{prefix}="{uri}"')
+        ## END for prefix, uri in namespaces.items()...
+        return ' '.join(attr_parts)
+
+
+    @classmethod
+    def _prefix_svg_fragment_ids(cls, inner_content: str, id_prefix: str) -> str:
+        """Make clipPath/gradient ids unique when stacking multiple Plotly SVGs."""
+        if (not id_prefix) or (not inner_content):
+            return inner_content
+        found_ids = re.findall(r'\bid=(["\'])([^"\']+)\1', inner_content)
+        unique_ids = sorted({an_id for _quote, an_id in found_ids}, key=len, reverse=True)
+        for old_id in unique_ids:
+            new_id = f'{id_prefix}{old_id}'
+            escaped = re.escape(old_id)
+            inner_content = re.sub(rf'\bid=(["\']){escaped}\1', f'id="{new_id}"', inner_content)
+            inner_content = re.sub(rf'url\(\s*#\s*{escaped}\s*\)', f'url(#{new_id})', inner_content)
+            inner_content = re.sub(rf'(xlink:href|href)=(["\'])#{escaped}\2', rf'\1="#{new_id}"', inner_content)
+        ## END for old_id in unique_ids...
+        return inner_content
+
 
     @classmethod
     def concatenate_svgs_horizontally(cls, svg_paths: List[Union[str, Path]], output_path: Union[str, Path], 
@@ -2207,7 +2624,8 @@ class SVGHelpers:
         # Create the combined SVG as string
         svg_parts = []
         svg_parts.append('<?xml version="1.0" encoding="UTF-8"?>')
-        svg_parts.append(f'<svg xmlns="http://www.w3.org/2000/svg" width="{combined_width}" height="{combined_height}" viewBox="0 0 {combined_width} {combined_height}">')
+        ns_attrs = cls._combined_svg_root_namespace_attrs(svg_contents)
+        svg_parts.append(f'<svg {ns_attrs} width="{combined_width}" height="{combined_height}" viewBox="0 0 {combined_width} {combined_height}">')
 
         # Add background rectangle if specified
         if background_color:
@@ -2218,7 +2636,7 @@ class SVGHelpers:
 
         for i, (content, (width, height)) in enumerate(zip(svg_contents, svg_dimensions)):
             # Extract content between <svg> tags, excluding the SVG element itself
-            inner_content = cls._extract_svg_inner_content(content)
+            inner_content = cls._prefix_svg_fragment_ids(cls._extract_svg_inner_content(content), id_prefix=f'svg{i}_')
 
             if inner_content.strip():
                 # Wrap in a group with translation
@@ -2295,7 +2713,8 @@ class SVGHelpers:
         # Create the combined SVG as string
         svg_parts = []
         svg_parts.append('<?xml version="1.0" encoding="UTF-8"?>')
-        svg_parts.append(f'<svg xmlns="http://www.w3.org/2000/svg" width="{combined_width}" height="{combined_height}" viewBox="0 0 {combined_width} {combined_height}">')
+        ns_attrs = cls._combined_svg_root_namespace_attrs(svg_contents)
+        svg_parts.append(f'<svg {ns_attrs} width="{combined_width}" height="{combined_height}" viewBox="0 0 {combined_width} {combined_height}">')
 
         # Add background if specified
         if background_color:
@@ -2306,7 +2725,7 @@ class SVGHelpers:
 
         for i, (content, (width, height)) in enumerate(zip(svg_contents, svg_dimensions)):
             # Extract content between <svg> tags
-            inner_content = cls._extract_svg_inner_content(content)
+            inner_content = cls._prefix_svg_fragment_ids(cls._extract_svg_inner_content(content), id_prefix=f'svg{i}_')
 
             if inner_content.strip():
                 # Wrap in a group with translation
@@ -2335,6 +2754,105 @@ class SVGHelpers:
 
         print(f'Successfully concatenated {len(svg_contents)} SVGs vertically to: "{output_path}"')
         return output_path
+
+
+    @classmethod
+    def concatenate_svgs_as_3d_stack(cls, svg_paths: List[Union[str, Path]], output_path: Union[str, Path], offset: Union[float, Tuple[float, float]] = 55.0, background_color: str = None, reverse_draw_order: bool = False) -> Path:
+        """Overlay SVG files as an offset 3D card stack while preserving vector graphics.
+
+        Matches the visual intent of `get_array_as_image_stack` (diagonal offsets) but keeps SVG paths/text editable.
+        Layer 0 is placed at (0, 0); layer i at (i*offset_x, i*offset_y). Later layers are drawn on top unless
+        `reverse_draw_order=True`.
+
+        Usage:
+            from pyphocorehelpers.plotting.media_output_helpers import SVGHelpers
+
+            out = SVGHelpers.concatenate_svgs_as_3d_stack(svg_paths, output_path='output/pseudo2D_pf_3d_stack.svg', offset=55)
+            # Or separate x/y offsets:
+            out = SVGHelpers.concatenate_svgs_as_3d_stack(svg_paths, output_path='output/stack.svg', offset=(40, 25))
+        """
+        if not svg_paths:
+            raise ValueError("svg_paths cannot be empty")
+
+        svg_paths = [Path(p).expanduser().resolve() for p in svg_paths]
+        output_path = Path(output_path).expanduser().resolve()
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+
+        if isinstance(offset, (tuple, list)):
+            assert len(offset) == 2, f"offset tuple must be (offset_x, offset_y); got {offset}"
+            offset_x, offset_y = float(offset[0]), float(offset[1])
+        else:
+            offset_x = offset_y = float(offset)
+
+        if len(svg_paths) == 1:
+            import shutil
+            shutil.copy2(svg_paths[0], output_path)
+            return output_path
+
+        svg_contents = []
+        svg_dimensions = []
+        for svg_path in svg_paths:
+            if not svg_path.exists():
+                raise FileNotFoundError(svg_path)
+            try:
+                with open(svg_path, 'r', encoding='utf-8') as f:
+                    content = f.read()
+                svg_contents.append(content)
+                width, height = cls._parse_svg_dimensions(svg_path)
+                svg_dimensions.append((width, height))
+            except Exception as e:
+                print(f"Error reading SVG {svg_path}: {e}")
+                continue
+        ## END for svg_path in svg_paths...
+
+        if not svg_contents:
+            raise ValueError("No valid SVG files could be read")
+
+        n = len(svg_contents)
+        widths = [dim[0] for dim in svg_dimensions]
+        heights = [dim[1] for dim in svg_dimensions]
+        base_width = max(widths)
+        base_height = max(heights)
+        combined_width = base_width + abs(offset_x) * (n - 1)
+        combined_height = base_height + abs(offset_y) * (n - 1)
+
+        # Negative offsets shift content left/up; shift the whole stack into positive viewBox space
+        origin_x = abs(min(0.0, offset_x * (n - 1)))
+        origin_y = abs(min(0.0, offset_y * (n - 1)))
+
+        svg_parts = []
+        svg_parts.append('<?xml version="1.0" encoding="UTF-8"?>')
+        ns_attrs = cls._combined_svg_root_namespace_attrs(svg_contents)
+        svg_parts.append(f'<svg {ns_attrs} width="{combined_width}" height="{combined_height}" viewBox="0 0 {combined_width} {combined_height}">')
+        if background_color:
+            svg_parts.append(f'  <rect width="100%" height="100%" fill="{background_color}"/>')
+
+        layer_indices = list(range(n))
+        if reverse_draw_order:
+            layer_indices = list(reversed(layer_indices))
+
+        for draw_i, i in enumerate(layer_indices):
+            content = svg_contents[i]
+            width, height = svg_dimensions[i]
+            x_off = origin_x + (i * offset_x)
+            y_off = origin_y + (i * offset_y)
+            inner_content = cls._prefix_svg_fragment_ids(cls._extract_svg_inner_content(content), id_prefix=f'stack{i}_')
+            if not inner_content.strip():
+                continue
+            svg_parts.append(f'  <g id="stack_layer_{i}" transform="translate({x_off}, {y_off})">')
+            for line in inner_content.split('\n'):
+                if line.strip():
+                    svg_parts.append(f'    {line.strip()}')
+            svg_parts.append('  </g>')
+        ## END for draw_i, i in enumerate(layer_indices)...
+
+        svg_parts.append('</svg>')
+        with open(output_path, 'w', encoding='utf-8') as f:
+            f.write('\n'.join(svg_parts))
+
+        print(f'Successfully stacked {len(svg_contents)} SVGs as 3D card stack to: "{output_path}"')
+        return output_path
+
 
     @classmethod
     def _extract_svg_inner_content(cls, svg_content: str) -> str:

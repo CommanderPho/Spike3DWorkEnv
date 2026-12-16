@@ -69,3 +69,7 @@ src/pyphocorehelpers/Resources/fonts/DejaVuSans/DejaVuSans-24-8-stripped.ttf
 src/pyphocorehelpers/Resources/fonts/DejaVuSans/DejaVuSans-24-4-stripped.ttf
 src/pyphocorehelpers/Resources/fonts/DejaVuSans/DejaVuSans-24-2-stripped.ttf
 src/pyphocorehelpers/Resources/fonts/DejaVuSans/DejaVuSans-24-1-stripped.ttf
+templating/uv_deps_switcher/backups/pyproject.toml.bak
+
+# uv-deps-switcher
+**/templating/uv_deps_switcher/backups

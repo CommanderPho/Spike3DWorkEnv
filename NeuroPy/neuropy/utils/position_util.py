@@ -29,13 +29,52 @@ class RegularizationApproach(Enum):
 
 
 @define(slots=False)
+class CircularRingLinearizationParams:
+    center_x: float
+    center_y: float
+    radius_cm: Optional[float] = None
+    gap_angle_start_rad: Optional[float] = None
+    gap_angle_end_rad: Optional[float] = None
+    arc_direction: str = 'ccw'
+    max_radius_deviation_cm: Optional[float] = None
+    output_range: Tuple[float, float] = (0.0, 1.0)
+    angle_origin_rad: float = 0.0
+
+
+    @classmethod
+    def _normalize_angles(cls, theta: np.ndarray) -> np.ndarray:
+        return np.arctan2(np.sin(theta), np.cos(theta))
+
+
+    @classmethod
+    def _angles_in_excluded_gap(cls, theta: np.ndarray, gap_start: float, gap_end: float) -> np.ndarray:
+        if gap_start <= gap_end:
+            return (theta >= gap_start) & (theta <= gap_end)
+        return (theta >= gap_start) | (theta <= gap_end)
+
+
+    @classmethod
+    def _ccw_angle_delta(cls, from_angle: float, to_angle: np.ndarray) -> np.ndarray:
+        return (to_angle - from_angle) % (2.0 * np.pi)
+
+
+    @classmethod
+    def _excluded_gap_span_rad(cls, gap_start: float, gap_end: float) -> float:
+        if gap_start <= gap_end:
+            return float(gap_end - gap_start)
+        return float((gap_end + 2.0 * np.pi) - gap_start)
+
+
+@define(slots=False)
 class ShapelyMaze:
     nodes: List[Tuple[float, float]] = field(default=Factory(list))
+    linearization_mode: str = 'linestring'
+    ring_params: Optional[CircularRingLinearizationParams] = None
     maze_track_line: LineString = field(default=None, init=False)
-    
+
     def __attrs_post_init__(self):
         self.maze_track_line = LineString(self.nodes)
-    
+
     def shapely_linearize_trajectory(self, df: pd.DataFrame):
         """
         Linearize trajectory points by projecting them onto a Shapely LineString.
@@ -47,14 +86,69 @@ class ShapelyMaze:
         Returns:
             pd.Series: Linearized positions (distance along the track_line).
         """
-        # Create Point objects from 'x' and 'y' columns
-        # Using .apply() with a lambda function for potentially better performance than a list comprehension on large DFs
         points = df.apply(lambda row: Point(row['x'], row['y']), axis=1)
-
-        # Project each point onto the LineString and get the distance along it
         linear_positions = [self.maze_track_line.project(p) for p in points]
         return pd.Series(linear_positions, index=df.index)
-    
+
+
+    def linearize_trajectory(self, df: pd.DataFrame) -> pd.Series:
+        if self.linearization_mode == 'angular_ring':
+            return self.angular_ring_linearize_trajectory(df)
+        return self.shapely_linearize_trajectory(df)
+
+
+    def angular_ring_linearize_trajectory(self, df: pd.DataFrame) -> pd.Series:
+        if self.ring_params is None:
+            raise ValueError("angular_ring linearization requires ring_params on ShapelyMaze.")
+        p = self.ring_params
+        x = df['x'].to_numpy(dtype=float)
+        y = df['y'].to_numpy(dtype=float)
+        finite_xy = np.isfinite(x) & np.isfinite(y)
+        theta = p._normalize_angles(np.arctan2(y - p.center_y, x - p.center_x))
+        has_gap = (p.gap_angle_start_rad is not None) or (p.gap_angle_end_rad is not None)
+        if has_gap:
+            if (p.gap_angle_start_rad is None) or (p.gap_angle_end_rad is None):
+                raise ValueError("angular_ring gap exclusion requires both gap_angle_start_rad and gap_angle_end_rad.")
+            in_gap = p._angles_in_excluded_gap(theta, p.gap_angle_start_rad, p.gap_angle_end_rad)
+            excluded_span = p._excluded_gap_span_rad(p.gap_angle_start_rad, p.gap_angle_end_rad)
+            valid_span = (2.0 * np.pi) - excluded_span
+            arc_origin = p.gap_angle_end_rad
+        else:
+            in_gap = np.zeros(len(df), dtype=bool)
+            valid_span = 2.0 * np.pi
+            arc_origin = p.angle_origin_rad
+        delta = p._ccw_angle_delta(arc_origin, theta)
+        if p.arc_direction.lower() != 'ccw':
+            delta = (valid_span - delta) % valid_span
+        lin = np.full(len(df), np.nan, dtype=float)
+        off_ring = np.zeros(len(df), dtype=bool)
+        if (p.radius_cm is not None) and (p.max_radius_deviation_cm is not None):
+            r = np.hypot(x - p.center_x, y - p.center_y)
+            off_ring = np.abs(r - p.radius_cm) > p.max_radius_deviation_cm
+        valid = finite_xy & (~in_gap) & (~off_ring) & (delta <= valid_span)
+        lo, hi = p.output_range
+        lin[valid] = lo + (delta[valid] / valid_span) * (hi - lo)
+        return pd.Series(lin, index=df.index)
+
+
+    def compute_on_track_mask(self, x: np.ndarray, y: np.ndarray, max_track_distance_cm: float) -> np.ndarray:
+        if self.linearization_mode == 'angular_ring' and self.ring_params is not None:
+            p = self.ring_params
+            finite_xy = np.isfinite(x) & np.isfinite(y)
+            theta = p._normalize_angles(np.arctan2(y - p.center_y, x - p.center_x))
+            on_track = finite_xy.copy()
+            has_gap = (p.gap_angle_start_rad is not None) or (p.gap_angle_end_rad is not None)
+            if has_gap:
+                if (p.gap_angle_start_rad is None) or (p.gap_angle_end_rad is None):
+                    raise ValueError("angular_ring gap exclusion requires both gap_angle_start_rad and gap_angle_end_rad.")
+                on_track &= ~p._angles_in_excluded_gap(theta, p.gap_angle_start_rad, p.gap_angle_end_rad)
+            if p.radius_cm is not None:
+                r = np.hypot(x - p.center_x, y - p.center_y)
+                on_track &= np.abs(r - p.radius_cm) <= max_track_distance_cm
+            return on_track
+        distances = np.array([self.maze_track_line.distance(Point(xi, yi)) for xi, yi in zip(x, y)])
+        return distances <= max_track_distance_cm
+
 
 @define(slots=False)
 class ShapelyMazeCollection:
@@ -63,8 +157,21 @@ class ShapelyMazeCollection:
 
 
 
+def build_shapely_maze_collection_for_session(curr_active_pipeline, pos_df: pd.DataFrame, geometry_template: ShapelyMazeCollection, maze_epoch_keys: List[str], epochs_df: Optional[pd.DataFrame] = None, valid_epochs_override: Optional[Dict[str, Tuple[float, float]]] = None, min_position_samples: int = 100, min_epoch_duration_sec: float = 60.0, min_on_track_fraction: float = 0.3, max_track_distance_cm: float = 25.0, enable_position_occupancy_refinement: bool = True, debug_print: bool = True) -> ShapelyMazeCollection:
+    """Build a session-specific ShapelyMazeCollection: geometry from template, valid_epochs resolved dynamically."""
+    #TODO 2026-06-23 07:47: - [ ] Made much simplier
+    assert curr_active_pipeline is not None
+    # epochs_df[epochs_df['label'] == k]
+    epochs_determined_by_sess_pos_df_dict = {k:(epochs_df[epochs_df['label'] == k]['start'].min(), epochs_df[epochs_df['label'] == k]['stop'].max()) for k in maze_epoch_keys}
+    # epochs_determined_by_sess_pos_df_dict = {k:(curr_active_pipeline.filtered_sessions[k].position.to_dataframe().dropna(subset=['x', 'y', 't'], how='any', inplace=False)['t'].min(), curr_active_pipeline.filtered_sessions[k].position.to_dataframe().dropna(subset=['x', 'y', 't'], how='any', inplace=False)['t'].max()) for k in maze_epoch_keys}
+    resolved_valid_epochs: Dict[str, Tuple[float, float]] = epochs_determined_by_sess_pos_df_dict
+
+    # resolved_valid_epochs, provenance = resolve_shapely_valid_epochs(curr_active_pipeline, pos_df=pos_df, shapely_maze_collection=geometry_template, maze_epoch_keys=maze_epoch_keys, epochs_df=epochs_df, valid_epochs_override=valid_epochs_override, min_position_samples=min_position_samples, min_epoch_duration_sec=min_epoch_duration_sec, min_on_track_fraction=min_on_track_fraction, max_track_distance_cm=max_track_distance_cm, enable_position_occupancy_refinement=enable_position_occupancy_refinement, debug_print=debug_print)
+    return ShapelyMazeCollection(shapelyMazes=deepcopy(geometry_template.shapelyMazes), valid_epochs=resolved_valid_epochs)
+
+
 def linearize_position_df(pos_df: pd.DataFrame, sample_sec=3, method="isomap", sigma=2, override_position_sampling_rate_Hz=None, regularization_approach:RegularizationApproach=RegularizationApproach.RAW_VALUES,
-                          all_session_mazes: Optional[ShapelyMazeCollection]=None):
+                          all_session_mazes: Optional[ShapelyMazeCollection]=None, track_definition=None):
     """linearize trajectory. Use method='PCA' for off-angle linear track, method='ISOMAP' for any non-linear track.
     ISOMAP is more versatile but also more computationally expensive.
 
@@ -77,10 +184,31 @@ def linearize_position_df(pos_df: pd.DataFrame, sample_sec=3, method="isomap", s
         by default 'ISOMAP' (for any continuous track, untested on t-maze as of 12/22/2020) or
         'PCA' (for straight tracks)
     override_position_sampling_rate_Hz: float, optional - ignored except for method="isomap". If provided, used for downsampling dataframe prior to computation. Otherwise sampling rate is approximated from pos_df['t'] column.
+    track_definition: TrackDefinition instance or registry key (e.g. 'w_maze') when method='track_graph'.
     
     Modifies:
         Adds the 'lin_pos' column to the provided position dataframe.
     """
+    if method.lower() == "track_graph":
+        assert track_definition is not None, "track_definition must be provided when using method == 'track_graph'."
+        if isinstance(track_definition, str):
+            if track_definition == 'w_maze':
+                from neuropy.core.session.Formats.Specific.NWBDataSessionFormat import w_maze
+                track_definition = w_maze
+            else:
+                raise ValueError(f"Unsupported track_definition key: {track_definition!r}")
+        work_df = deepcopy(pos_df)
+        valid_xy_mask = work_df[['x', 'y']].notna().all(axis='columns')
+        work_df['lin_pos'] = np.nan
+        if valid_xy_mask.any():
+            linearized_subset = track_definition.get_linearized_position(position=work_df.loc[valid_xy_mask, ['x', 'y']].copy())
+            work_df.loc[linearized_subset.index, 'lin_pos'] = linearized_subset['lin_pos'].to_numpy()
+            for col_name in ['track_segment_id', 'track_projected_x_position', 'track_projected_y_position']:
+                if col_name in linearized_subset.columns:
+                    work_df.loc[linearized_subset.index, col_name] = linearized_subset[col_name].to_numpy()
+            work_df.loc[linearized_subset.index, 'linearization_method'] = 'track_graph'
+        return work_df
+
     pos_df = deepcopy(pos_df).dropna(subset=['x','y'], how='any')
     
     xy_pos = pos_df[['x','y']].to_numpy()
@@ -175,7 +303,7 @@ def linearize_position_df(pos_df: pd.DataFrame, sample_sec=3, method="isomap", s
             else:
                 # Compute linearization on-the-fly using the ShapelyMaze
                 track_pos_df = pos_df.loc[time_mask, ['x', 'y']]
-                linearized_values = shapely_maze.shapely_linearize_trajectory(track_pos_df)
+                linearized_values = shapely_maze.linearize_trajectory(track_pos_df)
                 piecewise_lin_pos.loc[time_mask] = linearized_values.values
 
         xlinear = piecewise_lin_pos.to_numpy()

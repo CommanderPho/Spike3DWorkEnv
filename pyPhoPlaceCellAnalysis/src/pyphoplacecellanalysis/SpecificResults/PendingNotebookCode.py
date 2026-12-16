@@ -11,7 +11,7 @@ from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 import re
-from typing import List, Optional, Dict, Tuple, Any, Union
+from typing import List, Optional, Dict, Tuple, Any, Union, cast
 from matplotlib import cm, pyplot as plt
 from matplotlib.gridspec import GridSpec
 from neuropy.core import Laps, Position
@@ -26,6 +26,7 @@ import attrs
 import matplotlib as mpl
 import napari
 from neuropy.core.epoch import Epoch, ensure_dataframe, ensure_Epoch
+from neuropy.core.ratemap import Ratemap
 from neuropy.analyses.placefields import HDF_SerializationMixin, PfND
 import numpy as np
 import pandas as pd
@@ -35,7 +36,7 @@ from pyphocorehelpers.function_helpers import function_attributes
 from pyphocorehelpers.programming_helpers import metadata_attributes
 
 from functools import wraps, partial
-from pyphoplacecellanalysis.Analysis.Decoder.reconstruction import BasePositionDecoder, DecodedFilterEpochsResult, SingleEpochDecodedResult
+from pyphoplacecellanalysis.Analysis.Decoder.reconstruction import BasePositionDecoder, BayesianPlacemapPositionDecoder, DecodedFilterEpochsResult, SingleEpochDecodedResult
 
 from typing import Dict, List, Tuple, Optional, Callable, Union, Any
 from typing import NewType
@@ -130,17 +131,5595 @@ from neuropy.utils.matplotlib_helpers import perform_update_title_subtitle
 from neuropy.utils.mixins.indexing_helpers import get_dict_subset
 
 
-from pyphoplacecellanalysis.PhoPositionalData.plotting.mixins.decoder_plotting_mixins import DecodedTrajectoryMatplotlibPlotter
-from pyphoplacecellanalysis.GUI.PyQtPlot.Widgets.ContainerBased.PhoContainerTool import GenericMatplotlibContainer
+# ==================================================================================================================================================================================================================================================================================== #
+# 2026-10-13 - Shuffles/Code for `2024-04-20 - silx_RadonTransformTesting.ipynb` and figure S6                                                                                                                                                                                         #
+# ==================================================================================================================================================================================================================================================================================== #
+
+from pathlib import Path
+from typing import Dict, Optional, Sequence, Tuple, Union
+import numpy as np
+import pandas as pd
+import matplotlib as mpl
+import matplotlib.pyplot as plt
+import seaborn as sns
+from pyphoplacecellanalysis.SpecificResults.PhoDiba2023Paper import PhoPublicationFigureHelper
+
+def as_length_df(trial_df: pd.DataFrame, agg_df: pd.DataFrame, length_col: Optional[str] = None) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """Return copies with a unified length column named 'n' for plotting.
+
+    Resolves length from `length_col`, else prefers 'n', else 'L'.
+    `df_shuf` often has both `n` and `L` while `agg_by_L` only has `L` — handle that mismatch.
+    """
+    df_n = trial_df.copy()
+    agg_n = agg_df.copy()
+
+    def _resolve_length_col(frame: pd.DataFrame, preferred: Optional[str]) -> str:
+        if preferred is not None and preferred in frame.columns:
+            return preferred
+        if 'n' in frame.columns:
+            return 'n'
+        if 'L' in frame.columns:
+            return 'L'
+        raise KeyError(f'No length column among preferred={preferred!r}, n, L; columns={list(frame.columns)}')
+
+    trial_len_col = _resolve_length_col(df_n, length_col)
+    agg_len_col = _resolve_length_col(agg_n, length_col if (length_col in agg_n.columns) else None)
+
+    if trial_len_col != 'n':
+        df_n['n'] = df_n[trial_len_col]
+    if agg_len_col != 'n':
+        agg_n = agg_n.rename(columns={agg_len_col: 'n'})
+    ## END if length columns need normalizing...
+
+    df_n['n'] = df_n['n'].astype(int)
+    agg_n['n'] = agg_n['n'].astype(int)
+    return df_n, agg_n
+
+
+def aggregate_sequence_scores_by_length(trial_df: pd.DataFrame, length_col: Optional[str] = None) -> pd.DataFrame:
+    """Build an `agg`-style summary table from per-trial/per-epoch scores (e.g. `df_real`)."""
+    df_n = trial_df.copy()
+    if length_col is None:
+        length_col = 'n' if 'n' in df_n.columns else 'L'
+    if length_col != 'n':
+        df_n['n'] = df_n[length_col]
+    df_n['n'] = df_n['n'].astype(int)
+
+    def _mean_std(series: pd.Series) -> Tuple[float, float]:
+        s = pd.to_numeric(series, errors='coerce')
+        s = s[np.isfinite(s)]
+        if len(s) == 0:
+            return np.nan, np.nan
+        if len(s) == 1:
+            return float(s.iloc[0]), np.nan
+        return float(s.mean()), float(s.std(ddof=1))
+
+    rows = []
+    for n_val, g in df_n.groupby('n'):
+        n_trials = int(len(g))
+        mean_keys = ('abs_spearman', 'abs_pearson', 'r2', 'abs_wcorr', 'radon', 'radon_speed', 'travel', 'coverage', 'avg_jump', 'longest_seq_ratio', 'total_variation', 'stddev_of_diff')
+        out = dict(n=int(n_val), n_trials=n_trials)
+        for k in mean_keys:
+            if k in g.columns:
+                m, s = _mean_std(g[k])
+            else:
+                m, s = np.nan, np.nan
+            out[f'mean_{k}'] = m
+            out[f'std_{k}'] = s
+        ## END for k in mean_keys...
+
+        if 'abs_spearman_gt_0_8' in g.columns:
+            ind = g['abs_spearman_gt_0_8'].astype(float)
+        else:
+            ind = (pd.to_numeric(g['abs_spearman'], errors='coerce') > 0.8).astype(float)
+        out['p_abs_spearman_gt_0_8'], out['std_p_abs_spearman_gt_0_8'] = _mean_std(ind)
+
+        if 'abs_wcorr_gt_0_8' in g.columns:
+            ind_w = g['abs_wcorr_gt_0_8'].astype(float)
+        else:
+            ind_w = (pd.to_numeric(g['abs_wcorr'], errors='coerce') > 0.8).astype(float)
+        out['p_abs_wcorr_gt_0_8'], out['std_p_abs_wcorr_gt_0_8'] = _mean_std(ind_w)
+
+        if 'is_mono' in g.columns:
+            ind_m = g['is_mono'].astype(float)
+        else:
+            ind_m = pd.Series(np.nan, index=g.index)
+        out['p_mono'], out['std_p_mono'] = _mean_std(ind_m)
+        rows.append(out)
+    ## END for n_val, g in df_n.groupby('n')...
+
+    return pd.DataFrame(rows).sort_values('n').reset_index(drop=True)
+
+
+@function_attributes(short_name=None, tags=['plot', 'sequence-scores', 'iid', 'shuffle', 'figure-s6'], input_requires=[], output_provides=[], uses=['as_length_df', 'PhoPublicationFigureHelper'], used_by=[], creation_date='2026-10-13 12:14', related_items=[])
+def plot_sequence_scores_vs_length(df: pd.DataFrame, agg: pd.DataFrame, *, length_col: str = 'n',
+                                   overlay: Optional[Tuple[pd.DataFrame, pd.DataFrame, str]] = None, primary_label: str = 'primary',
+                                   real: Optional[Tuple[pd.DataFrame, Optional[pd.DataFrame], str]] = None,
+                                   title: str = 'Sequence scores vs length', export_stem: str = 'sequence_scores_vs_length',
+                                   figures_parent_folder: Optional[Union[Path, str]] = None, export_formats: Sequence[str] = ('svg', 'pdf'),
+                                   prepare_for_publication: bool = True, enable_error_bars: bool = True, figsize: Tuple[float, float] = (12, 6.8),
+                                   max_scatter_per_n: int = 400, x_jitter_scale: float = 0.35, y_jitter_scale: float = 0.015,
+                                   xlim: Optional[Tuple[float, float]] = (2, 16), defer_show: bool = False,
+                                   draw_scatter: bool = True, overlay_draw_scatter: bool = True,
+                                   real_draw_scatter: bool = True, real_draw_summary: bool = True) -> Dict[str, Path]:
+    """Summary curves (± optional SD) of sequence-score metrics vs event length L.
+
+    Optional trial/epoch scatter clouds (`draw_scatter` / `overlay_draw_scatter` / `real_draw_scatter`).
+    Optional `overlay=(df2, agg2, label2)` and `real=(df_real, agg_real|None, label)`; if `agg_real` is None
+    and `real_draw_summary=True`, aggregates `df_real` by length automatically.
+
+    Markers: i.i.d. = open circles; shuffle = filled diamonds; real = filled stars.
+
+    from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import plot_sequence_scores_vs_length
+
+    # shuffle / compare
+    plot_sequence_scores_vs_length(df, agg, primary_label='i.i.d.', draw_scatter=False,
+        overlay=(df_shuf, agg_by_L, 'shuffle'), overlay_draw_scatter=False,
+        # real=(df_real, None, 'real'), real_draw_scatter=False, real_draw_summary=True,   # agg=None → auto mean/P by length, black ★ per epoch, mean curves by L from df_real
+        title='i.i.d. + shuffle scores vs length',
+        export_formats=[],
+    )  # set False if dual clouds are too busy
+
+
+    # # i.i.d. vs shuffle
+    # plot_sequence_scores_vs_length(df, agg, length_col='n', primary_label='i.i.d.',
+    #     overlay=(df_shuf, agg_by_L, 'shuffle'),
+    #     title='i.i.d. vs shuffle scores vs length',
+    #     export_stem=f'iid_vs_shuffle_scores_vs_length_{decoder_name}')
+
+
+
+    """
+    df, agg = as_length_df(df, agg, length_col=length_col)
+
+    assert (agg is not None) and (len(agg) > 0), "Need agg summary table."
+    if draw_scatter:
+        assert (df is not None) and (len(df) > 0), "Need trial-level df (KEEP_TRIAL_DF=True) when draw_scatter=True."
+    ## END if draw_scatter...
+
+    if figures_parent_folder is None:
+        figures_parent_folder = Path('E:/Dropbox (Personal)/Active/Kamran Diba Lab/Pho-Kamran-Meetings/Pho Diba Paper 2023/Figures/UneditedSources/Figure S6 - Heuristic for Detecting Spatial Replay/iid_uniform_trajectory_chance').resolve()
+    else:
+        figures_parent_folder = Path(figures_parent_folder).resolve()
+    figures_parent_folder.mkdir(parents=True, exist_ok=True)
+
+    vector_rc = PhoPublicationFigureHelper.rc_context_kwargs(prepare_for_publication=prepare_for_publication, **{
+        'figure.figsize': figsize, 'figure.dpi': '100', 'figure.frameon': False,
+        'svg.fonttype': 'none', 'pdf.fonttype': 42,
+    })
+    err_kw = dict(capsize=2.5, elinewidth=0.9)  # markeredgewidth set per-series in _marker_face_edge
+    scatter_kw = dict(s=10, alpha=0.22, linewidths=0, rasterized=True)
+
+    def _errorbar(ax, x, y, yerr, **kwargs):
+        yerr = np.asarray(yerr, dtype=float)
+        yerr = np.where(np.isfinite(yerr), yerr, 0.0)
+        return ax.errorbar(x, y, yerr=yerr, **err_kw, **kwargs)
+
+
+    def _scatter_trials(ax, trials: pd.DataFrame, y_col: str, color, rng: np.random.Generator,
+                        *, marker: str = 'o', s: Optional[float] = None, alpha: Optional[float] = None,
+                        zorder: int = 2, edgecolors: str = 'none', linewidths: float = 0.0,
+                        x_jit: Optional[float] = None, y_jit: Optional[float] = None, label: Optional[str] = None, **kwargs):
+        parts = []
+        for _n_val, g in trials.groupby('n'):
+            if len(g) > max_scatter_per_n:
+                g = g.sample(n=max_scatter_per_n, random_state=int(rng.integers(0, 1_000_000_000)))
+            parts.append(g)
+        ## END for _n_val, g in trials.groupby('n')...
+
+        sub = pd.concat(parts, ignore_index=True) if parts else trials.iloc[0:0]
+        _x_jit = x_jitter_scale if x_jit is None else x_jit
+        _y_jit = y_jitter_scale if y_jit is None else y_jit
+        x = sub['n'].to_numpy(dtype=float) + rng.uniform(-_x_jit, _x_jit, size=len(sub))
+        y = sub[y_col].to_numpy(dtype=float) + rng.uniform(-_y_jit, _y_jit, size=len(sub))
+        finite = np.isfinite(x) & np.isfinite(y)
+        kw = dict(scatter_kw)
+        kw.update(dict(marker=marker, zorder=zorder, edgecolors=edgecolors, linewidths=linewidths, rasterized=True))
+        if s is not None:
+            kw['s'] = s
+        if alpha is not None:
+            kw['alpha'] = alpha
+        if label is not None:
+            kw['label'] = label
+        kw.update(kwargs)
+        # Allow open markers via color='none' / facecolors already in kw
+        if (color is None) or (color == 'none') or ('facecolors' in kw):
+            return ax.scatter(x[finite], y[finite], **kw)
+        return ax.scatter(x[finite], y[finite], c=color, **kw)
+
+
+    # Marker identity by data source (same shape everywhere); fill distinguishes chance vs data.
+    # i.i.d. = open circles; shuffle = filled diamonds; real = filled stars.
+    # Within a source, metrics differ by color + linestyle only (solid vs dashed).
+    source_style = dict(
+        primary=dict(marker='o', filled=False, ls_main='-', ls_alt='--',
+                     color_spearman='C0', color_pearson='C1', color_prob='C0', color_mono='C0',
+                     color_wcorr='C0', color_wcorr_p='C1', color_radon='C0', color_cov='C0'),
+        overlay=dict(marker='D', filled=True, ls_main='-', ls_alt='--',
+                     color_spearman='C3', color_pearson='C5', color_prob='C3', color_mono='C3',
+                     color_wcorr='C3', color_wcorr_p='C5', color_radon='C3', color_cov='C3'),
+        real=dict(marker='*', filled=True, ls_main='-', ls_alt='--',
+                  color_spearman='k', color_pearson='0.35', color_prob='k', color_mono='0.2',
+                  color_wcorr='k', color_wcorr_p='0.35', color_radon='k', color_cov='k'),
+    )
+
+    def _marker_face_edge(color, filled: bool):
+        if filled:
+            return dict(markerfacecolor=color, markeredgecolor=color, markeredgewidth=0.9)
+        return dict(markerfacecolor='none', markeredgecolor=color, markeredgewidth=1.25)
+
+
+    def _plot_one(ax, x, y, yerr, *, color, marker, filled, linestyle, label, zorder=5):
+        mk = _marker_face_edge(color, filled)
+        if enable_error_bars and (yerr is not None):
+            return _errorbar(ax, x, y, yerr, fmt=marker, color=color, linestyle=linestyle, label=label, zorder=zorder, **mk)
+        return ax.plot(x, y, marker=marker, color=color, linestyle=linestyle, label=label, zorder=zorder, **mk)
+
+
+    def _plot_summary_curves(axes, agg_table: pd.DataFrame, label_prefix: str, *, style: dict):
+        marker = style['marker']
+        filled = bool(style['filled'])
+        ls_main, ls_alt = style['ls_main'], style['ls_alt']
+        suffix = ' ± 1 SD' if enable_error_bars else ''
+
+        def _yerr(col):
+            return agg_table[col] if enable_error_bars and (col in agg_table.columns) else None
+
+        _plot_one(axes[0, 0], agg_table['n'], agg_table['mean_abs_spearman'], _yerr('std_abs_spearman'), color=style['color_spearman'], marker=marker, filled=filled, linestyle=ls_main, label=f'{label_prefix} mean |Spearman|{suffix}')
+        _plot_one(axes[0, 0], agg_table['n'], agg_table['mean_abs_pearson'], _yerr('std_abs_pearson'), color=style['color_pearson'], marker=marker, filled=filled, linestyle=ls_alt, label=f'{label_prefix} mean |Pearson|{suffix}')
+        _plot_one(axes[0, 1], agg_table['n'], agg_table['p_abs_spearman_gt_0_8'], _yerr('std_p_abs_spearman_gt_0_8'), color=style['color_prob'], marker=marker, filled=filled, linestyle=ls_main, label=fr'{label_prefix} P(|Spearman| > 0.8)')
+        _plot_one(axes[0, 2], agg_table['n'], np.clip(agg_table['p_mono'], 1e-5, 1), _yerr('std_p_mono'), color=style['color_mono'], marker=marker, filled=filled, linestyle=ls_main, label=f'{label_prefix} P(strictly monotonic)')
+        _plot_one(axes[1, 0], agg_table['n'], agg_table['mean_abs_wcorr'], _yerr('std_abs_wcorr'), color=style['color_wcorr'], marker=marker, filled=filled, linestyle=ls_main, label=f'{label_prefix} mean |wcorr|{suffix}')
+        _plot_one(axes[1, 0], agg_table['n'], agg_table['p_abs_wcorr_gt_0_8'], _yerr('std_p_abs_wcorr_gt_0_8'), color=style['color_wcorr_p'], marker=marker, filled=filled, linestyle=ls_alt, label=fr'{label_prefix} P(|wcorr| > 0.8)')
+        _plot_one(axes[1, 1], agg_table['n'], agg_table['mean_radon'], _yerr('std_radon'), color=style['color_radon'], marker=marker, filled=filled, linestyle=ls_main, label=f'{label_prefix} mean radon{suffix}')
+        _plot_one(axes[1, 2], agg_table['n'], agg_table['mean_coverage'], _yerr('std_coverage'), color=style['color_cov'], marker=marker, filled=filled, linestyle=ls_main, label=f'{label_prefix} mean tcov_seq{suffix}')
+
+
+    scatter_rng = np.random.default_rng(0)
+    with mpl.rc_context(vector_rc):
+        fig, axes = plt.subplots(2, 3, figsize=figsize, num=str(title))
+
+        # Continuous trial scores in the background (NOT 0/1 indicators).
+        if draw_scatter:
+            _ps = source_style['primary']
+            def _open_scatter(ax, y_col, edge_color):
+                return _scatter_trials(ax, df, y_col, color='none', rng=scatter_rng, marker=_ps['marker'],
+                                       facecolors='none', edgecolors=edge_color, linewidths=0.8, alpha=0.3)
+            _open_scatter(axes[0, 0], 'abs_spearman', _ps['color_spearman'])
+            _open_scatter(axes[0, 0], 'abs_pearson', _ps['color_pearson'])
+            _open_scatter(axes[0, 1], 'abs_spearman', _ps['color_prob'])
+            _open_scatter(axes[0, 2], 'abs_spearman', _ps['color_mono'])
+            _open_scatter(axes[1, 0], 'abs_wcorr', _ps['color_wcorr'])
+            _open_scatter(axes[1, 1], 'radon', _ps['color_radon'])
+            _open_scatter(axes[1, 2], 'coverage', _ps['color_cov'])
+        ## END if draw_scatter...
+
+        _plot_summary_curves(axes, agg, primary_label, style=source_style['primary'])
+
+        if overlay is not None:
+            df2, agg2, label2 = overlay
+            # Resolve length per-frame (df may have both n and L; agg_by_L often only has L)
+            df2, agg2 = as_length_df(df2, agg2, length_col=None)
+            overlay_rng = np.random.default_rng(1)
+            _os = source_style['overlay']
+            if overlay_draw_scatter:
+                _scatter_trials(axes[0, 0], df2, 'abs_spearman', color=_os['color_spearman'], rng=overlay_rng, marker=_os['marker'])
+                _scatter_trials(axes[0, 0], df2, 'abs_pearson', color=_os['color_pearson'], rng=overlay_rng, marker=_os['marker'])
+                _scatter_trials(axes[0, 1], df2, 'abs_spearman', color=_os['color_prob'], rng=overlay_rng, marker=_os['marker'])
+                _scatter_trials(axes[0, 2], df2, 'abs_spearman', color=_os['color_mono'], rng=overlay_rng, marker=_os['marker'])
+                _scatter_trials(axes[1, 0], df2, 'abs_wcorr', color=_os['color_wcorr'], rng=overlay_rng, marker=_os['marker'])
+                _scatter_trials(axes[1, 1], df2, 'radon', color=_os['color_radon'], rng=overlay_rng, marker=_os['marker'])
+                _scatter_trials(axes[1, 2], df2, 'coverage', color=_os['color_cov'], rng=overlay_rng, marker=_os['marker'])
+            ## END if overlay_draw_scatter...
+
+            _plot_summary_curves(axes, agg2, label2, style=_os)
+        ## END if overlay is not None...
+
+        if real is not None:
+            df_real, agg_real, real_label = real
+            assert (df_real is not None) and (len(df_real) > 0), "real=(df_real, agg_real|None, label) needs non-empty df_real"
+            df_real = df_real.copy()
+            if 'n' not in df_real.columns:
+                assert 'L' in df_real.columns, "df_real needs n or L"
+                df_real['n'] = df_real['L']
+            df_real['n'] = df_real['n'].astype(int)
+            if agg_real is not None:
+                _, agg_real = as_length_df(df_real, agg_real, length_col=None)
+            elif real_draw_summary:
+                agg_real = aggregate_sequence_scores_by_length(df_real, length_col='n')
+            ## END if agg_real is not None...
+
+            real_rng = np.random.default_rng(2)
+            _rs = source_style['real']
+            if real_draw_scatter:
+                real_scatter_kw = dict(marker=_rs['marker'], s=36, alpha=0.85, zorder=8, edgecolors='k', linewidths=0.35,
+                                       x_jit=0.12, y_jit=0.0)
+                _scatter_trials(axes[0, 0], df_real, 'abs_spearman', color=_rs['color_spearman'], rng=real_rng, label=f'{real_label} |Spearman|', **real_scatter_kw)
+                _scatter_trials(axes[0, 0], df_real, 'abs_pearson', color=_rs['color_pearson'], rng=real_rng, label=f'{real_label} |Pearson|', **real_scatter_kw)
+                _scatter_trials(axes[0, 1], df_real, 'abs_spearman', color=_rs['color_prob'], rng=real_rng, label=f'{real_label} |Spearman|', **real_scatter_kw)
+                _scatter_trials(axes[0, 2], df_real, 'abs_spearman', color=_rs['color_mono'], rng=real_rng, label=f'{real_label} |Spearman|', **real_scatter_kw)
+                _scatter_trials(axes[1, 0], df_real, 'abs_wcorr', color=_rs['color_wcorr'], rng=real_rng, label=f'{real_label} |wcorr|', **real_scatter_kw)
+                _scatter_trials(axes[1, 1], df_real, 'radon', color=_rs['color_radon'], rng=real_rng, label=f'{real_label} radon', **real_scatter_kw)
+                _scatter_trials(axes[1, 2], df_real, 'coverage', color=_rs['color_cov'], rng=real_rng, label=f'{real_label} tcov_seq', **real_scatter_kw)
+            ## END if real_draw_scatter...
+
+            if real_draw_summary and (agg_real is not None) and (len(agg_real) > 0):
+                _plot_summary_curves(axes, agg_real, real_label, style=_rs)
+            ## END if real_draw_summary...
+        ## END if real is not None...
+
+        any_scatter = bool(draw_scatter or overlay_draw_scatter or (real is not None and real_draw_scatter))
+        xlabel = 'Event sequence length L'
+
+        axes[0, 0].set_xlabel(xlabel); axes[0, 0].set_ylabel('mean |corr(t, x)|')
+        axes[0, 0].set_title('Trajectory correlation'); axes[0, 0].set_ylim(0, 1)
+
+        axes[0, 1].axhline(0.8, color='0.35', lw=0.9, ls=':', zorder=4, label='threshold 0.8')
+        axes[0, 1].set_xlabel(xlabel); axes[0, 1].set_ylabel('P(|Spearman| > 0.8)')
+        axes[0, 1].set_title('Chance of "looks sequential"'); axes[0, 1].set_ylim(0, 1)
+
+        axes[0, 2].set_xlabel(xlabel); axes[0, 2].set_ylabel('P(strictly monotonic)')
+        axes[0, 2].set_title('Perfect ascending/descending order'); axes[0, 2].set_ylim(0, 1)
+
+        axes[1, 0].axhline(0.8, color='0.35', lw=0.9, ls=':', zorder=4)
+        axes[1, 0].set_xlabel(xlabel); axes[1, 0].set_ylabel('mean |wcorr|  /  P(|wcorr| > 0.8)')
+        axes[1, 0].set_title('wcorr'); axes[1, 0].set_ylim(0, 1)
+
+        axes[1, 1].set_xlabel(xlabel); axes[1, 1].set_ylabel('mean radon score')
+        axes[1, 1].set_title('radon')
+
+        axes[1, 2].set_xlabel(xlabel); axes[1, 2].set_ylabel('mean track coverage')
+        axes[1, 2].set_title('tcov_seq'); axes[1, 2].set_ylim(0, 1)
+
+        for ax in axes.ravel():
+            ax.legend(fontsize=7)
+            if xlim is not None:
+                ax.set_xlim(list(xlim))
+        ## END for ax in axes.ravel()...
+
+        if any_scatter:
+            fig.suptitle(f'{title}\n(markers: summary means; faint points: individual trials/epochs)')
+        else:
+            fig.suptitle(title)
+        plt.tight_layout()
+
+        _out_paths: Dict[str, Path] = {}
+        for file_format in export_formats:
+            save_path = figures_parent_folder.joinpath(f'{export_stem}.{file_format}')
+            fig.savefig(str(save_path), format=file_format, transparent=True)
+            _out_paths[file_format] = save_path
+            print(f'export_for_publication: saved "{save_path}"')
+        ## END for file_format in export_formats...
+
+        if not defer_show:
+            plt.show()
+
+    return _out_paths
+
+
+def plot_iid_uniform_trajectory_chance(df: pd.DataFrame, agg: pd.DataFrame,
+                                       figures_parent_folder: Optional[Union[Path, str]] = None, export_stem: str = 'iid_uniform_short_sequences_look_trajectory_like', export_formats: Sequence[str] = ('svg', 'pdf'),
+                                       prepare_for_publication: bool = True, enable_error_bars: bool = False, figsize: Tuple[float, float] = (12, 6.8),
+                                       max_scatter_per_n: int = 400, defer_show: bool = False, **kwargs) -> Dict[str, Path]:
+    """ Backward-compatible wrapper around `plot_sequence_scores_vs_length` (scatter + summary curves).
+
+
+    Usage:
+        from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import plot_sequence_scores_vs_length, plot_iid_uniform_trajectory_chance
+
+        # same as your cell
+        plot_iid_uniform_trajectory_chance(df, agg, draw_scatter=False,
+            export_formats=[],
+        )
+
+        # call
+        _out_paths = plot_iid_uniform_trajectory_chance(df=df, agg=agg, enable_error_bars=True)
+        _out_paths
+
+    """
+    return plot_sequence_scores_vs_length(
+        df, agg, length_col='n', primary_label='i.i.d.',
+        title='i.i.d. Uniform positions — short sequences look more trajectory-like by chance',
+        export_stem=export_stem, figures_parent_folder=figures_parent_folder, export_formats=export_formats,
+        prepare_for_publication=prepare_for_publication, enable_error_bars=enable_error_bars, figsize=figsize,
+        max_scatter_per_n=max_scatter_per_n, defer_show=defer_show, **kwargs,
+    )
+
+
+# ==================================================================================================================================================================================================================================================================================== #
+# 2026-10-03 - "Forwardicity" score for determining forward vs. backward replay                                                                                                                                                                                                        #
+# ==================================================================================================================================================================================================================================================================================== #
+from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import forwardicity_score, main_sequence_positions # re-export for notebook compatibility
+# Display: forwardicity is shown in OverlayLabelsPaginatedPlotDataProvider green heuristic text (filter_epochs column) when enable_overlay_labels_info is on.
+
+
+# ==================================================================================================================================================================================================================================================================================== #
+# 2026-08-27 - Filter ACLUs to only those units with peaks on the track body proper, and not the endcaps:                                                                                                                                                                              #
+# ==================================================================================================================================================================================================================================================================================== #
+
+from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions import DirectionalLapsResult
+
+@function_attributes(short_name=None, tags=['track-body', 'aclu', 'filter'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-08-27 16:09', related_items=[])
+def determine_good_aclus_by_track_body_prop(curr_active_pipeline, minimum_inclusion_fr_Hz: float = 2.0, included_qclu_values: Optional[List[int]] = None, require_both_directions: bool = False, require_both_tracks: bool = False) -> NDArray:
+    """ ACLUs whose primary peak(s) fall on the track body (not endcaps).
+
+    When ``require_both_tracks`` is True, require both Long and Short peaks on the track body.
+    When False, require either a Long peak on the track body OR a Short peak on the track body.
+
+    When ``require_both_directions`` is True, the Long/Short on-body requirement applies to both LR and RL peaks.
+    When False, either an LR or RL on-body peak suffices for each track.
+
+    #TODO 2026-08-27 16:08: - [ ] potentially rename to match `determine_good_aclus_by_qclu(...)`
+
+    Usage:
+
+        from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import determine_good_aclus_by_track_body_prop
+
+
+        both_body_aclus_both_dirs = determine_good_aclus_by_track_body_prop(curr_active_pipeline)
+        included_aclus = deepcopy(both_body_aclus_both_dirs) ## [ 2,  9, 12, 14, 18, 21, 22, 28, 30, 32]
+        ## now re-run all computations restricting results to only the `included_aclus`
+        included_aclus
+
+    """
+    from pyphoplacecellanalysis.Pho2D.track_shape_drawing import LinearTrackInstance
+
+    # 1) track_templates (same pattern you already use)
+    directional_laps_results = curr_active_pipeline.global_computation_results.computed_data['DirectionalLaps']
+    track_templates = directional_laps_results.get_templates(
+        minimum_inclusion_fr_Hz=minimum_inclusion_fr_Hz,
+        included_qclu_values=included_qclu_values,
+    )
+
+    # 2) primary peak x per decoder (index = aclu)
+    (LR_peaks_df, RL_peaks_df), any_dir_pf_max_peak_df = track_templates.get_directional_pf_maximum_peaks_dfs(
+        drop_aclu_if_missing_long_or_short=True,
+    )
+
+    # 3) track geometry for body vs endcap
+    long_track_inst, short_track_inst = LinearTrackInstance.init_tracks_from_session_config(curr_active_pipeline.sess.config)
+
+    def is_on_track_body(peak_x, track_inst) -> bool:
+        if pd.isna(peak_x):
+            return False
+        return track_inst.classify_x_position(float(peak_x)).is_track_straightaway
+
+    df = any_dir_pf_max_peak_df.copy()
+    df['long_on_body']  = df['long_LR'].map(lambda x: is_on_track_body(x, long_track_inst))
+    df['short_on_body'] = df['short_LR'].map(lambda x: is_on_track_body(x, short_track_inst))
+    df['long_RL_on_body']  = df['long_RL'].map(lambda x: is_on_track_body(x, long_track_inst))
+    df['short_RL_on_body'] = df['short_RL'].map(lambda x: is_on_track_body(x, short_track_inst))
+
+    if require_both_directions:
+        long_track_on_body = (
+            df['long_on_body'] & df['long_RL_on_body']
+            & df['long_LR'].notna() & df['long_RL'].notna()
+        )
+        short_track_on_body = (
+            df['short_on_body'] & df['short_RL_on_body']
+            & df['short_LR'].notna() & df['short_RL'].notna()
+        )
+    else:
+        long_track_on_body = (
+            (df['long_on_body'] & df['long_LR'].notna())
+            | (df['long_RL_on_body'] & df['long_RL'].notna())
+        )
+        short_track_on_body = (
+            (df['short_on_body'] & df['short_LR'].notna())
+            | (df['short_RL_on_body'] & df['short_RL'].notna())
+        )
+
+    if require_both_tracks:
+        track_body_mask = long_track_on_body & short_track_on_body
+    else:
+        track_body_mask = long_track_on_body | short_track_on_body
+
+    body_aclus = df.index[track_body_mask].astype(int).to_numpy()
+
+    body_aclus = np.intersect1d(body_aclus, track_templates.any_decoder_neuron_IDs).astype(int)
+    return body_aclus
+
+
+# ==================================================================================================================================================================================================================================================================================== #
+# 2026-08-27 - Peak-matching trial-by-trial and Long-Short pfs                                                                                                                                                                                                                         #
+# ==================================================================================================================================================================================================================================================================================== #
+@function_attributes(short_name=None, tags=['batch', 'compute', 'helper'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-08-27 05:41', related_items=[])
+def compute_run_peak_matching_remapping_all(curr_active_pipeline, minimum_inclusion_fr_Hz: float = 1.0, included_qclu_values: Optional[List[int]] = None, tuning_curve_peak_height: float = 0.2, tuning_curve_peak_width: int = 2, max_n_peaks: int = 3, expected_x_translation_magnitude: float = 35,
+        should_display: bool = False,
+    ):
+    """ for batch computations 
+
+    To be called from `compute_and_export_session_trial_by_trial_performance_completion_function`
+
+    OUTPUTS:
+
+        ## `decoder_peak_diffs_df`: has all peaks for each aclu, this is likely the one you want
+        decoder_peak_diffs_df: pd.DataFrame = deepcopy(_outputs_dict['decoder_peak_diffs_df']) ## 61 rows
+        ## `any_dir_pf_max_peak_df`: has pf width columns while `decoder_peak_diffs_df` does not, but only contains the max peak
+        any_dir_pf_max_peak_df: pd.DataFrame = deepcopy(_outputs_dict['any_dir_pf_max_peak_df']) ## 22 rows
+
+
+    Usage:
+        from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import compute_run_peak_matching_remapping_all
+
+        _outputs_dict = compute_run_peak_matching_remapping_all(
+            curr_active_pipeline,
+            # minimum_inclusion_fr_Hz=5.0, included_qclu_values=[1, 2],
+            minimum_inclusion_fr_Hz=2.0, included_qclu_values=None,
+            max_n_peaks=3,
+            expected_x_translation_magnitude=35,
+            should_display=True,
+        )
+        # OUTPUTS: _outputs_dict
+
+        ## `decoder_peak_diffs_df`: has all peaks for each aclu, this is likely the one you want
+        decoder_peak_diffs_df: pd.DataFrame = deepcopy(_outputs_dict['decoder_peak_diffs_df']) ## 61 rows
+        ## `any_dir_pf_max_peak_df`: has pf width columns while `decoder_peak_diffs_df` does not, but only contains the max peak
+        any_dir_pf_max_peak_df: pd.DataFrame = deepcopy(_outputs_dict['any_dir_pf_max_peak_df']) ## 22 rows
+
+        decoder_peak_diffs_df
+
+        any_dir_peaks_mixed_fields_df: pd.DataFrame = _outputs_dict['any_dir_peaks_mixed_fields_df']
+        any_dir_peaks_field_anchor_summary_df: pd.DataFrame = _outputs_dict['any_dir_peaks_field_anchor_summary_df']
+        any_dir_peaks_field_anchor_summary_df
+
+
+    Example Old:
+
+        from pyphoplacecellanalysis.Analysis.Decoder.reconstruction import DecodedFilterEpochsResult
+        from pyphoplacecellanalysis.General.Batch.BatchJobCompletion.UserCompletionHelpers.batch_user_completion_helpers import compute_and_export_session_trial_by_trial_performance_completion_function
+        from pyphoplacecellanalysis.General.Batch.BatchJobCompletion.UserCompletionHelpers.batch_user_completion_helpers import SimpleBatchComputationDummy
+        from pyphoplacecellanalysis.Analysis.reliability import TrialByTrialActivity
+        from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions import TrialByTrialActivityResult
+
+        a_dummy = SimpleBatchComputationDummy(BATCH_DATE_TO_USE, collected_outputs_path, True)
+
+        ## Settings:
+        return_full_decoding_results: bool = True
+        save_hdf: bool = True
+        save_csvs:bool = True
+        _across_session_results_extended_dict = {}
+
+        additional_session_context = None
+        try:
+            if custom_suffix is not None:
+                additional_session_context = IdentifyingContext(custom_suffix=custom_suffix)
+                print(f'Using custom suffix: "{custom_suffix}" - additional_session_context: "{additional_session_context}"')
+        except NameError as err:
+            additional_session_context = None
+            print(f'NO CUSTOM SUFFIX.')    
+            
+        # active_laps_decoding_time_bin_size: float = 0.025
+        active_laps_decoding_time_bin_size: float = 0.050
+
+        _across_session_results_extended_dict = _across_session_results_extended_dict | compute_and_export_session_trial_by_trial_performance_completion_function(a_dummy, None,
+                                                        curr_session_context=curr_active_pipeline.get_session_context(), curr_session_basedir=curr_active_pipeline.sess.basepath.resolve(), curr_active_pipeline=curr_active_pipeline,
+                                                        across_session_results_extended_dict=_across_session_results_extended_dict, active_laps_decoding_time_bin_size=active_laps_decoding_time_bin_size,
+                                                        # # additional_session_context=additional_session_context,
+                                                        # additional_session_context=IdentifyingContext(custom_suffix=None)
+                                                        )
+
+        global_spikes_df = get_proper_global_spikes_df(curr_active_pipeline)
+        global_spikes_df.spikes.neuron_ids
+        any_decoder_neuron_IDs: NDArray = deepcopy(track_templates.any_decoder_neuron_IDs)
+        any_decoder_neuron_IDs
+
+
+        callback_outputs = _across_session_results_extended_dict['compute_and_export_session_trial_by_trial_performance_completion_function']
+        a_trial_by_trial_result: TrialByTrialActivityResult = callback_outputs['a_trial_by_trial_result']
+        stability_df: pd.DataFrame = deepcopy(callback_outputs['stability_df'])
+        subset_neuron_IDs_dict = callback_outputs['subset_neuron_IDs_dict']
+        subset_decode_results_dict = callback_outputs['subset_decode_results_dict']
+        subset_decode_results_track_id_correct_performance_dict = callback_outputs['subset_decode_results_track_id_correct_performance_dict']
+        directional_active_lap_pf_results_dicts: Dict[types.DecoderName, TrialByTrialActivity] = a_trial_by_trial_result.directional_active_lap_pf_results_dicts
+        _out_subset_decode_results_track_id_correct_performance_dict = callback_outputs['subset_decode_results_track_id_correct_performance_dict']
+        _out_subset_decode_results_dict = callback_outputs['subset_decode_results_dict']
+        neuron_group_split_stability_dfs_tuple = callback_outputs['neuron_group_split_stability_dfs_tuple']
+        neuron_group_split_stability_aclus_tuple = callback_outputs['neuron_group_split_stability_aclus_tuple']
+
+        appearing_stability_df, disappearing_stability_df, appearing_or_disappearing_stability_df, stable_both_stability_df, stable_neither_stability_df, stable_long_stability_df, stable_short_stability_df = neuron_group_split_stability_dfs_tuple
+        appearing_aclus, disappearing_aclus, appearing_or_disappearing_aclus, stable_both_aclus, stable_neither_aclus, stable_long_aclus, stable_short_aclus = neuron_group_split_stability_aclus_tuple
+        stability_df
+
+    """
+    from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions import DirectionalLapsResult, TrackTemplates
+    from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import compute_peak_matched_long_short_pf_remapping
+    from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import compute_anchor_mode_cols, anchor_mode_options, find_mixed_anchor_mode_aclus
+    import pyphoplacecellanalysis.External.pyqtgraph as pg
+    from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import plot_static_decoder_placefields_in_trial_by_trial_activity_window
+
+    def _subfn_max_peak_half_width_cm(peaks_df: pd.DataFrame, xstep: float) -> pd.Series:
+        """One half-width (cm) per aclu from the tallest peak (subpeak_idx == 0)."""
+        df = peaks_df.copy()
+        if 'aclu' not in df.columns:
+            # some versions use series_idx -> map to neuron_ids; ratemap path usually already has aclu
+            raise KeyError(df.columns.tolist())
+        # prefer primary/max peak
+        if 'subpeak_idx' in df.columns:
+            df = df[df['subpeak_idx'] == 0]
+        elif 'peak_heights' in df.columns:
+            df = df.sort_values('peak_heights', ascending=False).groupby('aclu', as_index=False).first()
+        # scipy widths are in bins; half-width in cm
+        return (df.set_index('aclu')['widths'] * xstep / 2.0).rename('pf_half_width')
+
+
+    def _subfn_cast_aclu_col_to_int(df: pd.DataFrame) -> pd.DataFrame:
+        if 'aclu' in df.columns:
+            df = df.copy()
+            df['aclu'] = df['aclu'].astype(int)
+        return df
+
+    # ==================================================================================================================================================================================================================================================================================== #
+    # BEGIN FUNCTION BODY                                                                                                                                                                                                                                                                  #
+    # ==================================================================================================================================================================================================================================================================================== #
+
+    _outputs_dict: Dict[str, Any] = {}
+
+    directional_laps_results: DirectionalLapsResult = curr_active_pipeline.global_computation_results.computed_data['DirectionalLaps']
+
+    # optional filters (typical notebook pattern): minimum_inclusion_fr_Hz, included_qclu_values
+    # e.g. minimum_inclusion_fr_Hz=5.0, included_qclu_values=[1, 2]
+
+    track_templates: TrackTemplates = directional_laps_results.get_templates(
+        minimum_inclusion_fr_Hz=minimum_inclusion_fr_Hz,
+        included_qclu_values=included_qclu_values,
+    )
+
+    (LR_peaks_df, RL_peaks_df), any_dir_pf_max_peak_df = track_templates.get_directional_pf_maximum_peaks_dfs(
+        drop_aclu_if_missing_long_or_short=False,  # keep cells with only one track
+    )
+    _outputs_dict.update({'LR_peaks_df': LR_peaks_df, 'RL_peaks_df': RL_peaks_df, 'any_dir_pf_max_peak_df': any_dir_pf_max_peak_df})
+
+    # columns like: any_dir_pf_max_peak_df: ['long_LR', 'short_LR', 'peak_diff_LR']   (and RL analogs)
+    # any_dir also has: ['peak_diff_LR', 'peak_diff_RL']
+    ## OUTPUTS: any_dir_pf_max_peak_df, LR_peaks_df, RL_peaks_df
+    
+
+    # 2) Full peak info (includes widths) for each of the 4 decoders
+    #    Require width so find_peaks returns 'widths'
+    _, _, decoder_max_peak_only_df_dict = track_templates.get_decoders_tuning_curve_modes(
+        peak_mode='peaks',
+        height=tuning_curve_peak_height,
+        width=tuning_curve_peak_width,   # important: enables widths in the peak properties
+    )
+
+    ## just a filtered version with limited number of peaks
+    # all_decoder_peaks_df_list = []
+    # for decoder_name, peaks_df in decoder_peaks_df_dict.items():
+    #     peaks_df = peaks_df[peaks_df['subpeak_idx'] < max_n_peaks].copy()
+    #     peaks_df['decoder_name'] = decoder_name
+    #     all_decoder_peaks_df_list.append(peaks_df)
+
+    # all_decoder_peaks_df = pd.concat(all_decoder_peaks_df_list, ignore_index=True)
+    # # columns include: aclu, subpeak_idx, pos, bin_index, peak_heights, widths, ...
+    # all_decoder_peaks_df
+    # ## OUTPUTS: all_decoder_peaks_df
+    # _outputs_dict['all_decoder_peaks_df'] = all_decoder_peaks_df
+
+
+    # Add '*_pf_half_width' columns ______________________________________________________________________________________________________________________________________________________________________________________________________________________________________________________ #
+    xstep: float = float(track_templates.long_LR_decoder.pf.bin_info['xstep'])  # cm / bin
+
+    # 3) Attach one column per decoder, then a convenient aggregate
+    for decoder_name, peaks_df in decoder_max_peak_only_df_dict.items():
+        hw = _subfn_max_peak_half_width_cm(peaks_df, xstep=xstep)
+        any_dir_pf_max_peak_df[f'{decoder_name}_pf_half_width'] = any_dir_pf_max_peak_df.index.map(hw)
+
+
+    ## Ensure it has the 'aclu' column (by default it is the df's index:
+    if ('aclu' not in any_dir_pf_max_peak_df):
+        # any_dir_pf_max_peak_df['aclu'] = any_dir_pf_max_peak_df.index.to_numpy().astype(int) ## extract aclus
+        ## reset index
+        # any_dir_pf_max_peak_df = any_dir_pf_max_peak_df.reset_index(drop=True, inplace=False)
+        # any_dir_pf_max_peak_df = any_dir_pf_max_peak_df.rename(columns={'Index':'aclu'}, inplace=False)
+        any_dir_pf_max_peak_df = any_dir_pf_max_peak_df.reset_index(drop=False, inplace=False, names='aclu', allow_duplicates=False)
+    any_dir_pf_max_peak_df = _subfn_cast_aclu_col_to_int(any_dir_pf_max_peak_df)
+        
+    ## INPUTS: any_dir_pf_max_peak_df, expected_x_translation_magnitude
+    any_dir_pf_max_peak_df = compute_anchor_mode_cols(any_dir_peaks_df=any_dir_pf_max_peak_df, expected_x_translation_magnitude=expected_x_translation_magnitude, fixed_w_i=10.0)
+    # any_dir_pf_max_peak_df = compute_anchor_mode_cols(any_dir_pf_max_peak_df=any_dir_pf_max_peak_df, expected_x_translation_magnitude=expected_x_translation_magnitude)
+    ## OUTPUTS: any_dir_pf_max_peak_df
+    _outputs_dict['any_dir_pf_max_peak_df'] = any_dir_pf_max_peak_df
+
+    # ==================================================================================================================================================================================================================================================================================== #
+    # Placefield Peak-matched Remapping                                                                                                                                                                                                                                                    #
+    # ==================================================================================================================================================================================================================================================================================== #
+    try:
+        decoder_peak_diffs_df, peak_diff_from_transitions_df, all_decoders_peak_prominence_df, all_decoders_peak_transitions_df = compute_peak_matched_long_short_pf_remapping(track_templates)
+        _outputs_dict.update({
+            'decoder_peak_diffs_df': decoder_peak_diffs_df,
+            'peak_diff_from_transitions_df': peak_diff_from_transitions_df,
+            'all_decoders_peak_prominence_df': all_decoders_peak_prominence_df,
+            'all_decoders_peak_transitions_df': all_decoders_peak_transitions_df,
+        })
+
+        # any_dir_pf_max_peak_df = deepcopy(decoder_peak_diffs_df) ## INPUTS: decoder_peak_diffs_df
+        ## INPUTS: any_dir_pf_max_peak_df, expected_x_translation_magnitude
+        decoder_peak_diffs_df = compute_anchor_mode_cols(any_dir_peaks_df=decoder_peak_diffs_df, expected_x_translation_magnitude=expected_x_translation_magnitude, fixed_w_i=10.0)
+        # decoder_peak_diffs_df = compute_anchor_mode_cols(any_dir_pf_max_peak_df=decoder_peak_diffs_df, expected_x_translation_magnitude=expected_x_translation_magnitude)
+        decoder_peak_diffs_df
+        ## OUTPUTS: decoder_peak_diffs_df
+        _outputs_dict['decoder_peak_diffs_df'] = decoder_peak_diffs_df
+
+        # Only needed for placefields, not trials ____________________________________________________________________________________________________________________________________________________________________________________________________________________________________________ #
+        # any_dir_peaks_mixed_fields_df, (peaks_mixed_LR_fields_df, peaks_mixed_RL_fields_df), any_dir_peaks_field_anchor_summary_df = find_mixed_anchor_mode_aclus(any_dir_peaks_df=decoder_peak_diffs_df)
+        any_dir_peaks_mixed_fields_df, any_dir_peaks_field_anchor_summary_df = find_mixed_anchor_mode_aclus(any_dir_peaks_df=decoder_peak_diffs_df)
+        any_dir_peaks_mixed_fields_df
+        _outputs_dict.update({
+            'any_dir_peaks_mixed_fields_df': any_dir_peaks_mixed_fields_df,
+            'any_dir_peaks_field_anchor_summary_df': any_dir_peaks_field_anchor_summary_df,
+        })
+    except Exception as err:
+        print(f'WARNING: compute_run_peak_matching_remapping_all peak-matched remapping failed: {err}')
+
+
+    for _output_key, _output_val in _outputs_dict.items():
+        if isinstance(_output_val, pd.DataFrame):
+            _outputs_dict[_output_key] = _subfn_cast_aclu_col_to_int(_output_val)
+
+
+    # Graphics/Display/Figures ___________________________________________________________________________________________________________________________________________________________________________________________________________________________________________________________ #
+    ## INPUTS: track_templates, any_dir_pf_max_peak_df
+    if should_display:
+        try:
+            # NOTE: `plot_static_decoder_placefields_in_trial_by_trial_activity_window` seems to redo the entire peaks computation internally when `compute_peaks_from_static_pfs = True` is passed ______________________________________________________________________________________________ #
+            pg.setConfigOptions(useOpenGL=False)
+            a_TbyT_activity_win, static_dict, peaks_for_plot = plot_static_decoder_placefields_in_trial_by_trial_activity_window(
+                track_templates=track_templates,
+                # all_decoders_peak_prominence_df=deepcopy(all_decoders_peak_prominence_df),
+                compute_peaks_from_static_pfs = True, ## compute dynamically
+                # override_active_neuron_IDs=np.sort(any_dir_pf_max_peak_df['aclu'].unique()),
+                override_active_neuron_IDs=np.sort(_outputs_dict['decoder_peak_diffs_df']['aclu'].unique()).astype(int),
+            )
+            a_TbyT_activity_win.root_render_widget.useOpenGL(False)
+            _outputs_dict.update({'a_TbyT_activity_win': a_TbyT_activity_win, 'static_dict': static_dict, 'peaks_for_plot': peaks_for_plot})
+        except Exception as err:
+            print(f'WARNING: compute_run_peak_matching_remapping_all display failed: {err}')
+
+
+    return _outputs_dict
+
+
+
+# ==================================================================================================================================================================================================================================================================================== #
+
+# 2026-08-26 - Peak Matching for placefields similar to `.computing_trial_peak_promenences(...)`                                                                                                                                                                                       #
+# ==================================================================================================================================================================================================================================================================================== #
+@function_attributes(short_name=None, tags=['peak_matched', 'pf', 'remapping', 'peaks', 'long-short', 'AI'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-08-26 16:51', related_items=['PeakPromenence.computing_trial_peak_promenences'])
+def compute_peak_matched_long_short_pf_remapping(track_templates, max_peak_idx: Optional[int]=None, peak_prom_alpha: float = 0.9,
+                                max_match_n_xbins: Optional[int] = 10, translate_threshold_n_xbins: Optional[int] = 25,
+                                max_match_distance: Optional[float] = None, translate_threshold: Optional[float] = None,
+                                w_height: float = 0.0, w_prominence: float = 0.0):
+    """ for each aclu, tries to match the specific placefields/peaks between long/short using the same techniques written for the trial-by-trial placefields (wanting only to compare between decoder long/short). 
+            It then can be used to classify the anchor of each field independently to find aclus that demonstrate multi-anchor-origin remapping between long/short. 
+
+        ## for each 'aclu', for each 'aclu_field_peak_id', compute the difference between 'peak_center_x' between ['long_LR', 'short_LR'] and ['long_RL', 'short_RL']
+
+    Usage:
+        from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import compute_peak_matched_long_short_pf_remapping
+
+        decoder_peak_diffs_df, peak_diff_from_transitions_df, all_decoders_peak_prominence_df, all_decoders_peak_transitions_df = compute_peak_matched_long_short_pf_remapping(track_templates)
+        decoder_peak_diffs_df
+
+
+    History:
+        Derived from `PeakPromenence.computing_trial_peak_promenences` on 2026-08-26 for use with placefields instead of trials
+
+    """
+    from pyphoplacecellanalysis.External.peak_prominence2d import PeakPromenence
+
+    decoders_dict = track_templates.get_decoders_dict()
+    decoder_order = ['long_LR', 'long_RL', 'short_LR', 'short_RL']  # explicit
+    any_decoder_neuron_IDs = deepcopy(track_templates.any_decoder_neuron_IDs)
+    a_decoder_ref = decoders_dict[decoder_order[0]]
+    xbin_centers = deepcopy(a_decoder_ref.xbin_centers)
+    xstep = float(a_decoder_ref.pf.bin_info['xstep'])
+    n_xbins = len(xbin_centers)
+
+    # --- build (n_decoders, n_aclus, n_xbins) matrix ---
+    tuning_stack_list = []
+    for decoder_name in decoder_order:
+        a_decoder = decoders_dict[decoder_name]
+        row_list = []
+        for aclu in any_decoder_neuron_IDs:
+            tc = a_decoder.pf.tuning_curves_dict.get(aclu, np.full(n_xbins, np.nan))
+            row_list.append(tc)
+        tuning_stack_list.append(np.stack(row_list, axis=0))  # (n_aclus, n_xbins)
+
+    tuning_curves_trial_by_trial_like_matrix = np.stack(tuning_stack_list, axis=0)  # (4, n_aclus, n_xbins)
+    n_trials, n_aclus, n_xbins = tuning_curves_trial_by_trial_like_matrix.shape
+
+    peak_prominence_df, *_ = PeakPromenence.compute_1d_posterior_peak_promenences(
+        p_x_given_n_list=[np.squeeze(tuning_curves_trial_by_trial_like_matrix[:, neuron_IDX, :]).T for neuron_IDX in np.arange(n_aclus)],
+        alpha=peak_prom_alpha,
+        xbin_centers=xbin_centers,
+        neuron_IDs=deepcopy(any_decoder_neuron_IDs),
+    )
+    peak_prominence_df = peak_prominence_df.rename(columns={'time_bin_idx': 'rel_trial_idx'})
+    peak_prominence_df['decoder_name'] = peak_prominence_df['rel_trial_idx'].map(dict(enumerate(decoder_order)))
+
+    max_peak_idx = 2  # top 3 peaks per decoder
+    if max_peak_idx is not None and max_peak_idx >= 0:
+        peak_prominence_df = peak_prominence_df[peak_prominence_df['summit_idx'] <= max_peak_idx].copy()
+
+    if (max_match_distance is None) and (max_match_n_xbins is not None):
+        assert (xstep is not None)
+        max_match_distance = float(max_match_n_xbins) * xstep # 10 bins away to match
+
+    if (translate_threshold is None) and (translate_threshold_n_xbins is not None):
+        assert (xstep is not None)
+        translate_threshold = float(translate_threshold_n_xbins) * xstep # 25 bins away
+
+    def _subfn_track_long_short_pair(peak_df: pd.DataFrame, long_decoder: str, short_decoder: str) -> tuple[pd.DataFrame, pd.DataFrame]:
+        """Track peaks long -> short for one direction. aclu_field_peak_id is shared across long/short.
+
+        Captures: max_match_distance, translate_threshold, w_height, w_prominence
+        """
+        sub = peak_df[peak_df['decoder_name'].isin([long_decoder, short_decoder])].copy()
+        sub['rel_trial_idx'] = sub['decoder_name'].map({long_decoder: 0, short_decoder: 1})
+        # Drop decoder_name so track_peaks_across_trials groups only by aclu
+        sub_for_track = sub.drop(columns=['decoder_name'])
+        tracked_df, transitions_df = PeakPromenence.track_peaks_across_trials(
+            sub_for_track,
+            trial_order_col='rel_trial_idx',
+            max_match_distance=max_match_distance,
+            translate_threshold=translate_threshold,
+            w_height=w_height,            # try 0.1–0.3 if peaks swap summit_idx often
+            w_prominence=w_prominence,
+        )
+        tracked_df = tracked_df.merge(
+            sub[['aclu', 'rel_trial_idx', 'summit_idx', 'decoder_name']],
+            on=['aclu', 'rel_trial_idx', 'summit_idx'],
+            how='left',
+        )
+        transitions_df['direction_pair'] = f'{long_decoder}_to_{short_decoder}'
+        tracked_df['direction_pair'] = f'{long_decoder}_vs_{short_decoder}'
+        return tracked_df, transitions_df
+
+    tracked_lr_df, transitions_lr_df = _subfn_track_long_short_pair(peak_prominence_df, 'long_LR', 'short_LR')
+    tracked_rl_df, transitions_rl_df = _subfn_track_long_short_pair(peak_prominence_df, 'long_RL', 'short_RL')
+
+    all_decoders_peak_prominence_df = pd.concat([tracked_lr_df, tracked_rl_df], ignore_index=True)
+    all_decoders_peak_transitions_df = pd.concat([transitions_lr_df, transitions_rl_df], ignore_index=True)
+    peak_diff_from_transitions_df = all_decoders_peak_transitions_df.copy()
+    peak_diff_from_transitions_df['peak_diff'] = peak_diff_from_transitions_df['delta_peak_center_x']  # short - long
+    peak_diff_from_transitions_df = peak_diff_from_transitions_df[
+        ['aclu', 'aclu_field_peak_id', 'direction_pair', 'peak_center_x_prev', 'peak_center_x_next', 'peak_diff', 'event_type']
+    ]
+
+    ## OUTPUTS: all_decoders_peak_prominence_df, all_decoders_peak_transitions_df, peak_diff_from_transitions_df, decoder_peak_diffs_df
+    
+    def _subfn_peak_metrics_wide(tracked_df: pd.DataFrame, long_decoder: str, short_decoder: str, suffix: str) -> pd.DataFrame:
+        wide = tracked_df.pivot_table(
+            index=['aclu', 'aclu_field_peak_id'],
+            columns='decoder_name',
+            values='peak_center_x',
+            aggfunc='first',
+        ).reset_index()
+        wide[f'peak_diff{suffix}'] = wide[short_decoder] - wide[long_decoder]
+        return wide
+
+    lr_wide = _subfn_peak_metrics_wide(tracked_lr_df, 'long_LR', 'short_LR', '_LR')
+    rl_wide = _subfn_peak_metrics_wide(tracked_rl_df, 'long_RL', 'short_RL', '_RL')
+
+    # merge LR + RL diffs on (aclu, aclu_field_peak_id) — ids are independent per direction pair
+    decoder_peak_diffs_df = lr_wide[['aclu', 'aclu_field_peak_id', 'long_LR', 'short_LR', 'peak_diff_LR']].merge(
+        rl_wide[['aclu', 'aclu_field_peak_id', 'long_RL', 'short_RL', 'peak_diff_RL']],
+        on=['aclu', 'aclu_field_peak_id'],
+        how='outer',
+    )
+
+    return decoder_peak_diffs_df, peak_diff_from_transitions_df, all_decoders_peak_prominence_df, all_decoders_peak_transitions_df
+
+from pyphoplacecellanalysis.Analysis.reliability import TrialByTrialActivity
+from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions import TrackTemplates
+from pyphoplacecellanalysis.GUI.PyQtPlot.Widgets.ContainerBased.TrialByTrialActivityWindow import TrialByTrialActivityWindow
+
+@function_attributes(short_name=None, tags=['HACK', 'UNFINISHED', 'AI', 'pending', 'display', 'window', 'placefields'], input_requires=[], output_provides=[], uses=['TrialByTrialActivityWindow'], used_by=[], creation_date='2026-08-26 17:46', related_items=[])
+def plot_static_decoder_placefields_in_trial_by_trial_activity_window(
+    track_templates,
+    all_decoders_peak_prominence_df: Optional[pd.DataFrame] = None,
+    active_one_step_decoder=None,
+    override_active_neuron_IDs: Optional[np.ndarray] = None,
+    decoder_order: Optional[List[str]] = None,
+    tuning_curve_source: str = 'normalized_zscore',
+    compute_peaks_from_static_pfs: bool = True,
+    find_peaks_kwargs: Optional[Dict[str, Any]] = None,
+    max_n_peaks_per_decoder: Optional[int] = 3,
+    drop_below_threshold: float = 0.0000001,
+    defer_show: bool = False,
+    add_peak_markers: bool = True,
+    add_aclu_field_peak_id_labels: bool = True,
+    peak_prominence_table_columns: Optional[List[str]] = None,
+    frate_thresh_fallback: float = 0.01,
+    **plot_kwargs,
+) -> Tuple[TrialByTrialActivityWindow, Dict[str, TrialByTrialActivity], Optional[pd.DataFrame]]:
+    """ 
+    Kinda-works, lines and labels seem completely wrong
+
+    PROMPT: "How to visualize the placefields described above like I can for TrialByTrialActivity data via `TrialByTrialActivityWindow` (perhaps using a hack to format the data in the form needed to plot using `TrialByTrialActivityWindow` directly)?"
+
+
+    Usage:
+
+        from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import plot_static_decoder_placefields_in_trial_by_trial_activity_window
+
+        a_TbyT_activity_win, static_dict, peaks_for_plot = plot_static_decoder_placefields_in_trial_by_trial_activity_window(
+            track_templates=track_templates,
+            all_decoders_peak_prominence_df=deepcopy(all_decoders_peak_prominence_df),
+            override_active_neuron_IDs=np.sort(any_dir_peaks_df['aclu'].unique()),
+        )
+
+
+    """
+
+    def _subfn_ensure_ratemap_includes_neuron_ids(active_one_step_decoder, required_neuron_ids: np.ndarray, frate_thresh_fallback: float = 0.01) -> np.ndarray:
+        """Recompute pf with low frate_thresh if needed (same trick as _display_trial_to_trial_reliability)."""
+        required_neuron_ids = np.asarray(required_neuron_ids)
+        if len(required_neuron_ids) == 0:
+            return required_neuron_ids
+        ratemap_neuron_ids = np.asarray(active_one_step_decoder.ratemap.neuron_ids)
+        if np.all(np.isin(required_neuron_ids, ratemap_neuron_ids)):
+            return required_neuron_ids
+        if hasattr(active_one_step_decoder, 'config') and hasattr(active_one_step_decoder.config, 'frate_thresh'):
+            _bak_frate_thresh = deepcopy(active_one_step_decoder.config.frate_thresh)
+            active_one_step_decoder.config.frate_thresh = frate_thresh_fallback
+            active_one_step_decoder.compute()
+            active_one_step_decoder.config.frate_thresh = _bak_frate_thresh
+            ratemap_neuron_ids = np.asarray(active_one_step_decoder.ratemap.neuron_ids)
+        included_neuron_ids = required_neuron_ids[np.isin(required_neuron_ids, ratemap_neuron_ids)]
+        dropped_neuron_ids = required_neuron_ids[~np.isin(required_neuron_ids, ratemap_neuron_ids)]
+        if len(dropped_neuron_ids) > 0:
+            print(
+                f"WARNING: dropping {len(dropped_neuron_ids)} aclus not present in active_one_step_decoder.ratemap "
+                f"even after recompute: {np.sort(dropped_neuron_ids)[:20]}{'...' if len(dropped_neuron_ids) > 20 else ''}"
+            )
+        return included_neuron_ids
+
+
+    def _subfn_resolve_active_one_step_decoder_for_tbyt_display(track_templates, override_active_neuron_IDs: Optional[np.ndarray], active_one_step_decoder=None):
+        """Pick a decoder whose ratemap covers the requested aclus; prefer user/global pf1D if passed."""
+        decoders_dict = track_templates.get_decoders_dict()
+        if active_one_step_decoder is not None:
+            return deepcopy(active_one_step_decoder)
+        req = np.asarray(override_active_neuron_IDs) if override_active_neuron_IDs is not None else np.asarray(track_templates.any_decoder_neuron_IDs)
+        best_decoder_name = max(
+            decoders_dict.keys(),
+            key=lambda decoder_name: int(np.sum(np.isin(req, decoders_dict[decoder_name].ratemap.neuron_ids))),
+        )
+        print(f"Auto-selected active_one_step_decoder={best_decoder_name!r} for title/xbin lookup.")
+        return deepcopy(decoders_dict[best_decoder_name])
+
+
+    # ==================================================================================================================================================================================================================================================================================== #
+    # BEGIN FUNCTION BODY                                                                                                                                                                                                                                                                  #
+    # ==================================================================================================================================================================================================================================================================================== #
+
+    decoders_dict = track_templates.get_decoders_dict()
+    if decoder_order is None:
+        decoder_order = list(TrackTemplates.get_decoder_names())
+    decoder_order = [str(k) for k in decoder_order]
+
+    any_decoder_neuron_IDs = np.array(track_templates.any_decoder_neuron_IDs)
+    if override_active_neuron_IDs is None:
+        override_active_neuron_IDs = deepcopy(any_decoder_neuron_IDs)
+    override_active_neuron_IDs = np.asarray(override_active_neuron_IDs, dtype=int)
+
+    active_one_step_decoder = _subfn_resolve_active_one_step_decoder_for_tbyt_display(
+        track_templates=track_templates,
+        override_active_neuron_IDs=override_active_neuron_IDs,
+        active_one_step_decoder=active_one_step_decoder,
+    )
+    override_active_neuron_IDs = _subfn_ensure_ratemap_includes_neuron_ids(
+        active_one_step_decoder=active_one_step_decoder,
+        required_neuron_ids=override_active_neuron_IDs,
+        frate_thresh_fallback=frate_thresh_fallback,
+    )
+    assert len(override_active_neuron_IDs) > 0, "No requested aclus remain after filtering to active_one_step_decoder.ratemap.neuron_ids"
+    assert float(np.nansum(active_one_step_decoder.ratemap.occupancy)) > 0.0, (
+        "active_one_step_decoder.ratemap.occupancy is zero — pass a computed pf decoder."
+    )
+
+    n_aclus = len(override_active_neuron_IDs)
+    n_epochs = len(decoder_order)
+    n_xbins = len(active_one_step_decoder.xbin) - 1
+    aclu_to_matrix_IDX_map = dict(zip(override_active_neuron_IDs, np.arange(n_aclus)))
+
+    def _zscore_1d(tc: np.ndarray) -> np.ndarray:
+        tc = np.asarray(tc, dtype=float)
+        std = np.nanstd(tc)
+        if std <= 0:
+            return tc - np.nanmean(tc)
+        return (tc - np.nanmean(tc)) / std
+
+    def _get_decoder_tuning_curve(a_decoder, aclu) -> Optional[np.ndarray]:
+        if tuning_curve_source in ('normalized_zscore', 'normalized'):
+            tc = a_decoder.pf.normalized_tuning_curves_dict.get(aclu, None)
+            if tc is None:
+                neuron_ids = np.asarray(a_decoder.pf.ratemap.neuron_ids)
+                if aclu in neuron_ids:
+                    tc = a_decoder.pf.ratemap.normalized_tuning_curves[np.where(neuron_ids == aclu)[0][0], :]
+        elif tuning_curve_source == 'tuning_curves_zscore':
+            tc = a_decoder.pf.tuning_curves_dict.get(aclu, None)
+            if tc is None:
+                neuron_ids = np.asarray(a_decoder.pf.ratemap.neuron_ids)
+                if aclu in neuron_ids:
+                    tc = a_decoder.pf.ratemap.tuning_curves[np.where(neuron_ids == aclu)[0][0], :]
+        else:
+            raise ValueError(f"Unknown tuning_curve_source: {tuning_curve_source!r}")
+        if tc is None:
+            return None
+        tc = np.asarray(tc, dtype=float)
+        if tuning_curve_source.endswith('_zscore'):
+            return _zscore_1d(tc)
+        return tc
+
+    full_z_matrix = np.full((n_epochs, n_aclus, n_xbins), np.nan)
+    for row_idx, decoder_name in enumerate(decoder_order):
+        a_decoder = decoders_dict[decoder_name]
+        for aclu_i, aclu in enumerate(override_active_neuron_IDs):
+            tc = _get_decoder_tuning_curve(a_decoder, aclu)
+            if tc is None:
+                continue
+            if len(tc) != n_xbins:
+                raise ValueError(
+                    f"Decoder {decoder_name!r} aclu {aclu}: tuning curve length {len(tc)} != n_xbins {n_xbins}."
+                )
+            full_z_matrix[row_idx, aclu_i, :] = tc
+    ## END for row_idx, decoder_name in enumerate(decoder_order)...
+
+    fake_epochs_df = pd.DataFrame({
+        'start': np.arange(n_epochs, dtype=float),
+        'stop': np.arange(n_epochs, dtype=float) + 1.0,
+        'label': decoder_order,
+        'decoder_name': decoder_order,
+    })
+
+    static_directional_active_lap_pf_results_dicts: Dict[str, TrialByTrialActivity] = {}
+    for decoder_name in decoder_order:
+        row_idx = decoder_order.index(decoder_name)
+        z_matrix = np.full((n_epochs, n_aclus, n_xbins), np.nan)
+        z_matrix[row_idx, :, :] = full_z_matrix[row_idx, :, :]
+        C = np.full((n_aclus, n_epochs, n_epochs), np.nan)
+        static_directional_active_lap_pf_results_dicts[decoder_name] = TrialByTrialActivity(
+            active_epochs_df=deepcopy(fake_epochs_df),
+            C_trial_by_trial_correlation_matrix=C,
+            z_scored_tuning_map_matrix=z_matrix,
+            aclu_to_matrix_IDX_map=deepcopy(aclu_to_matrix_IDX_map),
+            neuron_ids=deepcopy(override_active_neuron_IDs),
+        )
+    ## END for decoder_name in decoder_order...
+
+    def _subfn_compute_static_decoder_peaks_df() -> pd.DataFrame:
+        """ CAPTURES: find_peaks_kwargs, track_templates, decoder_order, max_n_peaks_per_decoder
+        """
+        _find_peaks_kwargs = {'height': 0.2, 'width': 2} | (find_peaks_kwargs or {})
+        _, _, decoder_peaks_results_df_dict = track_templates.get_decoders_tuning_curve_modes(
+            peak_mode='peaks', **_find_peaks_kwargs,
+        )
+        peak_rows: List[pd.DataFrame] = []
+        for decoder_name in decoder_order:
+            a_peaks_df = decoder_peaks_results_df_dict.get(decoder_name, None)
+            if a_peaks_df is None or len(a_peaks_df) == 0:
+                continue
+            a_df = a_peaks_df.copy()
+            if max_n_peaks_per_decoder is not None:
+                a_df = a_df[a_df['subpeak_idx'] < max_n_peaks_per_decoder]
+            a_df['decoder_name'] = decoder_name
+            peak_rows.append(a_df)
+        ## END for decoder_name in decoder_order...
+        return pd.concat(peak_rows, axis='index', ignore_index=True) if len(peak_rows) > 0 else pd.DataFrame()
+
+
+    def _subfn_format_static_decoder_peaks_df_for_tbyt_window(peaks_df: pd.DataFrame) -> pd.DataFrame:
+        """ CAPTURES: decoder_order, override_active_neuron_IDs
+
+        Always remaps trial_idx/trial_row_idx from decoder_name (never keep stale values).
+        trial_row_idx is the static-layout display y (0-based decoder index, no lap *2) so
+        TrialByTrialActivityWindow skips its (trial_idx-1)*2 transform.
+        """
+        peaks_df = deepcopy(peaks_df)
+        assert 'decoder_name' in peaks_df.columns, "peaks_df must include 'decoder_name' (do not invent from remapped rel_trial_idx)"
+        decoder_to_trial_idx = {name: i + 1 for i, name in enumerate(decoder_order)}
+        decoder_to_trial_row_idx = {name: i for i, name in enumerate(decoder_order)}
+
+        peaks_df['decoder_name'] = peaks_df['decoder_name'].astype(str)
+        peaks_df['trial_idx'] = peaks_df['decoder_name'].map(decoder_to_trial_idx)
+        peaks_df['trial_row_idx'] = peaks_df['decoder_name'].map(decoder_to_trial_row_idx)
+
+        if 'summit_idx' not in peaks_df.columns and 'subpeak_idx' in peaks_df.columns:
+            peaks_df['summit_idx'] = peaks_df['subpeak_idx']
+        if 'peak_center_x' not in peaks_df.columns:
+            for alt_col in ('pos', 'peak_position', 'peak_x'):
+                if alt_col in peaks_df.columns:
+                    peaks_df['peak_center_x'] = peaks_df[alt_col]
+                    break
+        if 'peak_height' not in peaks_df.columns and 'peak_heights' in peaks_df.columns:
+            peaks_df['peak_height'] = peaks_df['peak_heights']
+        if 'peak_prominence' not in peaks_df.columns and 'prominences' in peaks_df.columns:
+            peaks_df['peak_prominence'] = peaks_df['prominences']
+        if 'aclu_field_peak_id' not in peaks_df.columns:
+            peaks_df['aclu_field_peak_id'] = peaks_df['summit_idx'] if 'summit_idx' in peaks_df.columns else 0
+
+        peaks_df = peaks_df[np.isin(peaks_df['aclu'].astype(int), override_active_neuron_IDs)].copy()
+        peaks_df['aclu'] = peaks_df['aclu'].astype(int)
+        peaks_df['trial_idx'] = peaks_df['trial_idx'].astype(int)
+        peaks_df['trial_row_idx'] = peaks_df['trial_row_idx'].astype(int)
+        return peaks_df
+
+
+    peaks_for_plot: Optional[pd.DataFrame] = None
+    if all_decoders_peak_prominence_df is not None:
+        peaks_for_plot = _subfn_format_static_decoder_peaks_df_for_tbyt_window(all_decoders_peak_prominence_df)
+    elif compute_peaks_from_static_pfs:
+        peaks_for_plot = _subfn_format_static_decoder_peaks_df_for_tbyt_window(_subfn_compute_static_decoder_peaks_df())
+
+    a_TbyT_activity_win: TrialByTrialActivityWindow = TrialByTrialActivityWindow.plot_trial_to_trial_reliability_all_decoders_image_stack(
+        directional_active_lap_pf_results_dicts=static_directional_active_lap_pf_results_dicts,
+        active_one_step_decoder=active_one_step_decoder,
+        drop_below_threshold=drop_below_threshold,
+        override_active_neuron_IDs=override_active_neuron_IDs,
+        defer_show=defer_show,
+        **plot_kwargs,
+    )
+
+    if peaks_for_plot is not None and len(peaks_for_plot) > 0:
+        if peak_prominence_table_columns is None:
+            peak_prominence_table_columns = [
+                'trial_idx', 'trial_row_idx', 'decoder_name', 'summit_idx',
+                'peak_prominence', 'peak_height', 'peak_center_x', 'aclu_field_peak_id',
+            ]
+        included_columns_list = [c for c in peak_prominence_table_columns if c in peaks_for_plot.columns]
+        a_TbyT_activity_win.set_all_decoders_peak_prominence_df(peaks_for_plot, included_columns_list=included_columns_list)
+        if add_peak_markers:
+            marker_cols = ['aclu', 'trial_idx', 'trial_row_idx', 'peak_center_x']
+            if 'summit_idx' in peaks_for_plot.columns:
+                marker_cols.append('summit_idx')
+            a_TbyT_activity_win.add_peak_center_vertical_markers(peaks_for_plot[marker_cols])
+        if add_aclu_field_peak_id_labels and ('aclu_field_peak_id' in peaks_for_plot.columns):
+            label_cols = ['aclu', 'trial_idx', 'trial_row_idx', 'peak_center_x', 'aclu_field_peak_id']
+            # Static layout has ~1 y-unit per decoder row; default label_y_offset=0.75 (for tall lap stacks) shifts labels into adjacent bands.
+            a_TbyT_activity_win.add_aclu_field_peak_id_debug_labels(peaks_for_plot[label_cols], label_y_offset=0.05)
+
+    return a_TbyT_activity_win, static_directional_active_lap_pf_results_dicts, peaks_for_plot
+
+
+
+## Options
+anchor_mode_options = ['left', 'right', 'mid', 'non_linear']
+
+## INPUTS: LR_peaks_df
+# LR_peaks_df['anchor_mode'] = 'mid' ## default to midpoint
+# LR_peaks_df.loc[(LR_peaks_df['peak_diff'] > n_linear_remapping_value), 'anchor_mode'] = 'non_linear'
+# LR_peaks_df
+
+
+@function_attributes(short_name=None, tags=['anchor', 'origin', 'multi-anchor-origin'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-08-27 03:16', related_items=['find_mixed_anchor_mode_aclus'])
+def compute_anchor_mode_cols(any_dir_peaks_df: pd.DataFrame, 
+    fixed_w_i: Optional[float] = None,
+    min_expected_x_translation_magnitude: Optional[float]=None, max_expected_x_translation_magnitude: Optional[float]=None, expected_x_translation_magnitude: float = 35, debug_print: bool=False) -> pd.DataFrame:
+
+    """ anchor mode for each computed peak for both directions
+
+
+    Adds Columns:
+        ['anchor_mode_LR', 'anchor_mode_RL']
+
+
+    Usage:
+        from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import compute_anchor_mode_cols, anchor_mode_options, find_mixed_anchor_mode_aclus
+
+        expected_x_translation_magnitude: float = 35
+        ## INPUTS: any_dir_peaks_df, expected_x_translation_magnitude
+        # non-aclu-specific w_i widths: ______________________________________________________________________________________________________________________________________________________________________________________________________________________________________________________ #
+        w_i: float = 10
+        min_expected_x_translation_magnitude: float = (expected_x_translation_magnitude - w_i) ## minimum abs change in delta_x to be considered a translation (otherwise considered 'mid')
+        max_expected_x_translation_magnitude: float = (expected_x_translation_magnitude + w_i) ## maximum abs change in delta_x, another above is considered 'non_linear'
+        any_dir_peaks_df = compute_single_dir_anchor_mode_col(any_dir_peaks_df=any_dir_peaks_df, min_expected_x_translation_magnitude=min_expected_x_translation_magnitude, max_expected_x_translation_magnitude=max_expected_x_translation_magnitude, expected_x_translation_magnitude=expected_x_translation_magnitude, suffix='_LR')
+        any_dir_peaks_df = compute_single_dir_anchor_mode_col(any_dir_peaks_df=any_dir_peaks_df, min_expected_x_translation_magnitude=min_expected_x_translation_magnitude, max_expected_x_translation_magnitude=max_expected_x_translation_magnitude, expected_x_translation_magnitude=expected_x_translation_magnitude, suffix='_RL')
+
+
+        # # aclu-specific field widths w_i _____________________________________________________________________________________________________________________________________________________________________________________________________________________________________________________ #
+        ## 2026-08-26 13:56: - [X] Make w_i reflect each aclu's specific `pf_half_width`.
+        # any_dir_peaks_df = compute_single_dir_anchor_mode_col(any_dir_peaks_df=any_dir_peaks_df, expected_x_translation_magnitude=expected_x_translation_magnitude, suffix='_LR')
+        # any_dir_peaks_df = compute_single_dir_anchor_mode_col(any_dir_peaks_df=any_dir_peaks_df, expected_x_translation_magnitude=expected_x_translation_magnitude, suffix='_RL')
+
+        ## OUTPUTS: any_dir_peaks_df
+
+
+        ## determine where multi-anchor-origin remapping occurs for separate fields in the same aclu:
+        any_dir_peaks_field_anchor_summary_df = (
+            any_dir_peaks_df
+            .groupby(['aclu', 'aclu_field_peak_id'], as_index=False)
+            .agg(
+                peak_diff_LR=('peak_diff_LR', 'first'),
+                peak_diff_RL=('peak_diff_RL', 'first'),
+                anchor_mode_LR=('anchor_mode_LR', 'first'),
+                anchor_mode_RL=('anchor_mode_RL', 'first'),
+            )
+        )
+
+        # aclus where not all fields share the same LR anchor mode
+        mixed_lr_aclus = (
+            any_dir_peaks_field_anchor_summary_df
+            .groupby('aclu')['anchor_mode_LR']
+            .nunique()
+            .loc[lambda s: s > 1]
+            .index
+        )
+
+        any_dir_peaks_mixed_lr_fields_df = any_dir_peaks_field_anchor_summary_df[
+            any_dir_peaks_field_anchor_summary_df['aclu'].isin(mixed_lr_aclus)
+        ].sort_values(['aclu', 'aclu_field_peak_id'], inplace=False)
+
+        any_dir_peaks_mixed_lr_fields_df
+
+    """
+    def _subfn_compute_single_dir_anchor_mode_col(any_dir_peaks_df: pd.DataFrame, min_expected_x_translation_magnitude: Optional[float]=None, max_expected_x_translation_magnitude: Optional[float]=None, expected_x_translation_magnitude: float = 35, suffix: str = '', debug_print: bool=False):
+        """ compute for a single direction 
+
+        History: previously named `compute_single_dir_anchor_mode_col` and top-level
+
+        Usage:
+            from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import anchor_mode_options, find_mixed_anchor_mode_aclus
+
+            expected_x_translation_magnitude: float = 35
+            ## INPUTS: any_dir_peaks_df, expected_x_translation_magnitude
+            # non-aclu-specific w_i widths: ______________________________________________________________________________________________________________________________________________________________________________________________________________________________________________________ #
+            w_i: float = 10
+            min_expected_x_translation_magnitude: float = (expected_x_translation_magnitude - w_i) ## minimum abs change in delta_x to be considered a translation (otherwise considered 'mid')
+            max_expected_x_translation_magnitude: float = (expected_x_translation_magnitude + w_i) ## maximum abs change in delta_x, another above is considered 'non_linear'
+            any_dir_peaks_df = compute_single_dir_anchor_mode_col(any_dir_peaks_df=any_dir_peaks_df, min_expected_x_translation_magnitude=min_expected_x_translation_magnitude, max_expected_x_translation_magnitude=max_expected_x_translation_magnitude, expected_x_translation_magnitude=expected_x_translation_magnitude, suffix='_LR')
+            any_dir_peaks_df = compute_single_dir_anchor_mode_col(any_dir_peaks_df=any_dir_peaks_df, min_expected_x_translation_magnitude=min_expected_x_translation_magnitude, max_expected_x_translation_magnitude=max_expected_x_translation_magnitude, expected_x_translation_magnitude=expected_x_translation_magnitude, suffix='_RL')
+
+
+            # # aclu-specific field widths w_i _____________________________________________________________________________________________________________________________________________________________________________________________________________________________________________________ #
+            ## 2026-08-26 13:56: - [X] Make w_i reflect each aclu's specific `pf_half_width`.
+            # any_dir_peaks_df = compute_single_dir_anchor_mode_col(any_dir_peaks_df=any_dir_peaks_df, expected_x_translation_magnitude=expected_x_translation_magnitude, suffix='_LR')
+            # any_dir_peaks_df = compute_single_dir_anchor_mode_col(any_dir_peaks_df=any_dir_peaks_df, expected_x_translation_magnitude=expected_x_translation_magnitude, suffix='_RL')
+
+            ## OUTPUTS: any_dir_peaks_df
+
+
+            ## determine where multi-anchor-origin remapping occurs for separate fields in the same aclu:
+            any_dir_peaks_field_anchor_summary_df = (
+                any_dir_peaks_df
+                .groupby(['aclu', 'aclu_field_peak_id'], as_index=False)
+                .agg(
+                    peak_diff_LR=('peak_diff_LR', 'first'),
+                    peak_diff_RL=('peak_diff_RL', 'first'),
+                    anchor_mode_LR=('anchor_mode_LR', 'first'),
+                    anchor_mode_RL=('anchor_mode_RL', 'first'),
+                )
+            )
+
+            # aclus where not all fields share the same LR anchor mode
+            mixed_lr_aclus = (
+                any_dir_peaks_field_anchor_summary_df
+                .groupby('aclu')['anchor_mode_LR']
+                .nunique()
+                .loc[lambda s: s > 1]
+                .index
+            )
+
+            any_dir_peaks_mixed_lr_fields_df = any_dir_peaks_field_anchor_summary_df[
+                any_dir_peaks_field_anchor_summary_df['aclu'].isin(mixed_lr_aclus)
+            ].sort_values(['aclu', 'aclu_field_peak_id'], inplace=False)
+
+            any_dir_peaks_mixed_lr_fields_df
+
+        """
+
+        if (min_expected_x_translation_magnitude is None) or (max_expected_x_translation_magnitude is None):
+            ## try to use column
+            half_width_w_i_col_name: str = f'long{suffix}_pf_half_width'
+
+            if (half_width_w_i_col_name in any_dir_peaks_df.columns):
+                ## override w_i, min_expected_x_translation_magnitude, max_expected_x_translation_magnitude
+                # print(f'WARNING: overriding w_i, min_expected_x_translation_magnitude, max_expected_x_translation_magnitude due to presnece of half_width_w_i_col_name: {half_width_w_i_col_name}.')
+                w_i = any_dir_peaks_df[half_width_w_i_col_name].to_numpy()
+                if min_expected_x_translation_magnitude is None:
+                    min_expected_x_translation_magnitude = (expected_x_translation_magnitude - w_i) ## minimum abs change in delta_x to be considered a translation (otherwise considered 'mid')
+                if max_expected_x_translation_magnitude is None:
+                    max_expected_x_translation_magnitude = (expected_x_translation_magnitude + w_i) ## maximum abs change in delta_x, another above is considered 'non_linear'
+
+                if debug_print:
+                    print(f'min_expected_x_translation_magnitude: {min_expected_x_translation_magnitude}, max_expected_x_translation_magnitude: {max_expected_x_translation_magnitude}')
+                    ## add columns for debugging:
+                    any_dir_peaks_df['min_expected_x_translation_magnitude'] = min_expected_x_translation_magnitude
+                    any_dir_peaks_df['max_expected_x_translation_magnitude'] = max_expected_x_translation_magnitude
+
+            else:
+                print(f'WARNING: half_width_w_i_col_name: {half_width_w_i_col_name} not found.')
+
+
+        assert min_expected_x_translation_magnitude is not None
+        assert max_expected_x_translation_magnitude is not None
+
+
+        any_dir_peaks_df[f'anchor_mode{suffix}'] = 'mid' ## default to midpoint-anchored mode
+        any_dir_peaks_df.loc[(np.abs(any_dir_peaks_df[f'peak_diff{suffix}'].to_numpy()) > max_expected_x_translation_magnitude), f'anchor_mode{suffix}'] = 'non_linear' ## delta translation greater than expected
+
+        any_dir_peaks_df.loc[np.logical_and(np.logical_and((any_dir_peaks_df[f'peak_diff{suffix}'].to_numpy() > 0.0),
+            (np.abs(any_dir_peaks_df[f'peak_diff{suffix}'].to_numpy()) <= max_expected_x_translation_magnitude)),
+            (np.abs(any_dir_peaks_df[f'peak_diff{suffix}'].to_numpy()) >= min_expected_x_translation_magnitude)), f'anchor_mode{suffix}'] = 'left'
+
+        ## -53.6 should be non_linear, but is being assigned mid
+        any_dir_peaks_df.loc[np.logical_and(np.logical_and((any_dir_peaks_df[f'peak_diff{suffix}'].to_numpy() < 0.0),
+            (np.abs(any_dir_peaks_df[f'peak_diff{suffix}'].to_numpy()) <= max_expected_x_translation_magnitude)),
+            (np.abs(any_dir_peaks_df[f'peak_diff{suffix}'].to_numpy()) >= min_expected_x_translation_magnitude)), f'anchor_mode{suffix}'] = 'right'
+
+        any_dir_peaks_df.loc[any_dir_peaks_df[f'peak_diff{suffix}'].isna(), f'anchor_mode{suffix}'] = pd.NA ## delta translation greater than expected
+
+        return any_dir_peaks_df
+
+
+    # ==================================================================================================================================================================================================================================================================================== #
+    # BEGIN FUNCTION BODY                                                                                                                                                                                                                                                                  #
+    # ==================================================================================================================================================================================================================================================================================== #
+
+    ## INPUTS: any_dir_peaks_df, expected_x_translation_magnitude
+    # non-aclu-specific w_i widths: ______________________________________________________________________________________________________________________________________________________________________________________________________________________________________________________ #
+    # w_i: float = 10
+    if fixed_w_i is not None:
+        min_expected_x_translation_magnitude: float = (expected_x_translation_magnitude - fixed_w_i) ## minimum abs change in delta_x to be considered a translation (otherwise considered 'mid')
+        max_expected_x_translation_magnitude: float = (expected_x_translation_magnitude + fixed_w_i) ## maximum abs change in delta_x, another above is considered 'non_linear'
+        any_dir_peaks_df = _subfn_compute_single_dir_anchor_mode_col(any_dir_peaks_df=any_dir_peaks_df, min_expected_x_translation_magnitude=min_expected_x_translation_magnitude, max_expected_x_translation_magnitude=max_expected_x_translation_magnitude, expected_x_translation_magnitude=expected_x_translation_magnitude, suffix='_LR', debug_print=debug_print)
+        any_dir_peaks_df = _subfn_compute_single_dir_anchor_mode_col(any_dir_peaks_df=any_dir_peaks_df, min_expected_x_translation_magnitude=min_expected_x_translation_magnitude, max_expected_x_translation_magnitude=max_expected_x_translation_magnitude, expected_x_translation_magnitude=expected_x_translation_magnitude, suffix='_RL', debug_print=debug_print)
+
+    else:
+        # aclu-specific field widths w_i _____________________________________________________________________________________________________________________________________________________________________________________________________________________________________________________ #
+        # 2026-08-26 13:56: - [X] Make w_i reflect each aclu's specific `pf_half_width`.
+        any_dir_peaks_df = _subfn_compute_single_dir_anchor_mode_col(any_dir_peaks_df=any_dir_peaks_df, expected_x_translation_magnitude=expected_x_translation_magnitude, suffix='_LR', debug_print=debug_print)
+        any_dir_peaks_df = _subfn_compute_single_dir_anchor_mode_col(any_dir_peaks_df=any_dir_peaks_df, expected_x_translation_magnitude=expected_x_translation_magnitude, suffix='_RL', debug_print=debug_print)
+
+    ## OUTPUTS: any_dir_peaks_df
+    return any_dir_peaks_df
+
+
+
+@function_attributes(short_name=None, tags=['multi-anchor-origin', 'anchor', 'origin', 'helper', 'mixed', 'pf', '1D', 'KDIBA'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-08-26 18:07', related_items=['compute_single_dir_anchor_mode_col'])
+def find_mixed_anchor_mode_aclus(any_dir_peaks_df: pd.DataFrame):
+    """ aclus where not all fields share the same anchor mode (indicitive of multi-anchor-origins for the fields for that aclu)
+
+    Usage:
+
+        from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import compute_single_dir_anchor_mode_col, anchor_mode_options, find_mixed_anchor_mode_aclus
+
+        any_dir_peaks_df = deepcopy(decoder_peak_diffs_df)
+
+        expected_x_translation_magnitude: float = 35
+        ## INPUTS: any_dir_peaks_df, expected_x_translation_magnitude
+        # non-aclu-specific w_i widths: ______________________________________________________________________________________________________________________________________________________________________________________________________________________________________________________ #
+        w_i: float = 10
+        min_expected_x_translation_magnitude: float = (expected_x_translation_magnitude - w_i) ## minimum abs change in delta_x to be considered a translation (otherwise considered 'mid')
+        max_expected_x_translation_magnitude: float = (expected_x_translation_magnitude + w_i) ## maximum abs change in delta_x, another above is considered 'non_linear'
+        any_dir_peaks_df = compute_single_dir_anchor_mode_col(any_dir_peaks_df=any_dir_peaks_df, min_expected_x_translation_magnitude=min_expected_x_translation_magnitude, max_expected_x_translation_magnitude=max_expected_x_translation_magnitude, expected_x_translation_magnitude=expected_x_translation_magnitude, suffix='_LR')
+        any_dir_peaks_df = compute_single_dir_anchor_mode_col(any_dir_peaks_df=any_dir_peaks_df, min_expected_x_translation_magnitude=min_expected_x_translation_magnitude, max_expected_x_translation_magnitude=max_expected_x_translation_magnitude, expected_x_translation_magnitude=expected_x_translation_magnitude, suffix='_RL')
+
+
+        # # aclu-specific field widths w_i _____________________________________________________________________________________________________________________________________________________________________________________________________________________________________________________ #
+        ## 2026-08-26 13:56: - [X] Make w_i reflect each aclu's specific `pf_half_width`.
+        # any_dir_peaks_df = compute_single_dir_anchor_mode_col(any_dir_peaks_df=any_dir_peaks_df, expected_x_translation_magnitude=expected_x_translation_magnitude, suffix='_LR')
+        # any_dir_peaks_df = compute_single_dir_anchor_mode_col(any_dir_peaks_df=any_dir_peaks_df, expected_x_translation_magnitude=expected_x_translation_magnitude, suffix='_RL')
+
+        any_dir_peaks_mixed_fields_df, any_dir_peaks_field_anchor_summary_df = find_mixed_anchor_mode_aclus(any_dir_peaks_df=any_dir_peaks_df)
+        any_dir_peaks_mixed_fields_df
+    """
+
+    def _subfn_find_mixed_anchor_mode_aclus_single_dir(any_dir_peaks_field_anchor_summary_df: pd.DataFrame, suffix: str = '_LR'):
+        """ aclus where not all fields share the same LR anchor mode """
+        mixed_aclus = any_dir_peaks_field_anchor_summary_df.groupby('aclu')[f'anchor_mode{suffix}'].nunique().loc[lambda s: s > 1].index
+        any_dir_peaks_mixed_fields_df = any_dir_peaks_field_anchor_summary_df[any_dir_peaks_field_anchor_summary_df['aclu'].isin(mixed_aclus)].sort_values(['aclu', 'aclu_field_peak_id'], inplace=False)
+        return any_dir_peaks_mixed_fields_df, mixed_aclus
+
+    # ==================================================================================================================================================================================================================================================================================== #
+    # BEGIN FUNCTION BODY                                                                                                                                                                                                                                                                  #
+    # ==================================================================================================================================================================================================================================================================================== #
+    any_dir_peaks_field_anchor_summary_df = (
+        any_dir_peaks_df
+        .groupby(['aclu', 'aclu_field_peak_id'], as_index=False)
+        .agg(
+            peak_diff_LR=('peak_diff_LR', 'first'),
+            peak_diff_RL=('peak_diff_RL', 'first'),
+            anchor_mode_LR=('anchor_mode_LR', 'first'),
+            anchor_mode_RL=('anchor_mode_RL', 'first'),
+        )
+    )
+    any_dir_peaks_field_anchor_summary_df
+
+    peaks_mixed_LR_fields_df, mixed_LR_aclus = _subfn_find_mixed_anchor_mode_aclus_single_dir(any_dir_peaks_field_anchor_summary_df=any_dir_peaks_field_anchor_summary_df, suffix='_LR')
+    peaks_mixed_RL_fields_df, mixed_RL_aclus = _subfn_find_mixed_anchor_mode_aclus_single_dir(any_dir_peaks_field_anchor_summary_df=any_dir_peaks_field_anchor_summary_df, suffix='_RL')
+    mixed_any_aclus = np.unique([*mixed_LR_aclus, *mixed_RL_aclus])
+    any_dir_peaks_mixed_fields_df: pd.DataFrame = any_dir_peaks_field_anchor_summary_df[any_dir_peaks_field_anchor_summary_df['aclu'].isin(mixed_any_aclus)].sort_values(['aclu', 'aclu_field_peak_id'], inplace=False)
+
+    ##OUTPUTS: any_dir_peaks_mixed_fields_df, (peaks_mixed_LR_fields_df, peaks_mixed_RL_fields_df), any_dir_peaks_field_anchor_summary_df
+    # return any_dir_peaks_mixed_fields_df, (peaks_mixed_LR_fields_df, peaks_mixed_RL_fields_df), any_dir_peaks_field_anchor_summary_df
+
+    return any_dir_peaks_mixed_fields_df, any_dir_peaks_field_anchor_summary_df
+
+
+# ==================================================================================================================== #
+# 2026-07-09 - Placefield Decoding when Disjoint Exploration                                                           #
+# ==================================================================================================================== #
+
+class DisjointPlacefieldsExploration:
+    """ 2026-07-09 - Determine what happens with the Bayesian Decoder when only two disjoint cells fire
+
+    Usage:
+
+        from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import DisjointPlacefieldsExploration
+
+        # --- pick maze context (decoder is per filtered session) ---
+        maze_name = 'maze'  # or 'maze2', etc.
+        computed_data = curr_active_pipeline.computation_results[maze_name].computed_data
+        decoder: BayesianPlacemapPositionDecoder = computed_data['pf2D_Decoder']
+        # pf: PfND = deepcopy(decoder.pf)
+        # ratemap: Ratemap = deepcopy(decoder.ratemap)
+        ratemap: Ratemap = decoder.ratemap
+
+        pairs = DisjointPlacefieldsExploration.compute_unit_pair_least_overlapping(ratemap=ratemap)
+        pairs
+        good_pairs_co_firing_bins_dict, good_pairs_co_firing_posteriors_dict, good_pairs_co_firing_marginals_dict, graphics_outputs_dict = DisjointPlacefieldsExploration.compute_and_plot_for_disjoint_cell_pairs(decoder=decoder, pairs=pairs)
+
+
+    """
+    @function_attributes(short_name=None, tags=['overlap', 'similarity'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-07-09 07:02', related_items=[])
+    @classmethod
+    def compute_unit_pair_least_overlapping(cls, ratemap: Ratemap):
+        """ 
+            from copy import deepcopy
+            from neuropy.core.epoch import ensure_dataframe
+            from pyphoplacecellanalysis.Analysis.Decoder.rtc_clusterless_decoder import ClusterlessRTCPositionDecoder
+            from pyphoplacecellanalysis.Analysis.Decoder.reconstruction import DecodedFilterEpochsResult
+            from neuropy.core.ratemap import Ratemap
+            from neuropy.analyses.placefields import PfND
+            from pyphoplacecellanalysis.Analysis.Decoder.reconstruction import BayesianPlacemapPositionDecoder, BasePositionDecoder
+
+            # --- pick maze context (decoder is per filtered session) ---
+            maze_name = 'maze'  # or 'maze2', etc.
+            computed_data = curr_active_pipeline.computation_results[maze_name].computed_data
+            decoder: BayesianPlacemapPositionDecoder = computed_data['pf2D_Decoder']
+            # pf: PfND = deepcopy(decoder.pf)
+            # ratemap: Ratemap = deepcopy(decoder.ratemap)
+            ratemap: Ratemap = decoder.ratemap
+            pairs = DisjointPlacefieldsExploration.compute_unit_pair_least_overlapping(ratemap=ratemap)
+            pairs
+            
+        """
+        # PDF-normalized maps: (n_neurons, n_bins...) → (n_neurons, n_flat)
+        X = np.nan_to_num(ratemap.pdf_normalized_tuning_curves, nan=0.0)
+        X = X.reshape(X.shape[0], -1)
+
+        # Pairwise soft overlap O_ij = sum_x p_i(x) p_j(x)
+        O = X @ X.T  # (n_neurons, n_neurons)
+
+        # Ignore self-pairs
+        np.fill_diagonal(O, np.inf)
+
+        # Smallest overlaps first
+        flat = np.argsort(O, axis=None)
+        ii, jj = np.unravel_index(flat, O.shape)
+        # unique unordered pairs (i < j)
+        keep = ii < jj
+        pairs = list(zip(np.asarray(ratemap.neuron_ids)[ii[keep]],
+                        np.asarray(ratemap.neuron_ids)[jj[keep]],
+                        O[ii[keep], jj[keep]]))
+        # pairs[0] = most disjoint
+        return pairs
+
+
+    @function_attributes(short_name=None, tags=['UNUSED', 'ALT', 'overlap', 'similarity'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-07-09 06:59', related_items=[])
+    @classmethod
+    def compute_unit_pair_least_overlapping_exclusive(cls, ratemap: Ratemap, frac = 0.2):  # keep bins ≥ 20% of each cell's peak
+        """ 
+        array([[inf, 0.179803, 0.146148, 0.105105, 0.0443623, 0, 0, 0, 0.515528, 0, 0, 0.0371353, 0.347826, 0.10274],
+        [0.179803, inf, 0.164013, 0.131934, 0.0774908, 0.16622, 0.199324, 0, 0.233577, 0, 0.0106667, 0, 0, 0.195238],
+        [0.146148, 0.164013, inf, 0.393031, 0.23741, 0.060652, 0.0493238, 0.148523, 0.180578, 0.128956, 0.0883306, 0.0569231, 0.0435835, 0.146208],
+        [0.105105, 0.131934, 0.393031, inf, 0.253353, 0, 0, 0.186441, 0.115328, 0.144674, 0.162706, 0.0183206, 0, 0.0675105],
+        [0.0443623, 0.0774908, 0.23741, 0.253353, inf, 0, 0, 0.21501, 0.0821168, 0.153361, 0.0287611, 0.135011, 0, 0.00684932],
+        ...
+        ])
+        
+        Usage:
+            J = DisjointPlacefieldsExploration.compute_unit_pair_least_overlapping_exclusive(ratemap=ratemap)
+        
+        """
+        U = ratemap.unit_max_tuning_curves.reshape(ratemap.n_neurons, -1)
+        M = (U >= frac)  # boolean support
+
+        # Jaccard: |A∩B| / |A∪B|  (0 = disjoint supports)
+        inter = M.astype(float) @ M.T
+        sizes = M.sum(axis=1, keepdims=True)
+        union = sizes + sizes.T - inter
+        J = inter / np.maximum(union, 1)
+        np.fill_diagonal(J, np.inf)
+        # then argsort J the same way
+        return J
+
+
+    _PF_CELL_COLORS = ['#d62728', '#2ca02c', '#1f77b4', '#ff7f0e']
+
+
+    @classmethod
+    def _plot_single_tuning_map_2D(cls, xbin, ybin, pfmap, occupancy=None, final_title_str=None, drop_below_threshold: float = 0.0000001, pfmap_as_image: bool = False, plot_mode=None, ax=None, brev_mode=None, max_value_formatter=None, use_special_overlayed_title: bool = False, bg_rendering_mode=None):
+        """Plots a single tuning curve Heatmap using matplotlib. Shared by slider and all-t_idx plot methods."""
+        from matplotlib.colors import Normalize
+        from neuropy.core.neuron_identities import PlotStringBrevityModeEnum
+        from neuropy.utils.matplotlib_helpers import add_inner_title, enumTuningMap2DPlotMode, _build_square_checkerboard_image, _scale_current_placefield_to_acceptable_range
+        from neuropy.plotting.ratemaps import BackgroundRenderingOptions
+
+        if plot_mode is None:
+            plot_mode = enumTuningMap2DPlotMode.IMSHOW
+        assert plot_mode is enumTuningMap2DPlotMode.IMSHOW, f"Plot mode should not be specified to anything other than None or enumTuningMap2DPlotMode.IMSHOW as of 2022-08-15 but value was: {plot_mode}"
+        if brev_mode is None:
+            brev_mode = PlotStringBrevityModeEnum.NONE
+        if bg_rendering_mode is None:
+            bg_rendering_mode = BackgroundRenderingOptions.PATTERN_CHECKERBOARD
+
+        use_alpha_by_occupancy = False # Only supported in IMSHOW mode
+
+        if ax is None:
+            ax = plt.gca()
+
+        if (not pfmap_as_image):
+            curr_pfmap = _scale_current_placefield_to_acceptable_range(pfmap, occupancy=occupancy, drop_below_threshold=drop_below_threshold)
+        else:
+            curr_pfmap = pfmap.copy()
+
+        ## Seems to work:
+        curr_pfmap = np.rot90(curr_pfmap, k=-1)
+        curr_pfmap = np.fliplr(curr_pfmap)
+
+        """ https://matplotlib.org/stable/tutorials/intermediate/imshow_extent.html """
+        xmin, xmax, ymin, ymax = (xbin[0], xbin[-1], ybin[0], ybin[-1])
+        extent = (xmin, xmax, ymin, ymax)
+
+        imshow_shared_kwargs = {
+            'origin': 'lower',
+            'extent': extent,
+        }
+
+        main_plot_kwargs = imshow_shared_kwargs
+
+        if (not pfmap_as_image):
+            main_plot_kwargs = main_plot_kwargs | {
+                'vmin': 0,
+            }
+
+        if use_alpha_by_occupancy:
+            alphas = Normalize(clip=True)(np.abs(occupancy))
+            main_plot_kwargs['alpha'] = alphas
+        else:
+            main_plot_kwargs['alpha'] = None
+
+        ## Determine which background graphics to use:
+        if isinstance(bg_rendering_mode, str):
+            background_rendering_mode_name = bg_rendering_mode # Already a string.
+        else:
+            background_rendering_mode_name = bg_rendering_mode.name
+
+        if background_rendering_mode_name == BackgroundRenderingOptions.PATTERN_CHECKERBOARD.name:
+            background_chessboard = _build_square_checkerboard_image(extent, num_checkerboard_squares_short_axis=8)
+            bg_im = ax.imshow(background_chessboard, cmap=plt.cm.gray, alpha=0.25, interpolation='nearest', **imshow_shared_kwargs, label='background_image')
+        elif background_rendering_mode_name == BackgroundRenderingOptions.SOLID_COLOR.name:
+            background_black = np.full((*curr_pfmap.shape[:2], 3), 0, dtype=np.uint8)
+            bg_im = ax.imshow(background_black, **imshow_shared_kwargs, label='background_image')
+        elif background_rendering_mode_name == 'OCCUPANCY_BLACK_WHITE':
+            assert occupancy is not None, "occupancy is required for OCCUPANCY_BLACK_WHITE background rendering"
+            visited_mask = np.asarray(occupancy) > 0.0
+            visited_mask = np.rot90(visited_mask, k=-1)
+            visited_mask = np.fliplr(visited_mask)
+            background_rgb = np.ones((*visited_mask.shape, 3), dtype=float)
+            background_rgb[visited_mask, :] = 0.0
+            bg_im = ax.imshow(background_rgb, interpolation='nearest', **imshow_shared_kwargs, label='background_image')
+        else:
+            bg_im = None
+
+        im = ax.imshow(curr_pfmap, **main_plot_kwargs, label='main_image')
+        ax.set_xticks(xbin, minor=True)
+        ax.set_yticks(ybin, minor=True)
+        ax.grid(which='minor', color='0.65', linewidth=0.2, alpha=0.5)
+        ax.tick_params(which='both', left=False, bottom=False, labelleft=False, labelbottom=False)
+        for spine in ax.spines.values():
+            spine.set_visible(False)
+        ## END for spine in ax.spines.values()....
+
+        ## Labeling:
+        if final_title_str is None:
+            final_title_str = 'ERR'
+
+        if use_special_overlayed_title:
+            title_anchored_text = add_inner_title(ax, final_title_str, loc='upper center', strokewidth=2, stroke_foreground='k', text_foreground='w')
+            title_anchored_text.patch.set_ec("none")
+        else:
+            ax.set_title(final_title_str)
+            title_anchored_text = None
+        ax.set_label(final_title_str)
+        return im, title_anchored_text
+
+
+    @classmethod
+    def _apply_nan_less_than_threshold(cls, arr, nan_less_than_value: Optional[float] = 1e-7):
+        """Return a copy of arr with values below threshold set to NaN (or arr unchanged if threshold is None)."""
+        if nan_less_than_value is None:
+            return arr
+        out = np.array(arr, copy=True)
+        out[out < nan_less_than_value] = np.nan
+        return out
+
+
+    @classmethod
+    def _build_placefield_stack_image(cls, neuron_sliced_decoder, nan_less_than_value: Optional[float] = 1e-7):
+        """Build RGBA placefield overlay image and cell title strings for a neuron-sliced decoder."""
+        never_visited_mask = neuron_sliced_decoder.pf.never_visited_occupancy_mask
+        n_neurons, n_x_bins, n_y_bins = np.shape(neuron_sliced_decoder.ratemap.unsmoothed_tuning_maps)
+        stack_img = np.zeros((n_x_bins, n_y_bins, 4), dtype=float)
+        if nan_less_than_value is not None:
+            stack_img[stack_img < nan_less_than_value] = np.nan
+        stack_img[:, :, -1] = 0.0 ## set alpha to zero
+
+        pf_titles = []
+        for neuron_idx, aclu in enumerate(neuron_sliced_decoder.ratemap.neuron_ids):
+            print(f'neuron_idx: {neuron_idx}, alcu: {aclu}')
+            pf_cell = neuron_sliced_decoder.ratemap.tuning_curves[neuron_idx, :, :]
+            if nan_less_than_value is not None:
+                pf_cell[pf_cell < nan_less_than_value] = np.nan
+            stack_img[np.logical_not(np.isnan(pf_cell)), -1] = 1.0 ## set alpha corresponding to the non-nan bins
+            stack_img[:, :, neuron_idx] = pf_cell ## set the color channel of the image to the map of the neuron
+            pf_titles.append(str(aclu))
+        ## END for neuron_idx, aclu in enumerate(neuron_sliced_decoder.ratemap.neuron_ids)....
+
+        for neuron_idx in range(n_neurons):
+            pf_channel_max = np.nanmax(stack_img[:, :, neuron_idx])
+            if np.isfinite(pf_channel_max) and pf_channel_max > 0:
+                stack_img[:, :, neuron_idx] = stack_img[:, :, neuron_idx] / pf_channel_max
+        ## END for neuron_idx in range(n_neurons)....
+
+        has_pf_signal = np.nanmax(stack_img[:, :, :n_neurons], axis=2) > 0.01
+        stack_img[:, :, -1] = 0.0
+        stack_img[has_pf_signal, -1] = 1.0
+        stack_img[never_visited_mask, -1] = 0.0
+        return stack_img, pf_titles, n_neurons
+
+
+    @classmethod
+    def _draw_spike_row_for_t_idx(cls, ax_spike_row, active_t_idx: int, n_neurons: int, pf_titles: List[str], unit_spike_counts, co_firing_time_bin_indices, n_posterior_time_bins: int, time_bin_size, pf_cell_colors: Optional[List[str]] = None, clear_axes: bool = True):
+        """Draw spike raster for one co-firing time bin onto ax_spike_row."""
+        if pf_cell_colors is None:
+            pf_cell_colors = cls._PF_CELL_COLORS
+        global_time_bin_idx = None
+        curr_bin_spike_counts = np.zeros(n_neurons, dtype=int)
+        if unit_spike_counts is not None and co_firing_time_bin_indices is not None and active_t_idx < n_posterior_time_bins and active_t_idx < len(co_firing_time_bin_indices):
+            global_time_bin_idx = int(co_firing_time_bin_indices[active_t_idx])
+            curr_bin_spike_counts = np.asarray(unit_spike_counts[:, global_time_bin_idx], dtype=int).reshape(-1)
+        if clear_axes:
+            ax_spike_row.cla()
+        max_spikes_in_bin = int(np.max(curr_bin_spike_counts)) if curr_bin_spike_counts.size > 0 else 0
+        for neuron_idx, aclu in enumerate(pf_titles):
+            n_spikes = int(curr_bin_spike_counts[neuron_idx]) if neuron_idx < len(curr_bin_spike_counts) else 0
+            if n_spikes > 0:
+                ax_spike_row.vlines(np.arange(n_spikes), neuron_idx - 0.35, neuron_idx + 0.35, colors=pf_cell_colors[neuron_idx % len(pf_cell_colors)], linewidth=2.5)
+            ax_spike_row.text(max(max_spikes_in_bin, 1) + 0.15, neuron_idx, f'{aclu}: {n_spikes} spike{"s" if n_spikes != 1 else ""}', va='center', ha='left', fontsize=9)
+        ## END for neuron_idx, aclu in enumerate(pf_titles)....
+
+        ax_spike_row.set_yticks(np.arange(n_neurons))
+        ax_spike_row.set_yticklabels([f'Cell {title}' for title in pf_titles], fontsize=9)
+        ax_spike_row.set_xlim(-0.5, max(max_spikes_in_bin, 1) + 2.5)
+        ax_spike_row.set_ylim(-0.5, n_neurons - 0.5)
+        ax_spike_row.set_xlabel('Spike index in bin', fontsize=9)
+        ax_spike_row.invert_yaxis()
+        spike_row_title = f'Spikes in time bin t_idx={active_t_idx}'
+        if global_time_bin_idx is not None:
+            spike_row_title += f' (global bin {global_time_bin_idx}, dt={time_bin_size}s)'
+        ax_spike_row.set_title(spike_row_title, fontsize=9)
+        ax_spike_row.grid(axis='x', alpha=0.25, linestyle=':')
+        return global_time_bin_idx
+
+
+    @function_attributes(short_name=None, tags=['placefields', 'overlap', 'analaysis', 'debug', 'visual'], input_requires=[], output_provides=[], uses=[], used_by=['compute_and_plot_for_disjoint_cell_pairs'], creation_date='2026-07-09 06:50', related_items=[])
+    @classmethod
+    def plot_pfs_and_decoded_posterior(cls, neuron_sliced_decoder, co_firing_posteriors, tuple_key, t_idx: Optional[int] = None, nan_less_than_value: float = 1e-7, include_occupancy: bool = True, co_firing_time_bin_indices: Optional[NDArray] = None, enable_t_idx_slider: bool = False):
+        """ Plots the two active pf cells as two colors and their decoded posterior for a single time bin, and a slider that allows you to scrub through all decoded time bins in the epoch
+
+        Usage:
+        
+            ## INPUTS: tuple_key, good_pairs_co_firing_posteriors_dict, neuron_sliced_decoder
+            tuple_key = list(good_pairs_co_firing_posteriors_dict.keys())[0]
+            fig, axes = DisjointPlacefieldsExploration.plot_pfs_and_decoded_posterior(neuron_sliced_decoder, co_firing_posteriors=good_pairs_co_firing_posteriors_dict[tuple_key], tuple_key=tuple_key, t_idx=None)
+            ## t_idx=None enables the bottom t_idx slider (requires `%matplotlib widget` or Qt backend in notebooks).
+
+        """
+        _subfn_plot_single_2D_matrix = lambda *args, **kwargs: cls._plot_single_tuning_map_2D(neuron_sliced_decoder.xbin, neuron_sliced_decoder.ybin, *args, **kwargs)
+
+        n_posterior_time_bins = int(np.shape(co_firing_posteriors)[2])
+        if t_idx is None:
+            enable_t_idx_slider = True
+            t_idx = 0
+        else:
+            t_idx = int(t_idx)
+        t_idx = int(np.clip(t_idx, 0, max(n_posterior_time_bins - 1, 0)))
+        unit_spike_counts = neuron_sliced_decoder.unit_specific_time_binned_spike_counts
+        if co_firing_time_bin_indices is None and unit_spike_counts is not None:
+            co_firing_time_bin_indices = np.where(np.all(unit_spike_counts > 0, axis=0))[0]
+
+        n_columns: int = 2
+        if include_occupancy:
+            n_columns = n_columns + 1
+
+        fig_title: str = f'plot_pfs_and_decoded_posterior[{tuple_key}]'
+        if (not enable_t_idx_slider):
+            fig_title = f'{fig_title}[t_idx={t_idx}]'
+        fig = plt.figure(num=fig_title, figsize=(4.5 * n_columns, 5.8))
+        gs = GridSpec(2, n_columns, figure=fig, height_ratios=[5, 1.2], hspace=0.35, top=0.90, bottom=0.16 if enable_t_idx_slider and n_posterior_time_bins > 1 else 0.08)
+        axes = np.array([fig.add_subplot(gs[0, col_i]) for col_i in range(n_columns)])
+        ax_spike_row = fig.add_subplot(gs[1, :])
+
+        pf_descr = f"Cells: {tuple_key}" if isinstance(tuple_key, (list, tuple)) else str(tuple_key)
+
+        def _set_figure_titles(active_t_idx: int):
+            fig.suptitle(f'Decoded Posterior and Placefields Visualization\n{pf_descr} at time idx={active_t_idx}', fontsize=12)
+            if fig.canvas.manager is not None:
+                fig.canvas.manager.set_window_title(f'plot_pfs_and_decoded_posterior[{tuple_key}] - t[{active_t_idx}]')
+
+        _set_figure_titles(t_idx)
+
+        pf_occupancy = neuron_sliced_decoder.pf.occupancy
+
+        # Axes[0]: Draw Decoded Posterior for t_idx
+        p_x_given_n = cls._apply_nan_less_than_threshold(co_firing_posteriors[:, :, t_idx], nan_less_than_value=nan_less_than_value)
+        _subfn_plot_single_2D_matrix(p_x_given_n, occupancy=pf_occupancy, ax=axes[0])
+        axes[0].set_title('Decoded Posterior $p(x|n)$', fontsize=10)
+
+        # Axes[1]: Draw Both Placefields
+        stack_img, pf_titles, n_neurons = cls._build_placefield_stack_image(neuron_sliced_decoder, nan_less_than_value=nan_less_than_value)
+        _subfn_plot_single_2D_matrix(stack_img, occupancy=pf_occupancy, pfmap_as_image=True, bg_rendering_mode='OCCUPANCY_BLACK_WHITE', ax=axes[1])
+        if n_neurons == 2:
+            axes[1].set_title(f'Placefields (A: {pf_titles[0]}, B: {pf_titles[1]})', fontsize=10)
+        else:
+            axes[1].set_title('Placefields Overlay', fontsize=10)
+
+        # Axes[2]: Draw Occupancy
+        if include_occupancy:
+            _subfn_plot_single_2D_matrix(neuron_sliced_decoder.pf.nan_never_visited_occupancy, ax=axes[2])
+            axes[2].set_title("Occupancy", fontsize=10)
+
+        def _draw_spike_row_for_t_idx(active_t_idx: int):
+            cls._draw_spike_row_for_t_idx(ax_spike_row, active_t_idx, n_neurons=n_neurons, pf_titles=pf_titles, unit_spike_counts=unit_spike_counts, co_firing_time_bin_indices=co_firing_time_bin_indices, n_posterior_time_bins=n_posterior_time_bins, time_bin_size=neuron_sliced_decoder.time_bin_size, pf_cell_colors=cls._PF_CELL_COLORS)
+
+        def _update_for_t_idx(active_t_idx: int):
+            active_t_idx = int(np.clip(active_t_idx, 0, max(n_posterior_time_bins - 1, 0)))
+            axes[0].cla()
+            curr_p_x_given_n = np.array(co_firing_posteriors[:, :, active_t_idx], copy=True)
+            if nan_less_than_value is not None:
+                curr_p_x_given_n[curr_p_x_given_n < nan_less_than_value] = np.nan
+            _subfn_plot_single_2D_matrix(curr_p_x_given_n, occupancy=pf_occupancy, ax=axes[0])
+            axes[0].set_title('Decoded Posterior $p(x|n)$', fontsize=10)
+            _set_figure_titles(active_t_idx)
+            _draw_spike_row_for_t_idx(active_t_idx)
+            fig.canvas.draw()
+
+        def _format_t_idx_slider_label(active_t_idx: int) -> str:
+            return f'{active_t_idx + 1}/{n_posterior_time_bins}'
+
+        _draw_spike_row_for_t_idx(t_idx)
+
+        # Enable Interactive Slider Functionality ____________________________________________________________________________________________________________________________________________________________________________________________________________________________________________ #
+        t_idx_slider = None
+        if enable_t_idx_slider and n_posterior_time_bins > 1:
+            from matplotlib.widgets import Slider
+            ax_t_idx_slider = fig.add_axes([0.15, 0.03, 0.7, 0.025])
+            t_idx_slider = Slider(ax_t_idx_slider, 't_idx', 0, n_posterior_time_bins - 1, valinit=t_idx, valfmt='%0.0f', valstep=1)
+
+            def _on_t_idx_slider_change(val):
+                active_t_idx = int(val)
+                _update_for_t_idx(active_t_idx)
+                t_idx_slider.valtext.set_text(_format_t_idx_slider_label(active_t_idx))
+
+            t_idx_slider.on_changed(_on_t_idx_slider_change)
+            t_idx_slider.valtext.set_text(_format_t_idx_slider_label(t_idx))
+            fig._pfs_decoded_posterior_t_idx_slider = t_idx_slider
+
+        return fig, axes
+
+
+    @function_attributes(short_name=None, tags=['placefields', 'overlap', 'analaysis', 'debug', 'visual', 'all_t'], input_requires=[], output_provides=[], uses=['cls._plot_single_tuning_map_2D', 'cls._build_placefield_stack_image', 'cls._draw_spike_row_for_t_idx'], used_by=[], creation_date='2026-07-17 08:00', related_items=['plot_pfs_and_decoded_posterior'])
+    @classmethod
+    def plot_pfs_and_decoded_posteriors_all_t(cls, neuron_sliced_decoder, co_firing_posteriors, tuple_key, nan_less_than_value: float = 1e-7, co_firing_time_bin_indices: Optional[NDArray] = None):
+        """Static multi-column figure: left column = placefields + occupancy; remaining columns = one posterior + spike raster per co-firing t_idx.
+
+        Layout::
+
+            [ Placefields ] [ p(x|n) t=0 ] ... [ p(x|n) t=N-1 ]
+            [ Occupancy   ] [ spikes t=0 ] ... [ spikes t=N-1 ]
+
+        Usage:
+            tuple_key = list(good_pairs_co_firing_posteriors_dict.keys())[2]
+            fig, axes = DisjointPlacefieldsExploration.plot_pfs_and_decoded_posteriors_all_t(
+                neuron_sliced_decoder=good_pairs_co_firing_sliced_decoders_dict[tuple_key],
+                co_firing_posteriors=good_pairs_co_firing_posteriors_dict[tuple_key],
+                tuple_key=tuple_key,
+                co_firing_time_bin_indices=good_pairs_co_firing_bins_dict[tuple_key],
+            )
+
+        Returns:
+            (fig, axes) where axes is a dict with keys:
+                'ax_placefields', 'ax_occupancy', 'ax_posteriors' (list), 'ax_spike_rows' (list)
+        """
+        _subfn_plot_single_2D_matrix = lambda *args, **kwargs: cls._plot_single_tuning_map_2D(neuron_sliced_decoder.xbin, neuron_sliced_decoder.ybin, *args, **kwargs)
+
+        n_posterior_time_bins = int(np.shape(co_firing_posteriors)[2])
+        unit_spike_counts = neuron_sliced_decoder.unit_specific_time_binned_spike_counts
+        if co_firing_time_bin_indices is None and unit_spike_counts is not None:
+            co_firing_time_bin_indices = np.where(np.all(unit_spike_counts > 0, axis=0))[0]
+
+        n_columns: int = 1 + max(n_posterior_time_bins, 1)
+        fig_title: str = f'plot_pfs_and_decoded_posteriors_all_t[{tuple_key}]'
+        fig = plt.figure(num=fig_title, figsize=(4.5 * n_columns, 8.0))
+        # Outer columns: left (PF+occ, equal height) vs one column per t_idx (posterior tall, spikes short)
+        gs = GridSpec(1, n_columns, figure=fig, wspace=0.25, top=0.90, bottom=0.06)
+        gs_left = gs[0, 0].subgridspec(2, 1, height_ratios=[1, 1], hspace=0.30)
+        ax_placefields = fig.add_subplot(gs_left[0, 0])
+        ax_occupancy = fig.add_subplot(gs_left[1, 0])
+        ax_posteriors = []
+        ax_spike_rows = []
+        for t_col in range(max(n_posterior_time_bins, 1)):
+            gs_t = gs[0, 1 + t_col].subgridspec(2, 1, height_ratios=[5, 1.2], hspace=0.35)
+            ax_posteriors.append(fig.add_subplot(gs_t[0, 0]))
+            ax_spike_rows.append(fig.add_subplot(gs_t[1, 0]))
+        ## END for t_col in range(max(n_posterior_time_bins, 1))....
+
+        pf_descr = f"Cells: {tuple_key}" if isinstance(tuple_key, (list, tuple)) else str(tuple_key)
+        fig.suptitle(f'Decoded Posteriors (all t_idx) and Placefields\n{pf_descr}', fontsize=12)
+        if fig.canvas.manager is not None:
+            fig.canvas.manager.set_window_title(fig_title)
+
+        pf_occupancy = neuron_sliced_decoder.pf.occupancy
+        stack_img, pf_titles, n_neurons = cls._build_placefield_stack_image(neuron_sliced_decoder, nan_less_than_value=nan_less_than_value)
+        _subfn_plot_single_2D_matrix(stack_img, occupancy=pf_occupancy, pfmap_as_image=True, bg_rendering_mode='OCCUPANCY_BLACK_WHITE', ax=ax_placefields)
+        if n_neurons == 2:
+            ax_placefields.set_title(f'Placefields (A: {pf_titles[0]}, B: {pf_titles[1]})', fontsize=10)
+        else:
+            ax_placefields.set_title('Placefields Overlay', fontsize=10)
+
+        _subfn_plot_single_2D_matrix(neuron_sliced_decoder.pf.nan_never_visited_occupancy, ax=ax_occupancy)
+        ax_occupancy.set_title("Occupancy", fontsize=10)
+
+        for t_idx in range(n_posterior_time_bins):
+            ax_post = ax_posteriors[t_idx]
+            p_x_given_n = cls._apply_nan_less_than_threshold(co_firing_posteriors[:, :, t_idx], nan_less_than_value=nan_less_than_value)
+            _subfn_plot_single_2D_matrix(p_x_given_n, occupancy=pf_occupancy, ax=ax_post)
+            posterior_title = f'Decoded Posterior $p(x|n)$\nt_idx={t_idx}'
+            if co_firing_time_bin_indices is not None and t_idx < len(co_firing_time_bin_indices):
+                posterior_title += f' (global bin {int(co_firing_time_bin_indices[t_idx])})'
+            ax_post.set_title(posterior_title, fontsize=9)
+
+            cls._draw_spike_row_for_t_idx(ax_spike_rows[t_idx], t_idx, n_neurons=n_neurons, pf_titles=pf_titles, unit_spike_counts=unit_spike_counts, co_firing_time_bin_indices=co_firing_time_bin_indices, n_posterior_time_bins=n_posterior_time_bins, time_bin_size=neuron_sliced_decoder.time_bin_size, pf_cell_colors=cls._PF_CELL_COLORS, clear_axes=False)
+        ## END for t_idx in range(n_posterior_time_bins)....
+
+        axes = {
+            'ax_placefields': ax_placefields,
+            'ax_occupancy': ax_occupancy,
+            'ax_posteriors': ax_posteriors,
+            'ax_spike_rows': ax_spike_rows,
+        }
+        return fig, axes
+
+
+    @function_attributes(short_name=None, tags=['compute', 'MAIN'], input_requires=[], output_provides=[], uses=['cls.plot_pfs_and_decoded_posterior'], used_by=[], creation_date='2026-07-09 06:57', related_items=[])
+    @classmethod
+    def compute_and_plot_for_disjoint_cell_pairs(cls, decoder, pairs, nan_less_than_value: float = 1e-7, return_decoders_dict: bool = False, plot_first_n_pairs: Optional[int] = 3, debug_print = False):
+        """
+
+            plot_first_n_pairs: if None, no figures are made. Otherwise if an integer the first `plot_first_n_pairs` pairs (pairs with least overlap) are plotted in figures using `cls.plot_pfs_and_decoded_posterior`
+
+            Usage:
+                # --- pick maze context (decoder is per filtered session) ---
+                maze_name = 'maze'  # or 'maze2', etc.
+                computed_data = curr_active_pipeline.computation_results[maze_name].computed_data
+                decoder: BayesianPlacemapPositionDecoder = computed_data['pf2D_Decoder']
+                # pf: PfND = deepcopy(decoder.pf)
+                # ratemap: Ratemap = deepcopy(decoder.ratemap)
+                ratemap: Ratemap = decoder.ratemap
+
+                pairs = DisjointPlacefieldsExploration.compute_unit_pair_least_overlapping(ratemap=ratemap)
+                pairs
+                good_pairs_co_firing_bins_dict, good_pairs_co_firing_posteriors_dict, good_pairs_co_firing_marginals_dict, graphics_outputs_dict = DisjointPlacefieldsExploration.compute_and_plot_for_disjoint_cell_pairs(decoder=decoder, pairs=pairs)
+
+
+        """
+        # good_pairs = []
+        good_pairs_co_firing_bins_dict = {}
+        good_pairs_co_firing_posteriors_dict = {}
+        good_pairs_co_firing_marginals_dict = {}
+        good_pairs_co_firing_sliced_decoders_dict: Dict[Tuple, BayesianPlacemapPositionDecoder] = {}
+        graphics_outputs_dict = {}
+        
+
+        for i, a_pair in enumerate(pairs):
+            cell_a_aclu, cell_b_aclu, overlap_value = a_pair
+            disjoint_cell_ids = [cell_a_aclu, cell_b_aclu]
+            if debug_print:
+                print(f'testing: {disjoint_cell_ids}')
+            neuron_sliced_decoder: BayesianPlacemapPositionDecoder = decoder.get_by_id(disjoint_cell_ids, defer_compute_all=True)
+
+            co_firing_bin_unit_specific_time_binned_spike_counts_indicies = np.where(np.all((neuron_sliced_decoder.unit_specific_time_binned_spike_counts > 0), axis=0))[0] # array([ 45410,  56871, 137093, 188634, 247313, 261047, 368414])
+            if len(co_firing_bin_unit_specific_time_binned_spike_counts_indicies) > 0:
+                # good_pairs.append(disjoint_cell_ids)
+                tuple_key = tuple(disjoint_cell_ids)
+
+                if return_decoders_dict:
+                    good_pairs_co_firing_sliced_decoders_dict[tuple_key] = neuron_sliced_decoder
+
+                good_pairs_co_firing_bins_dict[tuple_key] = co_firing_bin_unit_specific_time_binned_spike_counts_indicies
+                if debug_print:
+                    print(f'\tfound good pair: {disjoint_cell_ids}')
+                spkcount = neuron_sliced_decoder.unit_specific_time_binned_spike_counts[:, co_firing_bin_unit_specific_time_binned_spike_counts_indicies] # (n_cells, n_epoch_time_bins)
+                # np.shape(spkcount)
+                
+                # decoder.
+                ## TODO: need to decode first since .compute is not done?
+                ## INPUTS: decoder
+                most_likely_positions, p_x_given_n, most_likely_position_indicies, flat_outputs_container = neuron_sliced_decoder.decode(spkcount, time_bin_size=neuron_sliced_decoder.time_bin_size, output_flat_versions=False, debug_print=neuron_sliced_decoder.debug_print)
+                # np.shape(neuron_sliced_decoder.p_x_given_n) # (60, 60, 384252)
+                # co_firing_posteriors = neuron_sliced_decoder.p_x_given_n[:, :, co_firing_bin_unit_specific_time_binned_spike_counts_indicies]
+                # good_pairs_co_firing_posteriors_dict[tuple_key] = co_firing_posteriors
+
+                # if nan_less_than_value is not None:
+                # 	p_x_given_n[p_x_given_n < nan_less_than_value] = np.nan
+
+                good_pairs_co_firing_posteriors_dict[tuple_key] = p_x_given_n
+
+                ## compute marginals:
+                curr_unit_marginal_x, curr_unit_marginal_y, curr_unit_marginal_z = neuron_sliced_decoder.perform_build_marginals(p_x_given_n, most_likely_positions, debug_print=neuron_sliced_decoder.debug_print)
+                good_pairs_co_firing_marginals_dict[tuple_key] = (curr_unit_marginal_x, curr_unit_marginal_y, curr_unit_marginal_z)
+
+                if (plot_first_n_pairs is not None):
+                    if i < plot_first_n_pairs:
+                        ## INPUTS: tuple_key, good_pairs_co_firing_posteriors_dict, neuron_sliced_decoder
+                        # tuple_key = list(good_pairs_co_firing_posteriors_dict.keys())[0]
+                        fig, axes = cls.plot_pfs_and_decoded_posterior(neuron_sliced_decoder, co_firing_posteriors=good_pairs_co_firing_posteriors_dict[tuple_key], tuple_key=tuple_key, t_idx=0, nan_less_than_value=nan_less_than_value, co_firing_time_bin_indices=co_firing_bin_unit_specific_time_binned_spike_counts_indicies)
+                        graphics_outputs_dict[tuple_key] = (fig, axes)
+                    else:
+                        continue
+
+
+        if return_decoders_dict:
+            return good_pairs_co_firing_sliced_decoders_dict, good_pairs_co_firing_bins_dict, good_pairs_co_firing_posteriors_dict, good_pairs_co_firing_marginals_dict, graphics_outputs_dict
+
+        else:
+            return good_pairs_co_firing_bins_dict, good_pairs_co_firing_posteriors_dict, good_pairs_co_firing_marginals_dict, graphics_outputs_dict
+
+
+
+
+# ============================================================================================================================ #
+# Multi-Context (N-Maze) Context Decoder Performance Evaluation
+# ============================================================================================================================ #
+
+# from __future__ import annotations
+from copy import deepcopy
+from typing import Dict, List, Tuple, Optional
+from attrs import define, field
+
+import numpy as np
+import pandas as pd
+
+from pyphocorehelpers.function_helpers import function_attributes
+from neuropy.analyses.placefields import PfND
+from neuropy.core.epoch import Epoch, ensure_dataframe, ensure_Epoch
+from neuropy.core.laps import Laps
+from neuropy.utils.mixins.binning_helpers import find_minimum_time_bin_duration
+from neuropy.utils.result_context import IdentifyingContext
+
+from pyphoplacecellanalysis.Analysis.Decoder.reconstruction import BasePositionDecoder, BayesianPlacemapPositionDecoder, DecodedFilterEpochsResult, SingleEpochDecodedResult
+from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions import (
+    CompleteDecodedContextCorrectness,
+    DecodedContextCorrectnessArraysTuple,
+    PercentDecodedContextCorrectnessTuple,
+    DirectionalPseudo2DDecodersResult,
+)
+
+
+
+
+
+@function_attributes(short_name=None, tags=['MAIN', 'batch'], input_requires=[], output_provides=[], uses=['plot_maze_probability_stacked_bar_by_epoch', '_compute_all_epochs_all_maze_by_maze_context_marginals', 'plot_maze_probability_stacked_bar', 'build_contextual_pf2D_decoder', '_resolve_maze_epoch_names_for_multi_context_eval', 'ensure_nwb_wmaze_pbe_and_replay_epochs'], used_by=['compute_and_figures_nwb_wmaze_maze_context_probabilities_completion_function'], creation_date='2026-07-14 19:08', related_items=[])
+def _run_all_compute_and_figures_for_all_epochs_all_maze_by_maze_context(curr_active_pipeline, decoding_time_bin_size: float = 0.050, ensure_pbe_replay_epochs: bool = False, overwrite_pbe_replay_epochs: bool = False, maze_epoch_names: Optional[List[str]] = None, override_output_parent_path: Optional[Union[str, Path]] = None, save_pkls: bool = True, save_csvs: bool = True, debug_print: bool = False, **kwargs):
+    """
+    runs all required computations for the three epochs (laps, pbes, replays), exports them, then builds figures for them if possible.
+
+    Builds a contextual multi-maze pf2D decoder independently (does not read/write ``DirectionalDecodersDecoded``).
+
+    Usage:
+        from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import _run_all_compute_and_figures_for_all_epochs_all_maze_by_maze_context
+
+        decoding_time_bin_size: float = 0.060 # 60ms
+        output_dict = _run_all_compute_and_figures_for_all_epochs_all_maze_by_maze_context(curr_active_pipeline=curr_active_pipeline, decoding_time_bin_size=decoding_time_bin_size)
+        # Optional: write pkls/csvs under a custom root instead of session ``.output`` (filenames include session identity to avoid collisions):
+        # output_dict = _run_all_compute_and_figures_for_all_epochs_all_maze_by_maze_context(..., override_output_parent_path=collected_outputs_path)
+
+    """
+    from datetime import date
+    from copy import deepcopy
+    import pandas as pd
+    from neuropy.core.epoch import ensure_Epoch, ensure_dataframe, Epoch
+    from pyphoplacecellanalysis.General.Pipeline.Stages.Loading import safeSaveData, safeSaveSplitData, loadSplitData
+    from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions import DirectionalPseudo2DDecodersResult
+    from pyphoplacecellanalysis.Analysis.Decoder.reconstruction import DecodedFilterEpochsResult
+    from neuropy.core.session.Formats.BaseDataSessionFormats import HardcodedProcessingParameters
+    
+    
+    # from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import _compute_all_epochs_all_maze_by_maze_context_marginals, _compute_all_maze_by_maze_context_marginals
+    # from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import plot_maze_probability_stacked_bar
+    # from neuropy.core.session.Formats.Specific.BapunDataSessionFormat import BapunDataSessionFormatRegisteredClass
+    from neuropy.core.session.Formats.Specific.NWBDataSessionFormat import NWBDataSessionFormatRegisteredClass
+    from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import build_contextual_pf2D_decoder, decode_using_contextual_pf2D_decoder
+    from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions import DirectionalDecodersContinuouslyDecodedResult, decoding_continuous_cache_key
+
+    today_str: str = date.today().isoformat()
+
+    needs_test_init_output_parent_path: bool = (override_output_parent_path is not None)
+    output_parent_path: Path = Path(override_output_parent_path).resolve() if needs_test_init_output_parent_path else curr_active_pipeline.get_output_path()
+    if needs_test_init_output_parent_path:
+        print(f'initializing output_parent_path: "{output_parent_path.as_posix()}"...')
+        output_parent_path.mkdir(parents=True, exist_ok=True)
+        print(f'\tdone.')
+
+
+    def _subfn_build_maze_context_output_path(data_identifier_str: str, out_extension: str) -> Path:
+        """Session .output keeps date-only basenames; shared override parent includes full session identity in filenames.
+        Captures: curr_active_pipeline, override_output_parent_path, output_parent_path, today_str
+        """
+        if override_output_parent_path is None:
+            return output_parent_path.joinpath(f'{today_str}_{data_identifier_str}{out_extension}')
+        out_path, _, _ = curr_active_pipeline.build_complete_session_identifier_filename_string(output_date_str=today_str, data_identifier_str=f'({data_identifier_str})', parent_output_path=output_parent_path, out_extension=out_extension)
+        return out_path
+
+
+    # ==================================================================================================================================================================================================================================================================================== #
+    # BEGIN FUNCTION BODY                                                                                                                                                                                                                                                                  #
+    # ==================================================================================================================================================================================================================================================================================== #
+    resolved_maze_epoch_names: Optional[List[str]] = list(maze_epoch_names) if (maze_epoch_names is not None) else None
+    directional_decoders_decode_result: DirectionalDecodersContinuouslyDecodedResult = curr_active_pipeline.global_computation_results.computed_data.get('DirectionalDecodersDecoded', None)
+    if directional_decoders_decode_result is None:
+        # hardcoded_params = BapunDataSessionFormatRegisteredClass._get_session_specific_parameters(session_context=curr_active_pipeline.get_session_context())
+        hardcoded_params = NWBDataSessionFormatRegisteredClass._get_session_specific_parameters(session_context=curr_active_pipeline.get_session_context())
+
+        epochs_to_create_global_from_names = hardcoded_params.non_global_activity_session_names  # e.g. ['maze1', 'maze2'] or ['roam', 'sprinkle']
+
+        active_laps_decoding_time_bin_size = 0.25
+        active_laps_decoding_slideby = None
+
+        ## Ensure per-maze pf2D / pf2D_Decoder exist before contextual merge
+        missing_filter_contexts: List[str] = []
+        needs_pf_recompute: List[str] = []
+        filtered_sessions = getattr(curr_active_pipeline, 'filtered_sessions', {}) or {}
+        for n in epochs_to_create_global_from_names:
+            if (n not in curr_active_pipeline.computation_results) and (n not in filtered_sessions):
+                missing_filter_contexts.append(n)
+                continue
+            if n not in curr_active_pipeline.computation_results:
+                needs_pf_recompute.append(n)
+                continue
+            computed_data = curr_active_pipeline.computation_results[n].computed_data
+            if (computed_data.get('pf2D', None) is None) or (computed_data.get('pf2D_Decoder', None) is None):
+                needs_pf_recompute.append(n)
+
+        ## END for n in epochs_to_create_global_from_names....
+
+        if len(missing_filter_contexts) > 0:
+            raise ValueError(f'Cannot recompute pf2D/pf2D_Decoder — maze context(s) missing filtered sessions: {missing_filter_contexts} (need all of {list(epochs_to_create_global_from_names)})')
+        if len(needs_pf_recompute) > 0:
+            print(f'Recomputing pf2D/pf2D_Decoder for missing maze contexts: {needs_pf_recompute}')
+            curr_active_pipeline.reload_default_computation_functions()
+            curr_active_pipeline.perform_specific_computation(computation_functions_name_includelist=['pf_computation', 'position_decoding'], enabled_filter_names=needs_pf_recompute, fail_on_exception=True, debug_print=debug_print)
+
+        contextual_pf2D_dict, contextual_pf2D, contextual_pf2D_Decoder = build_contextual_pf2D_decoder(curr_active_pipeline, epochs_to_create_global_from_names=epochs_to_create_global_from_names)
+        all_context_filter_epochs_decoder_result, global_only_epoch = decode_using_contextual_pf2D_decoder(curr_active_pipeline, contextual_pf2D_Decoder=contextual_pf2D_Decoder, active_laps_decoding_time_bin_size=active_laps_decoding_time_bin_size, slideby=active_laps_decoding_slideby, epochs_to_merge_as_global_epoch_names=epochs_to_create_global_from_names)
+
+        global_spikes_df = deepcopy(curr_active_pipeline.sess.spikes_df)
+        cache_key = decoding_continuous_cache_key(active_laps_decoding_time_bin_size, active_laps_decoding_slideby)  # e.g. (0.25, 0.25)
+        directional_decoders_decode_result = DirectionalDecodersContinuouslyDecodedResult(pf1D_Decoder_dict=contextual_pf2D_dict, pseudo2D_decoder=contextual_pf2D_Decoder, spikes_df=global_spikes_df, continuously_decoded_result_cache_dict={cache_key: {'pseudo2D': all_context_filter_epochs_decoder_result}})
+        curr_active_pipeline.global_computation_results.computed_data['DirectionalDecodersDecoded'] = directional_decoders_decode_result
+
+        if save_pkls:
+            directional_decoders_decode_result_pkl_output_path: Path = _subfn_build_maze_context_output_path('directional_decoders_decode_result', '.pkl')
+            try:
+                directional_decoders_decode_result.save(pkl_output_path=directional_decoders_decode_result_pkl_output_path)
+                print(f'directional_decoders_decode_result_pkl_output_path: "{directional_decoders_decode_result_pkl_output_path.as_posix()}"')
+            except Exception as e:
+                print(f"[WARN] Failed to save directional_decoders_decode_result to {directional_decoders_decode_result_pkl_output_path}: {e}")
+
+
+    output_dict: Dict[str, Any] = {}
+    decoding_time_bin_size_ms = int(round(float(decoding_time_bin_size) * 1000))
+
+    ## OUTPUTS: directional_decoders_decode_result
+
+
+    # from concurrent.futures import ThreadPoolExecutor
+
+    ## Parallel decode: laps (~17.5m), replay (~3.5m), pbe (~3.5m) -- wall time ~max of the three
+    _decoder = directional_decoders_decode_result.pseudo2D_decoder
+    _epoch_inputs = {
+        'lap': ensure_Epoch(deepcopy(curr_active_pipeline.sess.laps.to_dataframe())),
+        'replay': ensure_Epoch(deepcopy(curr_active_pipeline.sess.replay)),
+        'pbe': ensure_Epoch(deepcopy(curr_active_pipeline.sess.pbe)),
+    }
+
+    decoded_results_dict = {}
+    for name, epochs in _epoch_inputs.items():
+        if debug_print:
+            print(f'decoding {name} epochs (decoding_time_bin_size={decoding_time_bin_size})...')
+        decoded_results_dict[name] = _decoder.decode_specific_epochs(spikes_df=deepcopy(curr_active_pipeline.sess.spikes_df), filter_epochs=epochs, decoding_time_bin_size=decoding_time_bin_size, debug_print=False)
+        decoded_results_dict[name].marginal_z_list = DirectionalPseudo2DDecodersResult.build_non_marginalized_raw_posteriors(decoded_results_dict[name]) ## compute correct marginals
+
+    ## END for name, epochs in _epoch_inputs.items()...
+
+    output_dict['decoded_results_dict'] = decoded_results_dict
+    laps_decoding_result = decoded_results_dict['lap']
+    replay_decoding_result = decoded_results_dict['replay']
+    pbe_decoding_result = decoded_results_dict['pbe']
+
+    if save_pkls:
+        pkl_output_path: Path = _subfn_build_maze_context_output_path(f'decoded_results_{decoding_time_bin_size_ms}ms', '.pkl')
+        pkl_output_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            split_save_folder, split_save_paths, split_save_output_types, failed_keys = safeSaveSplitData(pkl_output_path, {
+                'laps_decoding_result': laps_decoding_result,
+                'replay_decoding_result': replay_decoding_result,
+                'pbe_decoding_result': pbe_decoding_result,
+                'decoding_time_bin_size': decoding_time_bin_size,
+                'resolved_maze_epoch_names': resolved_maze_epoch_names,
+            }, debug_print=debug_print)
+            print(f'split_save_folder: "{split_save_folder.as_posix()}"')
+            output_dict['split_save_folder'] = split_save_folder
+            output_dict['pkl_output_path'] = pkl_output_path
+            output_dict['split_save_paths'] = split_save_paths
+            output_dict['failed_keys'] = failed_keys
+        except Exception as e:
+            print(f"[WARN] Failed to save decoded results to {pkl_output_path}: {e}")
+
+    # ==================================================================================================================================================================================================================================================================================== #
+    # Compute                                                                                                                                                                                                                                                                              #
+    # ==================================================================================================================================================================================================================================================================================== #
+    decoded_results_context_probability_performance_df_dict = {}
+    context_probability_df_dict = {}
+    maze_prob_col_names: Optional[List[str]] = None
+    context_probability_csv_paths: Dict[str, Path] = {}
+    context_probability_performance_csv_paths: Dict[str, Path] = {}
+    output_parent_path.mkdir(parents=True, exist_ok=True)
+    for k, a_decoded_result in decoded_results_dict.items():
+        context_probability_df, context_probability_performance_df, maze_prob_col_names, (context_probability_performance_df_list, context_probability_df_list) = _compute_all_epochs_all_maze_by_maze_context_marginals(curr_active_pipeline=curr_active_pipeline, all_epochs_decoding_result=a_decoded_result)
+        decoded_results_context_probability_performance_df_dict[k] = context_probability_performance_df
+        context_probability_df_dict[k] = context_probability_df
+
+        if save_csvs:
+            try:
+                context_probability_csv_path: Path = _subfn_build_maze_context_output_path(f'context_probability_df_{k}_{decoding_time_bin_size_ms}ms', '.csv')
+                context_probability_df.to_csv(context_probability_csv_path, index=False)
+                context_probability_csv_paths[k] = context_probability_csv_path
+                print(f'context_probability_csv_path: "{context_probability_csv_path.as_posix()}"')
+            except Exception as e:
+                print(f"[WARN] Failed to save context_probability_df[{k}] to csv: {e}")
+
+            try:
+                context_probability_performance_csv_path: Path = _subfn_build_maze_context_output_path(f'context_probability_performance_df_{k}_{decoding_time_bin_size_ms}ms', '.csv')
+                context_probability_performance_df.to_csv(context_probability_performance_csv_path, index=False)
+                context_probability_performance_csv_paths[k] = context_probability_performance_csv_path
+                print(f'context_probability_performance_csv_path: "{context_probability_performance_csv_path.as_posix()}"')
+            except Exception as e:
+                print(f"[WARN] Failed to save context_probability_performance_df[{k}] to csv: {e}")
+
+    ## END for k, a_decoded_result in decoded_results_dict.items()...
+
+    output_dict['resolved_maze_epoch_names'] = resolved_maze_epoch_names
+    output_dict['output_parent_path'] = output_parent_path
+    output_dict['context_probability_df_dict'] = context_probability_df_dict
+    output_dict['decoded_results_context_probability_performance_df_dict'] = decoded_results_context_probability_performance_df_dict
+    output_dict['maze_prob_col_names'] = maze_prob_col_names
+    output_dict['context_probability_csv_paths'] = context_probability_csv_paths
+    output_dict['context_probability_performance_csv_paths'] = context_probability_performance_csv_paths
+
+    # ==================================================================================================================================================================================================================================================================================== #
+    # Plots                                                                                                                                                                                                                                                                                #
+    # ==================================================================================================================================================================================================================================================================================== #
+    figs_plot_maze_probability_stacked_bar_dict = {}
+    for k, a_context_probability_df in context_probability_df_dict.items():
+        title_string = f'Maze Context Decoded Probabilities'
+        subtitle_string: Optional[str] = f'{k.title()}s'
+        active_context = curr_active_pipeline.build_display_context_for_session(f'maze_context_decoded_probabilities[{k}]')
+        figs_plot_maze_probability_stacked_bar_dict[k] = plot_maze_probability_stacked_bar(context_probability_df=a_context_probability_df, maze_prob_col_names=maze_prob_col_names, active_context=active_context, title_string=title_string, subtitle_string=subtitle_string)
+
+    ## END for k, a_context_probability_df in context_probability_df_dict.items()...
+
+    figs_plot_maze_probability_stacked_bar_by_epoch_dict = {}
+    for k, a_context_probability_df in context_probability_df_dict.items():
+        title_string = f'Maze Context Decoded Probabilities'
+        subtitle_string: Optional[str] = f'{k.title()}s (per-epoch)'
+        active_context = curr_active_pipeline.build_display_context_for_session(f'maze_context_decoded_probabilities_by_epoch[{k}]')
+        figs_plot_maze_probability_stacked_bar_by_epoch_dict[k] = plot_maze_probability_stacked_bar_by_epoch(context_probability_df=a_context_probability_df, maze_prob_col_names=maze_prob_col_names, active_context=active_context, title_string=title_string, subtitle_string=subtitle_string)
+
+    ## END for k, a_context_probability_df in context_probability_df_dict.items()...
+
+    output_dict['figs_plot_maze_probability_stacked_bar_dict'] = figs_plot_maze_probability_stacked_bar_dict
+    output_dict['figs_plot_maze_probability_stacked_bar_by_epoch_dict'] = figs_plot_maze_probability_stacked_bar_by_epoch_dict
+    output_dict['decoding_time_bin_size'] = decoding_time_bin_size
+    return output_dict
+
+
+
+@function_attributes(short_name=None, tags=['MAIN', 'epoch', 'decoder', 'performance'], input_requires=[], output_provides=[], uses=['_compute_all_maze_by_maze_context_marginals'], used_by=[], creation_date='2026-07-14 18:47', related_items=[])
+def _compute_all_epochs_all_maze_by_maze_context_marginals(curr_active_pipeline, all_epochs_decoding_result: DecodedFilterEpochsResult, debug_print: bool=False, compute_flattened_bins: bool=False, **kwargs):
+    """ 
+    Computes the context marginals for ALL DECODED EPOCHS for each maze in a manner ready to plot in plot_maze_probability_stacked_bar, plot_maze_probability_histograms
+
+    Usage:
+        from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import _compute_all_epochs_all_maze_by_maze_context_marginals, _compute_all_maze_by_maze_context_marginals
+        from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import plot_maze_probability_stacked_bar, plot_maze_probability_histograms
+
+        context_probability_df, context_probability_performance_df, maze_prob_col_names, (context_probability_performance_df_list, context_probability_df_list) = _compute_all_epochs_all_maze_by_maze_context_marginals(curr_active_pipeline=curr_active_pipeline, all_epochs_decoding_result = laps_decoding_result)
+        context_probability_performance_df
+
+
+    """
+    context_probability_performance_df_list = []
+    context_probability_df_list = []
+    maze_prob_col_names = None
+    n_epochs: int = all_epochs_decoding_result.n_epochs
+
+    if not compute_flattened_bins:
+        for i in np.arange(n_epochs):
+            if debug_print:
+                print(f'computing {i}/{n_epochs}...')
+            an_epoch_result = all_epochs_decoding_result.get_result_for_epoch(i) # `DecodedFilterEpochsResult` -> `SingleEpochDecodedResult`
+            context_probability_df, context_probability_performance_df, maze_prob_col_names = _compute_all_maze_by_maze_context_marginals(curr_active_pipeline=curr_active_pipeline, pseudo2D_decoding_result=an_epoch_result, **kwargs)
+            context_probability_df['decoded_epoch_idx'] = i
+            context_probability_df_list.append(context_probability_df)
+            context_probability_performance_df_list.append(context_probability_performance_df)
+            # if maze_prob_col_names is None:
+            #     maze_prob_col_names = maze_prob_col_names
+        ## END for i in np.arange(n_epochs)...
+
+        ## integrate over all epochs to determine final cross-epoch stats...
+
+        context_probability_df: pd.DataFrame = pd.concat(context_probability_df_list, ignore_index=True)
+        context_probability_performance_df: pd.DataFrame = (
+            context_probability_df.groupby('maze_id')
+            .agg(is_ctx_prediction_correct_count=('is_ctx_prediction_correct', 'count'),
+                is_ctx_prediction_correct_sum=('is_ctx_prediction_correct', 'sum'))
+            .reset_index()
+        )
+        context_probability_performance_df['pct_ctx_prediction_correct'] = context_probability_performance_df['is_ctx_prediction_correct_sum'] / context_probability_performance_df['is_ctx_prediction_correct_count']
+
+    else:
+        p_x_given_n = np.hstack([mz.p_x_given_n for mz in all_epochs_decoding_result.marginal_z_list])
+        time_bin_centers = np.hstack([tc.centers for tc in all_epochs_decoding_result.time_bin_containers])
+        # then attach maze_id / correctness the same way the helper does
+        raise NotImplementedError(f'2026-07-14 - This path is not yet implemented.')
+
+    return context_probability_df, context_probability_performance_df, maze_prob_col_names, (context_probability_performance_df_list, context_probability_df_list)
+
+
+@function_attributes(short_name=None, tags=['compute', 'MAIN', 'performance', 'context', 'pending'], input_requires=[], output_provides=[], uses=[], used_by=['_compute_all_epochs_all_maze_by_maze_context_marginals'], creation_date='2026-07-13 23:18', related_items=['plot_maze_probability_stacked_bar', 'plot_maze_probability_histograms'])
+def _compute_all_maze_by_maze_context_marginals(curr_active_pipeline, pseudo2D_decoding_result: SingleEpochDecodedResult, 
+    include_continuous_measured_positions: bool = False,
+        **kwargs,
+    ):
+    """ 
+    Computes the context marginals for each maze in a manner ready to plot in plot_maze_probability_stacked_bar, plot_maze_probability_histograms
+
+    Per-time-bin `context_probability_df` columns include:
+        t, P(m_*), maze_id, most_likely_maze_idx, is_ctx_prediction_correct,
+        x, y (interpolated from sess.position), t_rel_maze, binned_x, binned_y
+
+    ## adds columns: 
+    # always: ['t_rel_maze']
+    # when `include_continuous_measured_positions == True`: ['x_meas', 'y_meas']
+    #  when xbin and ybin are provided as kwargs: ['binned_x_meas', 'binned_y_meas']
+
+    #TODO 2026-07-13 23:21: - [ ] Need to convert from taking only a SingleEpochDecodedResult to a general `DecodedFilterEpochsResult` or w/e.
+
+    Usage:
+
+        from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import _compute_all_maze_by_maze_context_marginals
+        from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import plot_maze_probability_stacked_bar, plot_maze_probability_histograms
+
+
+
+        context_probability_df, context_probability_performance_df, maze_prob_col_names = _compute_all_maze_by_maze_context_marginals(curr_active_pipeline=curr_active_pipeline, pseudo2D_decoding_result=laps_decoding_result)
+        # context_probability_df, context_probability_performance_df, maze_prob_col_names = _compute_all_maze_by_maze_context_marginals(curr_active_pipeline=curr_active_pipeline, pseudo2D_decoding_result=laps_decoding_result,
+                                                                                                    xbin = directional_decoders_decode_result.pseudo2D_decoder.xbin, ybin=directional_decoders_decode_result.pseudo2D_decoder.ybin,
+                                                                                                )
+        context_probability_performance_df
+
+
+    """
+    from neuropy.core.position import PositionAccessor
+    from neuropy.core.session.Formats.BaseDataSessionFormats import HardcodedProcessingParameters
+    from neuropy.core.session.Formats.Specific.NWBDataSessionFormat import NWBDataSessionFormatRegisteredClass
+    from neuropy.utils.mixins.time_slicing import add_epochs_id_identity
+    from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions import TrainTestLapsSplitting ## used for interpolating positions
+    # NOTE: Interpolation of positions inspired by `pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions._helper_add_interpolated_position_columns_to_decoded_result_df`
+
+    ## INPUTS: curr_active_pipeline
+    hardcoded_params: HardcodedProcessingParameters = NWBDataSessionFormatRegisteredClass._get_session_specific_parameters(session_context=curr_active_pipeline.get_session_context())
+    ## INPUTS: hardcoded_params
+    maze_names: List[str] = hardcoded_params.non_global_activity_session_names # ['maze0', 'maze1', 'maze2', 'maze3', 'maze4', 'maze5', 'maze6', 'maze7']
+    ## OUTPUTS: maze_names
+
+    ## INPUTS: pseudo2D
+    # pseudo2D_decoding_result.compute_marginals() ## TODO: compute marginals when they are missing
+    p_x_given_n = pseudo2D_decoding_result.marginal_z['p_x_given_n']
+    time_bin_centers = deepcopy(pseudo2D_decoding_result.time_bin_container.centers)
+    n_mazes, n_t_bins = np.shape(p_x_given_n) # (8, 72556)
+    assert len(maze_names) == n_mazes, f"len(maze_names): {len(maze_names)} != n_mazes: {n_mazes}"
+    marginal_prob_mazes_dict = {f'P(m_{i})': np.squeeze(p_x_given_n[i, :]) for i in np.arange(n_mazes)}
+
+    ## build output dataframe for each time bins
+    context_probability_df: pd.DataFrame = pd.DataFrame({'t': time_bin_centers, **marginal_prob_mazes_dict})
+    # context_probability_df
+    maze_prob_col_names: List[str] = [v for v in list(context_probability_df.columns) if v.startswith('P(')] # ['P(m_0)', 'P(m_1)', 'P(m_2)', 'P(m_3)', 'P(m_4)', 'P(m_5)', 'P(m_6)', 'P(m_7)']
+
+    ## OUTPUTS: context_probability_df, maze_prob_col_names
+
+    ## need to add the groundtruth maze_id to the decoded epochs using `add_epochs_id_identity`
+    ## INPUTS: curr_active_pipeline, maze_names
+    active_epochs: pd.DataFrame = ensure_dataframe(curr_active_pipeline.sess.epochs) ## get all epochs
+    maze_only_epochs_df: pd.DataFrame = active_epochs[np.isin(active_epochs['label'], maze_names)]
+    maze_only_epochs_df['original_epochs_id'] = deepcopy(maze_only_epochs_df.index.astype(int))
+    maze_only_epochs_df = maze_only_epochs_df.reset_index(drop=True, inplace=False)
+    maze_only_epochs_df['maze_id'] = deepcopy(maze_only_epochs_df.index.astype(int)) ## this is the one that matches the 'label' field and should be matched against
+    # maze_only_epochs_df
+
+    ## INPUTS: context_probability_df, maze_only_epochs_df
+    context_probability_df = add_epochs_id_identity(context_probability_df, epochs_df=ensure_dataframe(maze_only_epochs_df), epoch_id_key_name='maze_id', epoch_label_column_name=None, override_time_variable_name='t', no_interval_fill_value=-1) # uses new add_epochs_id_identity
+    # context_probability_df: pd.DataFrame = add_epochs_id_identity(context_probability_df, epochs_df=ensure_dataframe(maze_only_epochs_df), epoch_id_key_name='maze_id', epoch_label_column_name='label', override_time_variable_name='t', no_interval_fill_value=-1) # uses new add_epochs_id_identity
+    context_probability_df = context_probability_df[context_probability_df['maze_id'] >= 0] ## drop non-maze epochs
+    # context_probability_df
+
+    ## find most probable decoder index
+    context_probability_arr = context_probability_df[maze_prob_col_names].to_numpy()
+    # np.shape(context_probability_arr) # (30521, 8) - (n_relevant_t_bins, n_maze_epochs)
+    max_maze_prob_idxs = np.argmax(context_probability_arr, axis=1) ## get the max over the possible maze epochs for each time bin
+    # max_maze_prob_idxs # array([2, 0, 0, ..., 2, 2, 2], dtype=int64)
+    # np.shape(max_maze_prob_idxs) # (n_relevant_t_bins, )
+    context_probability_df['most_likely_maze_idx'] = max_maze_prob_idxs
+    ## add prediction correctness metric column
+    context_probability_df['is_ctx_prediction_correct'] = (context_probability_df['maze_id'] == context_probability_df['most_likely_maze_idx'])
+    context_probability_df['t_rel_maze'] = context_probability_df['t'] - context_probability_df.groupby('maze_id')['t'].transform('min')
+    # context_probability_df
+
+    ## attach measured (x, y) at each decode time bin, then add binned_x / binned_y for spatial error maps
+    
+
+    ## INPUTS: curr_active_pipeline, context_probability_df, 
+    ## interpolate positions to the decoding time bins and add the actual positions to the `context_probability_df`
+    # adds: x_meas, y_meas, binned_x_meas, (+ decoded most-likely cols) onto the per-bin decoded df
+    meas_df: pd.DataFrame = TrainTestLapsSplitting.interpolate_positions(deepcopy(curr_active_pipeline.sess.position.to_dataframe()), context_probability_df['t'].to_numpy())
+
+    xbin = kwargs.pop('xbin', None)
+    ybin = kwargs.pop('ybin', None)
+
+    if (xbin is not None) and (ybin is not None):
+        meas_df = meas_df.position.adding_binned_position_columns(xbin, ybin)
+        context_probability_df['binned_x_meas'] = meas_df['binned_x'].to_numpy()
+        context_probability_df['binned_y_meas'] = meas_df['binned_y'].to_numpy()
+
+    else:
+        if not include_continuous_measured_positions:
+            print(f'WARN: include_continuous_measured_positions == False so no continuous "x"/"y" position columns will be added AND ALSO (xbin is not None) and (ybin is not None), "Need xbin/ybin via kwargs or DirectionalDecodersDecoded.pseudo2D_decoder / pf2D_Decoder to bin positions"')
+
+    if include_continuous_measured_positions:
+        ## add continuous columns:
+        context_probability_df['x_meas'] = meas_df['x'].to_numpy()
+        context_probability_df['y_meas'] = meas_df['y'].to_numpy()
+
+
+    ## OUTPUTS: context_probability_df
+    # Build `context_probability_performance_df` over column: 'maze_id':
+    context_probability_performance_df: pd.DataFrame = context_probability_df.groupby(['maze_id']).agg(is_ctx_prediction_correct_count=('is_ctx_prediction_correct', 'count'),
+        # is_ctx_prediction_correct_mode=('is_ctx_prediction_correct', lambda s: s.value_counts().index[0]),
+        is_ctx_prediction_correct_sum=('is_ctx_prediction_correct', lambda s: s.sum()),
+    ).reset_index()
+
+    context_probability_performance_df['pct_ctx_prediction_correct'] = context_probability_performance_df['is_ctx_prediction_correct_sum'] / context_probability_performance_df['is_ctx_prediction_correct_count']
+    context_probability_performance_df
+
+    ## OUTPUTS: context_probability_df, context_probability_performance_df
+    return context_probability_df, context_probability_performance_df, maze_prob_col_names
+
+
+@function_attributes(short_name=None, tags=['bias', 'decoder', 'maze', 'multi-maze'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-07-16 12:39', related_items=[])
+def plot_dominant_context_bias_occupancy_masked(p_x_given_n_by_context, occupancy, min_visited_value: float = 1e-6, title: str = "Dominant Context Bias (Occupancy Masked)"):
+    """ plots the bias towards each decoder in each bin 
+
+    Usage:
+
+        from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import plot_dominant_context_bias_occupancy_masked
+
+        plot_dominant_context_bias_occupancy_masked(p_x_given_n_by_context, occupancy=directional_decoders_decode_result.pseudo2D_decoder.pf.ratemap.occupancy)
+
+    """
+
+    import numpy as np
+    import matplotlib.pyplot as plt
+    from matplotlib.patches import Patch
+    from copy import deepcopy
+
+    # --- 1. Generate the Occupancy Mask ---
+    occupancy = deepcopy(occupancy)
+    is_occupancy_visited = np.asarray(occupancy >= min_visited_value)
+    if is_occupancy_visited.ndim == 3:
+        is_occupancy_visited = np.any(is_occupancy_visited, axis=-1)
+
+    # --- 2. Setup Colors and Base Ratios ---
+    n_x_bins, n_y_bins, n_contexts = np.shape(p_x_given_n_by_context)
+    cmap = plt.get_cmap("tab10")
+    colors_rgba = np.array([cmap(j) for j in range(n_contexts)])
+    bin_sums = np.sum(p_x_given_n_by_context, axis=-1, keepdims=True)
+    safe_bin_sums = np.where(bin_sums == 0, 1, bin_sums)
+    ratios = p_x_given_n_by_context / safe_bin_sums 
+
+    # --- 3. Vectorized Dominant Context and Empirical Opacity ---
+    dominant_indices = np.argmax(ratios, axis=-1)
+    dominant_ratios = np.max(ratios, axis=-1)
+    chance_level = 1.0 / n_contexts
+    actual_max_ratio = np.max(dominant_ratios[is_occupancy_visited])
+    denominator = max((actual_max_ratio - chance_level), 1e-6)
+    scaled_alphas = (dominant_ratios - chance_level) / denominator
+    scaled_alphas = np.clip(scaled_alphas + 0.2, 0.0, 1.0) 
+    dominant_image = colors_rgba[dominant_indices]
+    dominant_image[..., 3] = scaled_alphas
+
+    # --- 4. Apply the Occupancy Mask ---
+    dominant_image[~is_occupancy_visited] = 0.0
+
+    # --- 5. Visualization ---
+    fig, ax = plt.subplots(figsize=(10, 8))
+    image_to_plot = np.transpose(dominant_image, (1, 0, 2))
+    cax = ax.imshow(image_to_plot, origin='lower', aspect='auto', interpolation='nearest')
+    # Thin lines at each x/y bin edge (imshow pixels are centered on integers)
+    ax.set_xticks(np.arange(-0.5, n_x_bins, 1), minor=True)
+    ax.set_yticks(np.arange(-0.5, n_y_bins, 1), minor=True)
+    ax.grid(which='minor', color='k', linewidth=0.25, alpha=0.35)
+    ax.tick_params(which='minor', bottom=False, left=False)
+    # Percent bias over uniform: ((dominant_ratio - chance) / chance) * 100
+    percent_bias_over_uniform = ((dominant_ratios - chance_level) / chance_level) * 100.0
+    has_nonzero_bias = is_occupancy_visited & (dominant_ratios > (chance_level + 1e-9)) & (np.squeeze(bin_sums, axis=-1) > 0)
+    for ix, iy in np.argwhere(has_nonzero_bias):
+        ax.text(ix, iy, f'{percent_bias_over_uniform[ix, iy]:.0f}', ha='center', va='center', fontsize=10, color='k', clip_on=True)
+
+    ## END for ix, iy in np.argwhere(has_nonzero_bias)...
+
+    ax.set_title(title, fontsize=14, pad=15)
+    ax.set_xlabel("X Bins", fontsize=12)
+    ax.set_ylabel("Y Bins", fontsize=12)
+    legend_elements = [Patch(facecolor=colors_rgba[i], edgecolor='k', label=f'Context {i}') for i in range(n_contexts)]
+    ax.legend(handles=legend_elements, loc='upper left', bbox_to_anchor=(1.02, 1), title="Contexts")
+    plt.tight_layout()
+    plt.show()
+
+    return (fig, ax)
+
+
+@function_attributes(short_name=None, tags=['figure', 'context', 'matplotlib', 'performance', 'decoder', 'kayla'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-07-13 18:10', related_items=['plot_maze_probability_histograms'])
+def plot_maze_probability_stacked_bar(context_probability_df: pd.DataFrame, maze_prob_col_names: list[str], active_context: Optional[IdentifyingContext] = None, title_string: Optional[str] = 'Maze Context Decoded Probabilities', subtitle_string: Optional[str] = None) -> tuple[plt.Figure, np.ndarray, dict]:
+    """
+    Plots one subplot column for each maze -- each subplot contains a vertically stacked bar graph showing the relative maze probabilities across different probe epochs (maze epochs).
+        - Each color represents a specific decoded maze context, consistent across all subplot columns.
+        - A solid black outline is drawn around the edge of the probability corresponding to the actual current maze.
+
+        - The most-likely decoded context produced by the context decoder for each epoch (computed by summing the relative proportion of time bins occuring on that track) agrees with the actual experienced (as expected).
+        - The introduction of the 3rd track (m_2) most strongly reduces the certainty of the context decoder, after which it remains relatively stable.
+        - The decoder shows two minor biases:
+            1) Biases toward conflation with the immedately preceeding or subsequently following maze
+            2) Precency/Recency effects -- tendency for conflation with the first two or last ewo epochs
+        - This suggests that temporal adjacency, independent of context, plays a role in decoding -- TODO: substantiate
+
+    When `active_context` is provided, adds publication flexitext title/subtitle header and session-context footer.
+
+    Usage:
+
+        from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import plot_maze_probability_stacked_bar
+
+        active_context = curr_active_pipeline.build_display_context_for_session('maze_context_decoded_probabilities')
+        fig, axes, artist_objects = plot_maze_probability_stacked_bar(context_probability_df=context_probability_df, maze_prob_col_names=maze_prob_col_names, active_context=active_context)
+
+    """
+    import matplotlib.patches as mpatches ## for legend
+    from flexitext import flexitext
+    from neuropy.utils.matplotlib_helpers import FormattedFigureText
+
+    n_mazes: int = len(maze_prob_col_names)
+    maze_ids = np.arange(n_mazes)
+
+    # Generate consistent colors for each maze
+    cmap = plt.get_cmap("tab10")
+    colors = [cmap(j) for j in range(n_mazes)]
+
+    # Apply 'constrained' layout here to automatically make room for the figure legend
+    fig, axes = plt.subplots(nrows=1, ncols=n_mazes, sharex=False, sharey=True) # , layout='constrained'
+
+    artist_objects = {'bars': [], 'legend': None, 'title_text_obj': None, 'footer_text_obj': None, 'text_formatter': None}
+
+    for i in maze_ids:
+        a_maze_col_name: str = maze_prob_col_names[i] 
+        curr_maze_df: pd.DataFrame = context_probability_df[context_probability_df['maze_id'] == i]
+        ax = axes[i]
+        
+        # Calculate the mean probability of each maze for this specific probe epoch
+        mean_probs = curr_maze_df[maze_prob_col_names].mean()
+        
+        a_maze_bar_artists = []
+        bottom = 0.0
+        for j, maze_col in enumerate(maze_prob_col_names):
+            val = mean_probs[maze_col]
+            
+            # Only add legend labels on the first iteration to prevent duplicates
+            label = maze_col if i == 0 else None
+            
+            # Highlight the current axes' track with a thicker border
+            is_current_track = (j == i)
+            edge_color = 'black' if is_current_track else None
+            line_width = 2.5 if is_current_track else 0
+            
+            a_bar_container = ax.bar(x=0, height=val, bottom=bottom, color=colors[j], label=label, edgecolor=edge_color, linewidth=line_width)
+
+
+            a_maze_bar_artists.append(a_bar_container)
+            bottom += val
+        ## END for j, maze_col in enumerate(maze_prob_col_names)...
+
+        ax.set_title(a_maze_col_name)
+        ax.set_xticks([]) 
+        artist_objects['bars'].append(a_maze_bar_artists)
+
+    ## END for i in maze_ids...
+
+    # Add the legend to the figure (tight_layout is no longer needed at the end)
+    # Explicitly create a list of Patch objects for the legend handles
+    legend_handles = [mpatches.Patch(color=colors[j], label=maze_prob_col_names[j]) for j in range(len(maze_prob_col_names))]
+    # Pass the explicit handles to the legend
+    artist_objects['legend'] = axes[-1].legend(handles=legend_handles, loc='center left', bbox_to_anchor=(1.05, 0.5), title="Probabilities")
+
+    ## Publication title / footer (flexitext) — only when session context is provided
+    if active_context is not None:
+        fig.suptitle('')
+        text_formatter = FormattedFigureText.init_from_margins(top_margin=0.72, left_margin=0.08, right_margin=0.82, bottom_margin=0.15)
+        text_formatter.setup_margins(fig)
+        artist_objects['text_formatter'] = text_formatter
+
+        if title_string is not None:
+            if subtitle_string is not None:
+                header_flexitext = f'<size:16>{title_string}</>\n<size:14><weight:bold>{subtitle_string}</></>'
+            else:
+                header_flexitext = f'<size:16>{title_string}</>'
+            artist_objects['title_text_obj'] = flexitext(0.01, 0.85, header_flexitext, va="bottom", xycoords="figure fraction")
+            if fig.canvas.manager is not None:
+                fig.canvas.manager.set_window_title(f'{title_string} - {active_context.get_description(separator=" | ")}')
+
+        artist_objects['footer_text_obj'] = text_formatter.add_flexitext_context_footer(active_context=active_context)
+
+    return fig, axes, artist_objects
+
+
+@function_attributes(short_name=None, tags=['figure', 'context', 'matplotlib', 'performance', 'decoder', 'kayla', 'per-epoch'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-07-15 16:00', related_items=['plot_maze_probability_stacked_bar', 'plot_maze_probability_histograms'])
+def plot_maze_probability_stacked_bar_by_epoch(context_probability_df: pd.DataFrame, maze_prob_col_names: list[str], active_context: Optional[IdentifyingContext] = None, title_string: Optional[str] = 'Maze Context Decoded Probabilities', subtitle_string: Optional[str] = None, group_width_proportional_to_num_bars: bool = True, include_summary_aggregate_bars: bool = True) -> tuple[plt.Figure, np.ndarray, dict]:
+    """
+    Plots one subplot column for each maze -- each subplot contains vertically stacked bars, one per decoded epoch
+    (lap/PBE/replay) that occurred during that maze, showing mean maze-context probabilities for that epoch.
+
+        - Each color represents a specific decoded maze context, consistent across all subplot columns.
+        - A thin black outline is drawn around the stack segment corresponding to the actual current maze.
+        - Figure width is 4x the matplotlib default so per-epoch bars remain readable.
+        - When ``group_width_proportional_to_num_bars`` is True (default), each maze subplot width scales with its epoch count.
+        - When ``include_summary_aggregate_bars`` is True (default), a maze-mean aggregate bar (same as ``plot_maze_probability_stacked_bar``)
+          is placed to the right of the per-epoch bars (~8x as thick), separated by a solid black vertical line.
+
+    Requires `decoded_epoch_idx` on `context_probability_df` (stamped by `_compute_all_epochs_all_maze_by_maze_context_marginals`).
+
+    When `active_context` is provided, adds publication flexitext title/subtitle header and session-context footer.
+
+    Usage:
+
+        from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import plot_maze_probability_stacked_bar_by_epoch
+
+        active_context = curr_active_pipeline.build_display_context_for_session('maze_context_decoded_probabilities_by_epoch')
+        fig, axes, artist_objects = plot_maze_probability_stacked_bar_by_epoch(context_probability_df=context_probability_df, maze_prob_col_names=maze_prob_col_names, active_context=active_context)
+
+    """
+    import matplotlib.patches as mpatches ## for legend
+    from matplotlib.offsetbox import AnchoredOffsetbox, DrawingArea, HPacker, TextArea
+    from matplotlib.patches import FancyBboxPatch
+    from flexitext import flexitext
+    from neuropy.utils.matplotlib_helpers import FormattedFigureText
+
+    if 'decoded_epoch_idx' not in context_probability_df.columns:
+        raise KeyError("context_probability_df is missing required column 'decoded_epoch_idx'. Ensure it was produced by `_compute_all_epochs_all_maze_by_maze_context_marginals` with per-epoch stamping.")
+
+    n_mazes: int = len(maze_prob_col_names)
+    maze_ids = np.arange(n_mazes)
+    correct_track_linewidth: float = 0.05  # thin outline so thin bars stay readable
+    epoch_bar_width: float = 0.8  # matplotlib default bar width
+    aggregate_bar_width: float = epoch_bar_width * 8.0  # ~8x as thick as individual epoch bars (4x * 2x)
+    aggregate_separator_gap: float = 0.55  # room for a vertical separator between last epoch and aggregate bar
+    aggregate_separator_linewidth: float = 1.5
+
+    # Generate consistent colors for each maze
+    cmap = plt.get_cmap("tab10")
+    colors = [cmap(j) for j in range(n_mazes)]
+
+    # Precompute per-maze epoch means / counts for proportional panel widths
+    epoch_means_by_maze: Dict[int, pd.DataFrame] = {}
+    maze_mean_probs_by_maze: Dict[int, pd.Series] = {}
+    n_epochs_by_maze: List[int] = []
+    for i in maze_ids:
+        curr_maze_df: pd.DataFrame = context_probability_df[context_probability_df['maze_id'] == i]
+        epoch_means: pd.DataFrame = curr_maze_df.groupby('decoded_epoch_idx')[maze_prob_col_names].mean().sort_index()
+        epoch_means_by_maze[i] = epoch_means
+        maze_mean_probs_by_maze[i] = curr_maze_df[maze_prob_col_names].mean()  # same aggregate as plot_maze_probability_stacked_bar
+        n_epochs_by_maze.append(max(len(epoch_means), 1))  # avoid zero-width panels for empty mazes
+
+    ## END for i in maze_ids...
+
+    # Extra x-span for separator gap + thick aggregate bar, expressed in epoch-center units (~1.0)
+    aggregate_x_span: float = (aggregate_separator_gap + aggregate_bar_width) if include_summary_aggregate_bars else 0.0
+    if group_width_proportional_to_num_bars:
+        width_ratios = [n + aggregate_x_span for n in n_epochs_by_maze]
+    else:
+        width_ratios = [1] * n_mazes
+
+    # 4x default figure width so thin per-epoch bars are visible across many mazes
+    default_fig_w, default_fig_h = plt.rcParams['figure.figsize']
+    fig_width: float = float(default_fig_w) * 4.0
+    fig, axes = plt.subplots(nrows=1, ncols=n_mazes, sharex=False, sharey=True, figsize=(fig_width, default_fig_h), gridspec_kw={'width_ratios': width_ratios})
+    if n_mazes == 1:
+        axes = np.array([axes])
+
+    artist_objects = {'bars': [], 'aggregate_bars': [], 'aggregate_separators': [], 'title_swatches': [], 'legend': None, 'title_text_obj': None, 'footer_text_obj': None, 'text_formatter': None, 'group_width_proportional_to_num_bars': group_width_proportional_to_num_bars, 'include_summary_aggregate_bars': include_summary_aggregate_bars, 'width_ratios': list(width_ratios)}
+
+    for i in maze_ids:
+        a_maze_col_name: str = maze_prob_col_names[i]
+        ax = axes[i]
+        epoch_means = epoch_means_by_maze[i]
+        epoch_idxs = epoch_means.index.to_numpy()
+        n_epochs_in_maze: int = len(epoch_idxs)
+
+        a_maze_bar_artists = []
+        for k, epoch_idx in enumerate(epoch_idxs):
+            mean_probs = epoch_means.loc[epoch_idx]
+            a_epoch_bar_artists = []
+            bottom = 0.0
+            for j, maze_col in enumerate(maze_prob_col_names):
+                val = mean_probs[maze_col]
+                label = maze_col if ((i == 0) and (k == 0)) else None
+                is_current_track = (j == i)
+                edge_color = 'black' if is_current_track else None
+                line_width = correct_track_linewidth if is_current_track else 0
+                a_bar_container = ax.bar(x=k, height=val, width=epoch_bar_width, bottom=bottom, color=colors[j], label=label, edgecolor=edge_color, linewidth=line_width)
+                a_epoch_bar_artists.append(a_bar_container)
+                bottom += val
+            ## END for j, maze_col in enumerate(maze_prob_col_names)...
+
+            a_maze_bar_artists.append(a_epoch_bar_artists)
+        ## END for k, epoch_idx in enumerate(epoch_idxs)...
+
+        a_aggregate_bar_artists = []
+        a_separator_artist = None
+        if include_summary_aggregate_bars:
+            # Place aggregate to the right of the last epoch bar; draw a solid black vertical separator in the gap
+            if n_epochs_in_maze > 0:
+                last_epoch_right: float = float(n_epochs_in_maze - 1) + (epoch_bar_width / 2.0)
+                separator_x: float = last_epoch_right + (aggregate_separator_gap / 2.0)
+                aggregate_x: float = last_epoch_right + aggregate_separator_gap + (aggregate_bar_width / 2.0)
+                a_separator_artist = ax.axvline(x=separator_x, color='black', linewidth=aggregate_separator_linewidth, ymin=0.0, ymax=1.0, zorder=5, clip_on=False)
+            else:
+                aggregate_x = 0.0
+            maze_mean_probs = maze_mean_probs_by_maze[i]
+            bottom = 0.0
+            for j, maze_col in enumerate(maze_prob_col_names):
+                val = maze_mean_probs[maze_col]
+                is_current_track = (j == i)
+                edge_color = 'black' if is_current_track else None
+                line_width = correct_track_linewidth if is_current_track else 0
+                a_bar_container = ax.bar(x=aggregate_x, height=val, width=aggregate_bar_width, bottom=bottom, color=colors[j], edgecolor=edge_color, linewidth=line_width)
+                a_aggregate_bar_artists.append(a_bar_container)
+                bottom += val
+            ## END for j, maze_col in enumerate(maze_prob_col_names)...
+
+        # Title: legend-style rounded color swatch to the left of the maze name
+        ax.set_title('')
+        swatch_area = DrawingArea(width=14, height=10, xdescent=0, ydescent=0)
+        swatch_patch = FancyBboxPatch((1.0, 1.0), width=12.0, height=8.0, boxstyle="round,pad=0.15,rounding_size=2.0", facecolor=colors[i], edgecolor='none', mutation_aspect=1.0)
+        swatch_area.add_artist(swatch_patch)
+        title_text_area = TextArea(a_maze_col_name, textprops=dict(color='black', size=10))
+        title_packer = HPacker(children=[swatch_area, title_text_area], align="center", pad=0, sep=4)
+        title_box = AnchoredOffsetbox(loc='lower center', child=title_packer, pad=0.0, borderpad=0.0, frameon=False, bbox_to_anchor=(0.5, 1.0), bbox_transform=ax.transAxes)
+        ax.add_artist(title_box)
+
+        if n_epochs_in_maze > 0:
+            # Sparse x ticks when many epochs; show all when few
+            if n_epochs_in_maze <= 8:
+                tick_positions = list(np.arange(n_epochs_in_maze))
+                tick_labels = [str(int(e)) for e in epoch_idxs]
+            else:
+                tick_positions = list(np.linspace(0, n_epochs_in_maze - 1, num=min(6, n_epochs_in_maze), dtype=int))
+                tick_labels = [str(int(epoch_idxs[p])) for p in tick_positions]
+            if include_summary_aggregate_bars:
+                tick_positions.append(aggregate_x)
+                tick_labels.append('μ')
+            ax.set_xticks(tick_positions)
+            ax.set_xticklabels(tick_labels, fontsize=7, rotation=45, ha='right')
+        elif include_summary_aggregate_bars:
+            ax.set_xticks([aggregate_x])
+            ax.set_xticklabels(['μ'], fontsize=7, rotation=45, ha='right')
+        else:
+            ax.set_xticks([])
+        ax.spines['top'].set_visible(False)
+        ax.spines['right'].set_visible(False)
+        artist_objects['bars'].append(a_maze_bar_artists)
+        artist_objects['aggregate_bars'].append(a_aggregate_bar_artists)
+        artist_objects['aggregate_separators'].append(a_separator_artist)
+        artist_objects['title_swatches'].append(title_box)
+
+    ## END for i in maze_ids...
+
+    legend_handles = [mpatches.Patch(color=colors[j], label=maze_prob_col_names[j]) for j in range(len(maze_prob_col_names))]
+    artist_objects['legend'] = axes[-1].legend(handles=legend_handles, loc='center left', bbox_to_anchor=(1.05, 0.5), title="Probabilities")
+
+    # Use most of the figure window width for subplot contents
+    _subplots_adjust_kwargs = dict(top=0.72, bottom=0.15, left=0.025, right=0.935, hspace=0.2, wspace=0.2)
+    fig.subplots_adjust(**_subplots_adjust_kwargs)
+
+    ## Publication title / footer (flexitext) — only when session context is provided
+    if active_context is not None:
+        fig.suptitle('')
+        text_formatter = FormattedFigureText.init_from_margins(top_margin=_subplots_adjust_kwargs['top'], left_margin=_subplots_adjust_kwargs['left'], right_margin=_subplots_adjust_kwargs['right'], bottom_margin=_subplots_adjust_kwargs['bottom'])
+        text_formatter.setup_margins(fig)
+        fig.subplots_adjust(hspace=_subplots_adjust_kwargs['hspace'], wspace=_subplots_adjust_kwargs['wspace'])  # setup_margins does not set spacing
+        artist_objects['text_formatter'] = text_formatter
+
+        if title_string is not None:
+            if subtitle_string is not None:
+                header_flexitext = f'<size:16>{title_string}</>\n<size:14><weight:bold>{subtitle_string}</></>'
+            else:
+                header_flexitext = f'<size:16>{title_string}</>'
+            artist_objects['title_text_obj'] = flexitext(0.01, 0.85, header_flexitext, va="bottom", xycoords="figure fraction")
+            if fig.canvas.manager is not None:
+                fig.canvas.manager.set_window_title(f'{title_string} - {active_context.get_description(separator=" | ")}')
+
+        artist_objects['footer_text_obj'] = text_formatter.add_flexitext_context_footer(active_context=active_context)
+
+    return fig, axes, artist_objects
+
+
+@function_attributes(short_name=None, tags=['figure', 'context', 'matplotlib', 'performance', 'decoder', 'kayla'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-07-13 18:24', related_items=['plot_maze_probability_stacked_bar'])
+def plot_maze_probability_histograms(context_probability_df: pd.DataFrame, maze_prob_col_names: list[str]) -> tuple[plt.Figure, np.ndarray]:
+    """
+    Plots horizontal histograms of maze probabilities across different probe epochs.
+
+    Usage:
+
+        from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import plot_maze_probability_histograms
+
+        # INPUTS: context_probability_df, maze_prob_col_names
+        fig, axes = plot_maze_probability_histograms(context_probability_df=context_probability_df, maze_prob_col_names=maze_prob_col_names)
+
+    """
+    n_mazes: int = len(maze_prob_col_names)
+    maze_ids = np.arange(n_mazes)
+    fig, axes = plt.subplots(nrows=1, ncols=n_mazes, sharex=False, sharey=True)
+    _common_hist_kwargs = dict(bins=25, orientation='horizontal')
+
+    for i in maze_ids:
+        a_maze_col_name: str = maze_prob_col_names[i] 
+        curr_maze_df: pd.DataFrame = context_probability_df[context_probability_df['maze_id'] == i]
+        ax = axes[i]
+        
+        ax.hist(curr_maze_df[a_maze_col_name].to_numpy(), **_common_hist_kwargs)
+        ax.set_title(a_maze_col_name)
+        
+    return fig, axes
+
+
+
+from math import factorial
+import matplotlib.cm as cm
+import matplotlib.colors as mcolors
+from matplotlib.patches import FancyBboxPatch
+from matplotlib.widgets import Slider, Button, RadioButtons, CheckButtons
+from neuropy.utils.matplotlib_helpers import FormattedFigureText
 from neuropy.utils.matplotlib_helpers import perform_update_title_subtitle
-from neuropy.utils.mixins.indexing_helpers import get_dict_subset
+from pyphoplacecellanalysis.Analysis.Decoder.reconstruction import BasePositionDecoder, BayesianPlacemapPositionDecoder
+from pyphoplacecellanalysis.Analysis.reliability import ReliabilityDecoderModifierMode, ReliabilityEstimationMode
+from pyphoplacecellanalysis.Analysis.Decoder.reconstruction_dst import BayesianPlacemapPositionDecoderDST
+from pyphoplacecellanalysis.General.Mixins.ExportHelpers import build_and_write_to_file, FileOutputManager, FigureOutputLocation, ContextToPathMode
+
+
+@metadata_attributes(short_name=None, tags=['figure', 'interactive', 'decoder', 'bayesian', 'intuition', '2D', 'matplotlib', 'DST'], input_requires=[], output_provides=[], uses=['DisjointPlacefieldsExploration.compute_unit_pair_least_overlapping'], used_by=['build_interactive_bayesian_2d_eqn_viewer'], creation_date='2026-07-17 13:00', related_items=['DisjointPlacefieldsExploration'])
+@define(slots=False, repr=False, eq=False)
+class InteractiveBayesian2DEquationDebugger:
+    """ Interactive 2D Bayesian / DST decode equation viewer.
+
+    Sliders set observed spike counts ``n_i``; panels show Poisson equation factors.
+
+    Decomposes the independent-Poisson place-cell likelihood used by ``neuropy_bayesian_prob``:
+
+        P(n|x) ∝ Π_i  (τ f_i(x))^{n_i} / n_i!  ·  exp(-τ f_i(x))
+        P(x|n) = L(x) / Σ_x L(x)   (uniform prior; occupancy ``P_x`` is unused)
+
+    Factor panels (power, exp, per-cell L, joint L) always show this Bayesian Poisson decomposition.
+    When ``decoder`` is a ``BayesianPlacemapPositionDecoderDST``, an extra mosaic row under each placefield
+    shows that cell's *uncustomized* per-cell ``L_i`` (``reliability_modifier_mode=IGNORE``, ``drop_negative_contributing_terms_mode=False``)
+    so it can be compared against the bottom per-cell ``L`` row, which uses the viewer's active customization options.
+
+    Layout (supports 1–10 active cells):
+        Top: per-cell placefields (raw Hz); always a ``R_i(x)`` row (populated when ``reliability_estimation_mode=POSITION_DEPENDENT``);
+        DST-only: uncustomized per-cell ``L_0``; per-cell likelihood terms (customized).
+        Bottom: posterior ``P(x|n)``, product power term, product exp term, joint ``L`` (optionally log10); DST adds conflict ``K``.
+        When there are more cells than bottom panels, each bottom panel spans multiple cell columns (widths need not match 1:1).
+    When ``n_i == 0``, that cell's term is ``exp(-τ f_i)`` (inverted relative to the ratemap — evidence from silence).
+
+    Usage:
+
+        from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import InteractiveBayesian2DEquationDebugger, build_interactive_bayesian_2d_eqn_viewer
+
+        maze_name = 'maze0'
+        decoder = curr_active_pipeline.computation_results[maze_name].computed_data['pf2D_Decoder']
+        # Or DST: from pyphoplacecellanalysis.Analysis.Decoder.reconstruction_dst import BayesianPlacemapPositionDecoderDST
+        # decoder = BayesianPlacemapPositionDecoderDST.init_from_stateful_decoder(pf2D_Decoder)
+        # Optional: seed from a DecodedFilterEpochsResult
+        # all_epochs_decoding_result = ...
+        fig, sliced_decoder, used_ids = build_interactive_bayesian_2d_eqn_viewer(decoder=decoder, neuron_ids=None, # None → most-disjoint pair; or (38, 49)
+            all_epochs_decoding_result=None, seed_epoch_idx=0, seed_t_bin_idx=0, max_spikes_per_cell=15, show_log_likelihood=True,
+            curr_active_pipeline=curr_active_pipeline)
+        plt.show()
+        # One-click: click "Export PNG", or:
+        # fig._bayes_eqn_ui['export_to_png']()
+
+        # Or construct the class directly:
+        # dbgr = InteractiveBayesian2DEquationDebugger(decoder=decoder, neuron_ids=(38, 49))
+        # fig, sliced_decoder, used_ids = dbgr.as_viewer_tuple()
+        # dbgr.export_to_png(export_path=Path('out/bayes_2d_debug.png'))
+
+    Returns (via ``as_viewer_tuple`` / wrapper):
+        (fig, sliced_decoder, neuron_ids): figure with live UI refs on ``fig._bayes_eqn_ui``, neuron-sliced decoder, resolved cell ids.
+    """
+    decoder: BayesianPlacemapPositionDecoder
+    neuron_ids: Optional[Union[List[int], Tuple[int, ...], int]] = field(default=None)
+
+    all_epochs_decoding_result: Optional[DecodedFilterEpochsResult] = field(default=None)
+    seed_epoch_idx: int = field(default=0)
+    seed_t_bin_idx: int = field(default=0)
+    max_spikes_per_cell: int = field(default=15)
+    show_log_likelihood: bool = field(default=True)
+    drop_negative_contributing_terms_mode: bool = field(default=True)
+    reliability_modifier_mode: ReliabilityDecoderModifierMode = field(default=ReliabilityDecoderModifierMode.IGNORE)
+    reliability_estimation_mode: ReliabilityEstimationMode = field(default=ReliabilityEstimationMode.PER_CELL)
+
+    # PNG export config ________________________________________________________________________________________________ #
+    curr_active_pipeline: Optional[Any] = field(default=None)
+    export_output_parent_path: Optional[Path] = field(default=None)
+    export_dpi_multiplier: float = field(default=2.0)
+    export_include_controls: bool = field(default=False)  # False → hide sliders/buttons in PNG (plots only)
+    last_export_png_path: Optional[Path] = field(default=None)
+
+
+    # Derived / UI state (populated in setup / buildUI) _______________________________________________________________ #
+    sliced: Optional[BayesianPlacemapPositionDecoder] = field(default=None)
+    is_dst: bool = field(default=False)
+    tau: Optional[float] = field(default=None)
+    tuning_curves: Optional[NDArray] = field(default=None)  # (n_cells, nx, ny)
+    n_cells: int = field(default=0)
+    aclu_list: List[int] = field(default=Factory(list))
+    xbin: Optional[NDArray] = field(default=None)
+    ybin: Optional[NDArray] = field(default=None)
+    peak_rates: Optional[NDArray] = field(default=None)
+    E_n: Optional[NDArray] = field(default=None)  ## expected number of spikes at peak
+    cell_cmaps: List[str] = field(default=Factory(list))
+    n: Optional[NDArray] = field(default=None)  ## current spike counts (n_cells,)
+
+    fig: Any = field(default=None)
+    ax_dict: Dict[str, Any] = field(default=Factory(dict))
+    ax_post: Any = field(default=None)
+    ax_pow: Any = field(default=None)
+    ax_exp: Any = field(default=None)
+    ax_L: Any = field(default=None)
+    ax_conflict_K: Any = field(default=None)  # DST-only: spatial conflict map
+
+    ax_cell_pf: List[Any] = field(default=Factory(list))
+    ax_cell_R: List[Any] = field(default=Factory(list))  # position-dependent reliability R_i(x) under each PF
+    ax_cell_L: List[Any] = field(default=Factory(list))
+    ax_cell_E: List[Any] = field(default=Factory(list))  # DST-only middle row (baseline / uncustomized L_0)
+    sliders: List[Any] = field(default=Factory(list))
+    slider_axes: List[Any] = field(default=Factory(list))
+    buttons: Optional[Tuple[Any, ...]] = field(default=None)
+    reliability_mode_radio: Any = field(default=None)
+    drop_negative_terms_check: Any = field(default=None)
+    estimation_mode_check: Any = field(default=None)
+    group_boxes: List[Any] = field(default=Factory(list))
+    text_formatter: Any = field(default=None)
+    ims: Dict[str, Any] = field(default=Factory(dict))
+    cmap_vmax: float = field(default=1.0)  # PF ratemap clim upper ([0, cmap_vmax]); posterior uses auto clim
+    cmap_vmax_slider: Any = field(default=None)
+    cmap_vmax_slider_ax: Any = field(default=None)
+    observed_cmap_nanmax: Optional[float] = field(default=None)  # nanmax of peak-normalized PF maps (for →max button)
+
+
+    def __attrs_post_init__(self):
+        """Basic validation, then call setup() and buildUI()."""
+        self.setup()
+        self.buildUI()
+
+
+    # ==================================================================================================================================================================================================================================================================================== #
+    # Helpers (classmethod)                                                                                                                                                                                                                                                                #
+    # ==================================================================================================================================================================================================================================================================================== #
+    @classmethod
+    def _orient_2d_for_imshow(cls, M: NDArray) -> NDArray:
+        """Match placefield / posterior display orientation used elsewhere."""
+        return np.fliplr(np.rot90(np.asarray(M, dtype=float), k=-1))
+
+
+    @classmethod
+    def _expand_mosaic_row(cls, labels: List[str], n_cols: int) -> List[str]:
+        """Pad/repeat labels so row length == n_cols (subplot_mosaic spanning).
+
+        When ``n_cols > len(labels)``, earlier panels get +1 span for any remainder so widths stay as even as possible.
+        """
+        n_labels: int = len(labels)
+        assert n_labels > 0, 'labels must be non-empty'
+        assert n_labels <= n_cols, f'Cannot expand {n_labels} labels into only {n_cols} columns; n_grid_cols must be >= n_factor_cols.'
+        if n_labels == n_cols:
+            return list(labels)
+        base, rem = divmod(n_cols, n_labels)
+        out: List[str] = []
+        for i, lab in enumerate(labels):
+            span = base + (1 if i < rem else 0)
+            out.extend([lab] * span)
+        ## END for i, lab in enumerate(labels)...
+
+        assert len(out) == n_cols
+        return out
+
+
+    @classmethod
+    def _poisson_factor_maps(cls, tuning_curves_xy: NDArray, spike_counts: NDArray, tau: float, drop_negative_contributing_terms_mode: bool = True,
+                             reliability_modifier_mode: Optional[ReliabilityDecoderModifierMode] = None, reliability_active: Optional[NDArray] = None, reliability_silent: Optional[NDArray] = None) -> Dict[str, Any]:
+        """Build per-factor 2D maps for the Poisson likelihood product.
+
+        tuning_curves_xy: (n_cells, n_x, n_y) in Hz
+        spike_counts:     (n_cells,)
+
+        Captures: drop_negative_contributing_terms_mode, reliability_modifier_mode
+
+        ``ReliabilityDecoderModifierMode.LIKELIHOOD_TEMPERING`` (power-prior): raise each cell's
+        likelihood factors to reliability α_i (active if n_i>0 else silent), then re-normalise the joint.
+        """
+        if reliability_modifier_mode is None:
+            reliability_modifier_mode = ReliabilityDecoderModifierMode.IGNORE
+
+        n_cells = tuning_curves_xy.shape[0]
+        assert len(spike_counts) == n_cells
+
+        # Avoid exact zeros so log/pow stay finite; matches "tiny floor" reality after smoothing
+        F = np.clip(np.nan_to_num(tuning_curves_xy, nan=0.0), 1e-12, None)  # (n_cells, nx, ny)
+        spatial_shape = F.shape[1:]
+
+        needs_raw_backup: bool = drop_negative_contributing_terms_mode
+        use_tempering: bool = (reliability_modifier_mode.value == ReliabilityDecoderModifierMode.LIKELIHOOD_TEMPERING.value)
+        if use_tempering:
+            assert (reliability_active is not None) and (reliability_silent is not None), f'LIKELIHOOD_TEMPERING requires reliability_active and reliability_silent.'
+            reliability_active = np.asarray(reliability_active, dtype=float)
+            reliability_silent = np.asarray(reliability_silent, dtype=float)
+            needs_raw_backup = True
+
+        power_term = np.ones(spatial_shape, dtype=float)  # Π (τ f_i)^{n_i}
+        exp_term = np.ones(spatial_shape, dtype=float)  # Π exp(-τ f_i)
+        factorial_term = 1.0
+        per_cell_L = []
+
+        ## unmodified versions:
+        if needs_raw_backup:
+            power_term_raw = np.ones(spatial_shape, dtype=float)  # Π (τ f_i)^{n_i}
+            exp_term_raw = np.ones(spatial_shape, dtype=float)  # Π exp(-τ f_i)
+            factorial_term_raw = 1.0
+            per_cell_L_raw = []
+
+
+        alphas = np.ones(n_cells, dtype=float)
+
+        for i in range(n_cells):
+            n_i = int(spike_counts[i])
+            tau_f = tau * F[i]
+            cell_power = np.power(tau_f, n_i)
+            cell_exp = np.exp(-tau_f)
+            cell_fac = 1.0 / float(factorial(n_i))
+            cell_L = cell_power * cell_exp * cell_fac
+
+            if needs_raw_backup:
+                cell_power_raw = deepcopy(cell_power)
+                cell_exp_raw = deepcopy(cell_exp)
+                cell_fac_raw = deepcopy(cell_fac)
+                cell_L_raw = cell_power_raw * cell_exp_raw * cell_fac_raw
+
+
+            if use_tempering:
+                ## Power-prior: L_i(x) ← L_i(x)^{α_i}  (equivalently raise each Poisson factor)
+                R_eff = reliability_active if (n_i > 0) else reliability_silent
+                if R_eff.ndim == 1:
+                    ## PER-CELL Reliability
+                    alpha_i = float(R_eff[i])
+                    alphas[i] = alpha_i
+
+                    ## 1D tempering by cell by raising to the power of alpha_i
+                    # cell_power = np.power(cell_power, alpha_i)
+                    # cell_exp = np.power(cell_exp, alpha_i)
+                    # cell_fac = np.power(cell_fac, alpha_i)
+
+                    effective_alpha: float = (1.0 + 3.0*(1.0 - alpha_i))
+                    cell_power = np.power(cell_power, effective_alpha)
+                    cell_exp = np.power(cell_exp, effective_alpha)
+                    cell_fac = np.power(cell_fac, effective_alpha)
+
+
+
+                elif R_eff.ndim >= 2:
+                    ## PER-CELL POSITION-DEPENDENT:
+                    alpha_i = R_eff[..., i].reshape(spatial_shape)
+                    alphas[i] = float(np.nanmean(alpha_i))
+
+                    ## Do true 2D tempering by position bin -- this is WAY more subtle isn't it?
+                    # cell_power = cell_power * alpha_i # #np.power(cell_power, alpha_i)
+                    cell_power = np.power(cell_power, alpha_i) ## elementwise power hopefully
+                    cell_exp = np.power(cell_exp, alpha_i)
+                    cell_fac = np.power(cell_fac, alpha_i)
+
+                else:
+                    raise ValueError(f'Unsupported reliability ndim={R_eff.ndim}; expected 1 (n_neurons,) or >=2 (*spatial_or_flat, n_neurons).')
+
+                cell_L = cell_power * cell_exp * cell_fac
+
+
+            per_cell_L.append(cell_L)
+            if needs_raw_backup:
+                per_cell_L_raw.append(cell_L_raw)
+
+            if drop_negative_contributing_terms_mode and (n_i == 0):
+                ## ignore terms that arise from having no spikes from this cell in the time bin:
+                # power_term *= cell_power
+                # exp_term *= cell_exp
+                # factorial_term *= cell_fac
+                pass
+
+            else:
+                power_term *= cell_power
+                exp_term *= cell_exp
+                factorial_term *= cell_fac
+
+                if needs_raw_backup:
+                    power_term_raw *= cell_power_raw
+                    exp_term_raw *= cell_exp_raw
+                    factorial_term_raw *= cell_fac_raw
+                    
+        ## END for i in range(n_cells)...
+
+        L = power_term * exp_term * factorial_term  # joint unnormalized likelihood
+        Z = np.nansum(L)
+        posterior = L / Z if Z > 0 else np.full_like(L, np.nan)
+
+        out_dict = {
+            'per_cell_L': per_cell_L,  # list of (nx, ny)
+            'power_term': power_term,  # Π (τf)^{n}
+            'exp_term': exp_term,  # Π e^{-τf}
+            'factorial_term': factorial_term,  # scalar Π 1/n!, or spatial map when POSITION_DEPENDENT tempering raises (1/n!)^{α(x)}
+            'L': L,  # unnormalized joint
+            'posterior': posterior,  # P(x|n)
+            'F': F,
+            'alphas': alphas,
+        }
+
+        if needs_raw_backup:
+            L_raw = power_term_raw * exp_term_raw * factorial_term_raw  # joint unnormalized likelihood
+            Z_raw = np.nansum(L_raw)
+            posterior_raw = L_raw / Z_raw if Z_raw > 0 else np.full_like(L_raw, np.nan)
+
+            out_dict.update({'per_cell_L_raw': per_cell_L_raw, 
+                'power_term_raw': power_term_raw, 'exp_term_raw': exp_term_raw, 'factorial_term_raw': factorial_term_raw,
+                'L_raw': L_raw, 'posterior_raw': posterior_raw,
+            })
+
+        return out_dict
+
+
+    @classmethod
+    def _reliability_map_for_cell(cls, reliability_arr: NDArray, cell_idx: int, spatial_shape) -> NDArray:
+        """Per-cell reliability as a spatial map: 1D broadcasts a scalar; 2D reshapes ``R[:, i]``."""
+        R = np.asarray(reliability_arr, dtype=float)
+        if R.ndim == 1:
+            return np.full(spatial_shape, float(R[cell_idx]))
+        elif R.ndim >= 2:
+            return R[..., cell_idx].reshape(spatial_shape)
+        else:
+            raise ValueError(f'Unsupported reliability ndim={R.ndim}; expected 1 (n_neurons,) or >=2 (*spatial_or_flat, n_neurons).')
+
+
+    @classmethod
+    def _dst_Ei_maps(cls, tuning_curves_xy: NDArray, spike_counts: NDArray, tau: float, reliability_active: NDArray, reliability_silent: NDArray) -> Dict[str, Any]:
+        """Per-cell Shafer mass maps matching ``BayesianPlacemapPositionDecoderDST.compute_posterior``.
+
+        E_i(x) = α · p_i(x) + (1 − α), with α = reliability_active[i] if n_i > 0 else reliability_silent[i]
+        (scalar for 1D reliability, spatial map for position-dependent 2D reliability).
+        Factorial cancels under normalization of L_i → p_i.
+        """
+        n_cells = tuning_curves_xy.shape[0]
+        assert len(spike_counts) == n_cells
+        F = np.clip(np.nan_to_num(tuning_curves_xy, nan=0.0), 1e-12, None)  # (n_cells, nx, ny)
+        spatial_shape = F.shape[1:]
+        n_bins = int(np.prod(spatial_shape))
+        reliability_active = np.asarray(reliability_active, dtype=float)
+        reliability_silent = np.asarray(reliability_silent, dtype=float)
+        per_cell_E = []
+        alphas = np.zeros(n_cells, dtype=float)
+
+        for i in range(n_cells):
+            n_i = int(spike_counts[i])
+            tau_f = tau * F[i]
+            L_i = np.power(tau_f, n_i) * np.exp(-tau_f)
+            Z_i = np.nansum(L_i)
+            if Z_i > 0:
+                p_i = L_i / Z_i
+            else:
+                p_i = np.full_like(L_i, 1.0 / float(n_bins))
+            R_eff = reliability_active if (n_i > 0) else reliability_silent
+            alpha_i = cls._reliability_map_for_cell(R_eff, i, spatial_shape)
+            alphas[i] = float(np.nanmean(alpha_i))
+            per_cell_E.append((alpha_i * p_i) + (1.0 - alpha_i))
+        ## END for i in range(n_cells)...
+
+        return {'per_cell_E': per_cell_E, 'alphas': alphas}
+
+
+    @classmethod
+    def _compute_conflict_map(cls, per_cell_E: List[NDArray]) -> Dict[str, Any]:
+        """Compute per-bin Dempster conflict from the E_i mass maps.
+
+        K(x) = 1 − Π_i E_i(x)  at each spatial bin (conflict is the mass assigned to ∅ before normalization).
+        Scalar K = Σ_x K(x) / n_bins (average conflict across space).
+        """
+        conflict_map = BayesianPlacemapPositionDecoderDST.iterative_intersection(*per_cell_E)
+
+        # conflict_map = np.ones_like(per_cell_E[0], dtype=float)
+        # for E_i in per_cell_E:
+        #     conflict_map *= E_i
+        # ## END for E_i in per_cell_E...
+        # conflict_map = 1.0 - conflict_map  # mass on ∅ per bin
+
+        K_scalar = float(np.nanmean(conflict_map))
+        return {'conflict_map': conflict_map, 'K': K_scalar}
+
+
+    @classmethod
+    def _imshow_map(cls, ax, M, xbin, ybin, title, cmap='viridis', log_scale: bool = False, vmin=None, vmax=None):
+        A = cls._orient_2d_for_imshow(M)
+        if log_scale:
+            A = np.log10(np.clip(A, 1e-30, None))
+        extent = (xbin[0], xbin[-1], ybin[0], ybin[-1])
+        im = ax.imshow(A, origin='lower', extent=extent, cmap=cmap, aspect='equal', vmin=vmin, vmax=vmax)
+        ax.set_title(title, fontsize=10)
+        # Thin dark-grey grid at xbin/ybin edges (all heatmap axes share this)
+        ax.set_xticks(xbin, minor=True)
+        ax.set_yticks(ybin, minor=True)
+        ax.set_xticks([])
+        ax.set_yticks([])
+        ax.grid(which='minor', color='0.25', linewidth=0.3, alpha=0.2)
+        ax.tick_params(which='both', left=False, bottom=False, labelleft=False, labelbottom=False)
+        for spine in ax.spines.values():
+            spine.set_visible(False)
+        ## END for spine in ax.spines.values()...
+
+        return im
+
+
+    @classmethod
+    def _add_axes_group_box(cls, fig, axes, *, pad: float = 0.008, edgecolor='0.55', linewidth: float = 1.2, zorder: float = -1):
+        """Draw a rounded figure-level outline around the union of the given axes' positions."""
+        positions = [ax.get_position() for ax in axes if ax is not None]
+        if len(positions) == 0:
+            return None
+        x0 = min(p.x0 for p in positions) - pad
+        y0 = min(p.y0 for p in positions) - pad
+        x1 = max(p.x1 for p in positions) + pad
+        y1 = max(p.y1 for p in positions) + pad
+        patch = FancyBboxPatch((x0, y0), x1 - x0, y1 - y0, boxstyle='round,pad=0.004', facecolor='none', edgecolor=edgecolor,
+                               linewidth=linewidth, transform=fig.transFigure, clip_on=False, zorder=zorder)
+        fig.add_artist(patch)
+        return patch
+
+
+    # ==================================================================================================================================================================================================================================================================================== #
+    # setup / buildUI / redraw                                                                                                                                                                                                                                                             #
+    # ==================================================================================================================================================================================================================================================================================== #
+    def setup(self):
+        """Resolve neuron ids, slice decoder, seed spike counts, compute derived arrays. No UI creation here."""
+        from pyphoplacecellanalysis.Analysis.Decoder.reconstruction_dst import BayesianPlacemapPositionDecoderDST
+
+        # Resolve cell pair
+        neuron_ids = self.neuron_ids
+        if neuron_ids is None:
+            pairs = DisjointPlacefieldsExploration.compute_unit_pair_least_overlapping(ratemap=self.decoder.ratemap)
+            neuron_ids = (int(pairs[0][0]), int(pairs[0][1]))
+            print(f'Using most-disjoint pair: {neuron_ids} (overlap={pairs[0][2]:.4g})')
+
+        elif isinstance(neuron_ids, int):
+            pairs = DisjointPlacefieldsExploration.compute_unit_pair_least_overlapping(ratemap=self.decoder.ratemap)
+            pair_idx: int = neuron_ids
+            neuron_ids = (int(pairs[pair_idx][0]), int(pairs[pair_idx][1]))
+            print(f'Using pair_idx {pair_idx}: neuron_ids: {neuron_ids} (overlap={pairs[pair_idx][2]:.4g})')
+
+        neuron_ids = tuple(int(x) for x in neuron_ids)
+        self.neuron_ids = neuron_ids
+
+        sliced: BayesianPlacemapPositionDecoder = self.decoder.get_by_id(list(neuron_ids), defer_compute_all=True)
+        is_dst: bool = isinstance(sliced, BayesianPlacemapPositionDecoderDST)
+        sliced.reliability_estimation_mode = self.reliability_estimation_mode
+        if is_dst and (getattr(sliced, 'reliability_active', None) is None):
+            self._ensure_sliced_reliability_metrics(sliced)  # populate α for titles / E_i; compute_posterior would do this lazily anyway
+
+        if (self.reliability_modifier_mode.value == ReliabilityDecoderModifierMode.LIKELIHOOD_TEMPERING.value) and (getattr(sliced, 'reliability_active', None) is None):
+            self._ensure_sliced_reliability_metrics(sliced)  # needed for power-prior tempering on Bayesian path
+
+        if self.reliability_estimation_mode.value == ReliabilityEstimationMode.POSITION_DEPENDENT.value:
+            self._ensure_sliced_reliability_metrics(sliced)
+
+        tau: float = float(sliced.time_bin_size)
+        tc = np.asarray(sliced.ratemap.tuning_curves, dtype=float)  # (n_cells, nx, ny)
+        n_cells, nx, ny = tc.shape
+        assert 1 <= n_cells <= 10, f'InteractiveBayesian2DEquationDebugger supports 1–10 cells for now; got n_cells={n_cells} (neuron_ids={neuron_ids}).'
+        aclu_list = list(map(int, sliced.ratemap.neuron_ids))
+        xbin, ybin = sliced.xbin, sliced.ybin
+        peak_rates = np.nanmax(tc.reshape(n_cells, -1), axis=1)
+        E_n = tau * peak_rates ## expected number of spikes
+
+        ## Use a real, repeatable colormap list for n_cells
+        # Generate a list of distinct colormaps for each cell
+        # Use a perceptually uniform colormap cycle (e.g., plasma, viridis, turbo, etc.)
+        # Here we use tab10 colors applied as overlays to "Greens", "Reds", etc.
+        base_cmaps = ['Greens', 'Reds', 'Blues', 'Purples', 'Oranges', 'PuRd', 'YlGn', 'BuGn', 'YlOrRd', 'PuBu']
+        # If n_cells > len(base_cmaps), cycle
+        cell_cmaps = [base_cmaps[i % len(base_cmaps)] for i in range(n_cells)]
+
+        # Seed spike counts
+        if self.all_epochs_decoding_result is not None:
+            spk = self.all_epochs_decoding_result.spkcount[self.seed_epoch_idx]  # (n_neurons_full, n_tbins) OR already sliced?
+            # Prefer matching by neuron id against the *full* decoder if shapes differ:
+            try:
+                full_ids = np.asarray(self.decoder.neuron_IDs)
+                row_idx = [int(np.where(full_ids == a)[0][0]) for a in aclu_list]
+                n0 = np.asarray(spk[row_idx, self.seed_t_bin_idx], dtype=int)
+                print(f'Seeded n from epoch={self.seed_epoch_idx}, t_bin={self.seed_t_bin_idx}: {dict(zip(aclu_list, n0))}')
+            except Exception as e:
+                print(f'Could not seed from decoding result ({e}); starting at n=1 for each cell.')
+                n0 = np.ones(n_cells, dtype=int)
+        else:
+            n0 = np.ones(n_cells, dtype=int)
+
+        self.sliced = sliced
+        self.is_dst = is_dst
+        self.tau = tau
+        self.tuning_curves = tc
+        self.n_cells = int(n_cells)
+        self.aclu_list = aclu_list
+        self.xbin = xbin
+        self.ybin = ybin
+        self.peak_rates = peak_rates
+        self.E_n = E_n
+        self.cell_cmaps = cell_cmaps
+        self.n = n0.copy()
+        self.ims = {}
+
+
+    def buildUI(self):
+        """Create figure, mosaic, sliders/buttons, connect callbacks, initial redraw."""
+        n_cells = self.n_cells
+        assert 1 <= n_cells <= 10, f'InteractiveBayesian2DEquationDebugger supports 1–10 cells for now; got n_cells={n_cells}.'
+        pad: int
+        n_factor_cols: int = 5 if self.is_dst else 4  # posterior, power, exp, L (or logL), [conflict_K for DST]
+        n_grid_cols: int = max(n_factor_cols, n_cells)  # room for one column per cell (or factor panels when fewer cells)
+        pad = max(n_grid_cols - n_cells, 0)
+
+        # Slider/control band sizing (figure fraction): pitch must clear Slider thumbs so tracks don't overlap
+        slider_h: float = 0.022
+        slider_gap: float = 0.018  # vertical gap between slider axes (thumbs extend past ax height)
+        slider_pitch: float = slider_h + slider_gap
+        controls_bottom: float = 0.018
+        controls_top_pad: float = 0.018
+        controls_band_h: float = (n_cells + 1) * slider_pitch + controls_top_pad  # +1 row for PF cmap vmax slider
+        mosaic_bottom: float = controls_bottom + controls_band_h + 0.02
+        fig_h: float = 6.4 + max(mosaic_bottom, 0.14) * 7.0 + 0.45 * max(0, n_cells - 2)
+        fig_h = fig_h + 0.7  # bump for R_i(x) row under PF
+        if self.is_dst:
+            fig_h = fig_h + 0.9  # bump for extra E_i / L_0 row
+        # Soften width for many columns (~3.2"/col up to 8 cols; ~28" total at 10)
+        fig_w: float = min(3.2, 28.0 / float(n_grid_cols)) * float(n_grid_cols)
+
+        fig = plt.figure(figsize=(fig_w, fig_h), constrained_layout=False)
+
+        ## INPUTS: fig — cell columns + pad; bottom factor row spans the same grid (labels may repeat)
+        pf_row = [f"cell_{chr(97 + i)}_pf" for i in range(n_cells)] + ["."] * pad
+        R_row = [f"cell_{chr(97 + i)}_R" for i in range(n_cells)] + ["."] * pad  # R_i(x) under each PF
+        L_row = [f"cell_{chr(97 + i)}_exp_term" for i in range(n_cells)] + ["."] * pad
+        factor_labels = ["decoded_posterior", "term0", "term1", "joint_likelihood"]
+        if self.is_dst:
+            factor_labels = ["decoded_posterior", "term0", "term1", "joint_likelihood", "conflict_K"]
+        factor_row = self._expand_mosaic_row(factor_labels, n_grid_cols)
+
+        # Figure layout: PF + R(x) (+ DST baseline L_0) + per-cell L (custom); then posterior + factors (+ conflict for DST); sliders below
+        if self.is_dst:
+            E_row = [f"cell_{chr(97 + i)}_E" for i in range(n_cells)] + ["."] * pad  # DST only: baseline L_0 row
+            mosaic_layout = [pf_row, R_row, E_row, L_row, factor_row]
+            height_ratios = [3.0, 2.4, 2.8, 3.0, 3.2]
+        else:
+            mosaic_layout = [pf_row, R_row, L_row, factor_row]
+            height_ratios = [3.0, 2.4, 3.0, 3.2]
+
+        ax_dict = fig.subplot_mosaic(
+            mosaic_layout,
+            height_ratios=height_ratios,
+            width_ratios=[1] * n_grid_cols,
+            gridspec_kw=dict(hspace=0.45, wspace=0.25, top=0.90, bottom=mosaic_bottom, left=0.04, right=0.98),
+        )
+
+        mode_label = 'DST' if self.is_dst else 'Bayesian'
+        title_string = f"{mode_label} Place Cell Decoding Debugger: Neuron(s) {self.neuron_ids}"
+        subtitle_string = None # "Place fields, expected spike counts, and likelihood terms across spatial bins"
+
+        perform_update_title_subtitle(fig=fig, ax=ax_dict, title_string=title_string, subtitle_string=subtitle_string)
+
+        # `flexitext` version:
+        text_formatter = FormattedFigureText(fig=fig)
+        plt.title('')
+        plt.suptitle('')
+        text_formatter.setup_margins(fig)
+        text_formatter.set_title(title=title_string)
+
+        ax_post = ax_dict['decoded_posterior']
+        ax_pow = ax_dict['term0']
+        ax_exp = ax_dict['term1']
+        ax_L = ax_dict['joint_likelihood']
+
+        # Per-cell axes: 'cell_a_pf', 'cell_b_pf', ... (up to 10 via chr(97+i))
+        ax_cell_pf = [ax_dict.get(f'cell_{chr(97 + i)}_pf') for i in range(n_cells)]
+        ax_cell_R = [ax_dict.get(f'cell_{chr(97 + i)}_R') for i in range(n_cells)]
+        ax_cell_L = [ax_dict.get(f'cell_{chr(97 + i)}_exp_term') for i in range(n_cells)]
+        ax_cell_E = [ax_dict.get(f'cell_{chr(97 + i)}_E') for i in range(n_cells)] if self.is_dst else []
+        ax_conflict_K = ax_dict.get('conflict_K', None)
+
+        self.fig = fig
+        self.ax_dict = ax_dict
+        self.ax_post = ax_post
+        self.ax_pow = ax_pow
+        self.ax_exp = ax_exp
+        self.ax_L = ax_L
+        self.ax_conflict_K = ax_conflict_K
+        self.ax_cell_pf = ax_cell_pf
+        self.ax_cell_R = ax_cell_R
+        self.ax_cell_L = ax_cell_L
+        self.ax_cell_E = ax_cell_E
+        self.text_formatter = text_formatter
+
+        # Figure-level group boxes: per-cell columns + bottom factor row (survive ax.cla in redraw)
+        group_boxes = []
+        for i in range(n_cells):
+            cell_axes = [ax_cell_pf[i], ax_cell_R[i], ax_cell_L[i]]
+            if self.is_dst and (i < len(ax_cell_E)):
+                cell_axes.insert(2, ax_cell_E[i])  # after PF + R, before custom L
+            cell_edge = cm.get_cmap(self.cell_cmaps[i])(0.75)
+            box = self._add_axes_group_box(fig, cell_axes, edgecolor=cell_edge)
+            if box is not None:
+                group_boxes.append(box)
+        ## END for i in range(n_cells)...
+
+        factor_axes = [ax_post, ax_pow, ax_exp, ax_L]
+        if ax_conflict_K is not None:
+            factor_axes.append(ax_conflict_K)
+        factor_box = self._add_axes_group_box(fig, factor_axes, edgecolor='0.45')
+        if factor_box is not None:
+            group_boxes.append(factor_box)
+        self.group_boxes = group_boxes
+
+        # Left column: reliability radio + drop-n=0 + pos-dep R checkboxes — narrow so it clears slider labels
+        mode_names = ReliabilityDecoderModifierMode.list_names()
+        # Short display labels (full enum names are too wide for the left column)
+        radio_display_labels = ['IGNORE', 'TEMPERING'] if mode_names == ['IGNORE', 'LIKELIHOOD_TEMPERING'] else mode_names
+        radio_label_to_mode = {'IGNORE': 'IGNORE', 'TEMPERING': 'LIKELIHOOD_TEMPERING', **{n: n for n in mode_names}}
+        active_mode_idx = mode_names.index(self.reliability_modifier_mode.name)
+        check_h: float = 0.038
+        check_gap: float = 0.008
+        radio_h: float = max(0.085, min(0.12, n_cells * slider_pitch))
+        left_col_x: float = 0.01
+        left_col_w: float = 0.095  # was 0.14; keep clear of slider labels
+        left_col_h: float = radio_h + 2.0 * (check_gap + check_h)
+        left_col_y: float = controls_bottom + max(0.0, ((n_cells + 1) * slider_pitch - left_col_h) * 0.5)
+        ax_check = fig.add_axes([left_col_x, left_col_y, left_col_w, check_h])
+        drop_negative_terms_check = CheckButtons(ax_check, ['drop n=0'], [bool(self.drop_negative_contributing_terms_mode)])
+        for label in drop_negative_terms_check.labels:
+            label.set_fontsize(6)
+        ## END for label in drop_negative_terms_check.labels...
+        drop_negative_terms_check.on_clicked(self.on_drop_negative_terms)
+        self.drop_negative_terms_check = drop_negative_terms_check
+
+        ax_check_est = fig.add_axes([left_col_x, left_col_y + check_h + check_gap, left_col_w, check_h])
+        want_pos_dep: bool = (self.reliability_estimation_mode.value == ReliabilityEstimationMode.POSITION_DEPENDENT.value)
+        estimation_mode_check = CheckButtons(ax_check_est, ['pos-dep R'], [bool(want_pos_dep)])
+        for label in estimation_mode_check.labels:
+            label.set_fontsize(6)
+        ## END for label in estimation_mode_check.labels...
+        estimation_mode_check.on_clicked(self.on_estimation_mode)
+        self.estimation_mode_check = estimation_mode_check
+
+        ax_radio = fig.add_axes([left_col_x, left_col_y + 2.0 * (check_h + check_gap), left_col_w, radio_h])
+        reliability_mode_radio = RadioButtons(ax_radio, radio_display_labels, active=active_mode_idx)
+        for label in reliability_mode_radio.labels:
+            label.set_fontsize(6)
+        ## END for label in reliability_mode_radio.labels...
+        ax_radio.set_title('reliability', fontsize=6, pad=2)
+        reliability_mode_radio.on_clicked(lambda lab, _map=radio_label_to_mode: self.on_reliability_mode(_map.get(lab, lab)))
+        self.reliability_mode_radio = reliability_mode_radio
+
+        # Sliders — start right of left column; PF cmap vmax on bottom row; n-sliders stacked above
+        slider_left: float = 0.20  # was 0.17; room for n[...] labels after narrower left column
+        slider_w: float = 0.48  # leave room for →max button before action column at 0.88
+        slider_axes = []
+        sliders = []
+        for i, aclu in enumerate(self.aclu_list):
+            y_s = controls_bottom + slider_pitch * (n_cells - i)  # leave bottom row for PF cmap vmax
+            ax_s = fig.add_axes([slider_left, y_s, slider_w, slider_h])
+            cell_cmap = cm.get_cmap(self.cell_cmaps[i])
+            marker_color = cell_cmap(0.75)
+            track_color = cell_cmap(0.22)
+            s = Slider(ax_s, f'n[{aclu}]', 0, self.max_spikes_per_cell, valinit=int(self.n[i]), valstep=1, valfmt='%0.0f',
+                    color=marker_color, track_color=track_color, initcolor='none',
+                    handle_style=dict(facecolor=marker_color, edgecolor=marker_color, size=8))
+            s.vline.set_visible(False)
+            s.label.set_color(marker_color)
+            s.valtext.set_color(marker_color)
+            ax_s.axvline(np.clip(float(self.E_n[i]), 0, self.max_spikes_per_cell), color=marker_color, linewidth=1.0, alpha=0.85, zorder=5)
+            slider_axes.append(ax_s)
+            sliders.append(s)
+        ## END for i, aclu in enumerate(self.aclu_list)...
+
+        self.slider_axes = slider_axes
+        self.sliders = sliders
+
+        for s in sliders:
+            s.on_changed(self.on_slider)
+        ## END for s in sliders...
+
+        ax_cmap = fig.add_axes([slider_left, controls_bottom, slider_w, slider_h])
+        cmap_vmax_slider = Slider(ax_cmap, 'PF cmap vmax', 0.01, 1.0, valinit=float(self.cmap_vmax), valfmt='%0.2f')
+        cmap_vmax_slider.on_changed(self.on_cmap_vmax)
+        self.cmap_vmax_slider_ax = ax_cmap
+        self.cmap_vmax_slider = cmap_vmax_slider
+
+        # Button immediately right of PF cmap vmax slider: snap PF clim to observed PF nanmax
+        cmap_btn_left: float = slider_left + slider_w + 0.015  # ~0.695
+        cmap_btn_w: float = 0.10
+        ax_btn_nanmax = fig.add_axes([cmap_btn_left, controls_bottom, cmap_btn_w, max(slider_h, 0.028)])
+        btn_nanmax = Button(ax_btn_nanmax, '→max')
+        btn_nanmax.on_clicked(lambda _e: self.set_cmap_vmax_to_observed_nanmax())
+
+        # Right-aligned vertical action stack (Export PNG, n=0, vmax=1, …) — clears slider valtext
+        btn_left: float = 0.88
+        btn_w: float = 0.10
+        btn_h: float = 0.04
+        btn_gap: float = 0.006
+        action_specs = [
+            ('Export PNG', lambda _e: self.export_to_png()),
+            ('n=0', lambda _e: self.set_all(np.zeros(n_cells))),
+            ('vmax=1', lambda _e: self.reset_cmap_vmax()),
+        ]
+        y0: float = controls_bottom + (n_cells + 1) * slider_pitch - btn_h
+        created_buttons = [btn_nanmax]
+        for i, (label, callback) in enumerate(action_specs):
+            y_i = max(controls_bottom, y0 - i * (btn_h + btn_gap))
+            ax_btn = fig.add_axes([btn_left, y_i, btn_w, btn_h])
+            btn = Button(ax_btn, label)
+            btn.on_clicked(callback)
+            created_buttons.append(btn)
+        ## END for i, (label, callback) in enumerate(action_specs)...
+
+        self.buttons = tuple(created_buttons)
+
+        self.redraw()
+
+        # Keep refs alive
+        fig._bayes_eqn_ui = dict(
+            sliders=sliders, buttons=self.buttons, reliability_mode_radio=self.reliability_mode_radio,
+            drop_negative_terms_check=self.drop_negative_terms_check,
+            estimation_mode_check=self.estimation_mode_check,
+            cmap_vmax_slider=self.cmap_vmax_slider,
+            group_boxes=self.group_boxes,
+            sliced=self.sliced, neuron_ids=self.neuron_ids,
+            is_dst=self.is_dst, ax_cell_E=ax_cell_E, ax_cell_R=ax_cell_R, ax_conflict_K=ax_conflict_K,
+            reliability_active=getattr(self.sliced, 'reliability_active', None),
+            reliability_silent=getattr(self.sliced, 'reliability_silent', None),
+            reliability_estimation_mode=self.reliability_estimation_mode.name,
+            debugger=self,
+            export_to_png=self.export_to_png,
+            reset_cmap_vmax=self.reset_cmap_vmax,
+            set_cmap_vmax_to_observed_nanmax=self.set_cmap_vmax_to_observed_nanmax,
+        )
+
+
+    def redraw(self):
+        """ called to recalculate and redraw everything when the number of spikes change
+
+        Uses: self.n,
+
+        """
+        n = self.n ## number of spikes
+        parts = self._poisson_factor_maps(self.tuning_curves, n, self.tau, drop_negative_contributing_terms_mode=self.drop_negative_contributing_terms_mode,
+                                         reliability_modifier_mode=self.reliability_modifier_mode, reliability_active=getattr(self.sliced, 'reliability_active', None), reliability_silent=getattr(self.sliced, 'reliability_silent', None)) ## recompute
+
+        axes_to_clear = [self.ax_post, self.ax_pow, self.ax_exp, self.ax_L, *self.ax_cell_pf, *self.ax_cell_R]
+        if self.ax_conflict_K is not None:
+            axes_to_clear.append(self.ax_conflict_K)
+        for ax in axes_to_clear:
+            ax.cla()
+        ## END for ax in axes_to_clear...
+
+        for ax in self.ax_cell_L:
+            ax.cla()
+        ## END for ax in self.ax_cell_L...
+
+        for ax in self.ax_cell_E:
+            ax.cla()
+        ## END for ax in self.ax_cell_E...
+
+        vmax = float(self.cmap_vmax)
+        post_title = r'Decoded $P(x\mid n)$'
+        self.ims = {}
+        self.ims['post'] = self._imshow_map(self.ax_post, parts['posterior'], self.xbin, self.ybin, post_title)  # auto clim (posterior scale ≠ PF)
+        self._imshow_map(self.ax_pow, parts['power_term'], self.xbin, self.ybin, r'$\prod_i (\tau f_i)^{n_i}$', cmap='magma')
+        self._imshow_map(self.ax_exp, parts['exp_term'], self.xbin, self.ybin, r'$\prod_i e^{-\tau f_i}$', cmap='cividis')
+        if self.show_log_likelihood:
+            self._imshow_map(self.ax_L, parts['L'], self.xbin, self.ybin, r'$\log_{10} L(x)$ (joint)', cmap='plasma', log_scale=True)
+        else:
+            self._imshow_map(self.ax_L, parts['L'], self.xbin, self.ybin, r'$L(x)$ (unnormalized)', cmap='plasma')
+
+
+
+        ## Place Cells (peak-normalized so PF cmap_vmax ∈ [0,1] is meaningful)
+        spatial_shape = self.tuning_curves.shape[1:]
+        rel_active = getattr(self.sliced, 'reliability_active', None)
+        rel_silent = getattr(self.sliced, 'reliability_silent', None)
+        pf_norm_nanmaxes: List[float] = []
+        for i, ax in enumerate(self.ax_cell_pf):
+            cmap = self.cell_cmaps[i]
+            pf_title = f'PF aclu={self.aclu_list[i]}  peak={self.peak_rates[i]:.1f}Hz  n={n[i]}'
+            if (rel_active is not None):
+                R_i = self._reliability_map_for_cell(np.asarray(rel_active, dtype=float), i, spatial_shape)
+                alpha_mean = float(np.nanmean(R_i))
+                if getattr(self.sliced, 'should_discount_silence', False) and (rel_silent is not None):
+                    R_s = self._reliability_map_for_cell(np.asarray(rel_silent, dtype=float), i, spatial_shape)
+                    pf_title += rf'  $\langle\alpha\rangle$={alpha_mean:.2f}  $\langle\alpha_{{silent}}\rangle$={float(np.nanmean(R_s)):.2f}'
+                else:
+                    pf_title += rf'  $\langle\alpha\rangle$={alpha_mean:.2f}'
+            if vmax < 1.0:
+                pf_title = pf_title + f'  clim=[0, {vmax:.3g}]'
+            pf_norm = self.tuning_curves[i] / max(float(self.peak_rates[i]), 1e-12)
+            pf_norm_nanmaxes.append(float(np.nanmax(pf_norm)))
+            self.ims[f'pf_{i}'] = self._imshow_map(ax, pf_norm, self.xbin, self.ybin, pf_title, cmap=cmap, vmin=0.0, vmax=vmax)
+            an_E_n = self.E_n[i] # tau * peak_rates[i]
+            # ax.set_xlabel(rf'$\mathbb{{E}}[n]$ at peak $=\tau f_{{peak}}={an_E_n:.2f}$', fontsize=8)
+            ax.set_xlabel(rf'$\mathbb{{E}}[n]$ at peak ${an_E_n:.2f}$ spikes/tbin', fontsize=8)
+
+        ## END for i, ax in enumerate(self.ax_cell_pf)...
+
+        self.observed_cmap_nanmax = float(np.nanmax(pf_norm_nanmaxes)) if len(pf_norm_nanmaxes) > 0 else 1.0
+
+        ## Position-dependent reliability maps under each PF (populated when estimation mode is POSITION_DEPENDENT)
+        for i, ax in enumerate(self.ax_cell_R):
+            cmap = self.cell_cmaps[i]
+            if (self.reliability_estimation_mode.value == ReliabilityEstimationMode.POSITION_DEPENDENT.value) and (rel_active is not None) and (np.asarray(rel_active).ndim >= 2):
+                use_silent: bool = (int(n[i]) == 0) and bool(getattr(self.sliced, 'should_discount_silence', False)) and (rel_silent is not None)
+                R_src = rel_silent if use_silent else rel_active
+                R_map = self._reliability_map_for_cell(np.asarray(R_src, dtype=float), i, spatial_shape)
+                r_lbl = r'$R_{\mathrm{silent}}$' if use_silent else r'$R$'
+                self.ims[f'R_{i}'] = self._imshow_map(ax, R_map, self.xbin, self.ybin, rf'{r_lbl}[{self.aclu_list[i]}]$(x)$', cmap=cmap, vmin=0.0, vmax=1.0)
+            else:
+                ax.set_title(rf'$R$ (PER_CELL)', fontsize=10)
+                ax.set_xticks([])
+                ax.set_yticks([])
+                for spine in ax.spines.values():
+                    spine.set_visible(False)
+                ## END for spine in ax.spines.values()...
+        ## END for i, ax in enumerate(self.ax_cell_R)...
+
+        if self.is_dst and (len(self.ax_cell_E) > 0):
+            # Middle row: uncustomized per-cell L (IGNORE reliability; keep silence / n=0 terms)
+            baseline_parts = self._poisson_factor_maps(self.tuning_curves, n, self.tau, drop_negative_contributing_terms_mode=False,
+                                                      reliability_modifier_mode=ReliabilityDecoderModifierMode.IGNORE)
+            for i, ax in enumerate(self.ax_cell_E):
+                cmap = self.cell_cmaps[i]
+                self._imshow_map(ax, baseline_parts['per_cell_L'][i], self.xbin, self.ybin, rf'$L_0[{self.aclu_list[i]}]$ uncustomized', cmap=cmap)
+            ## END for i, ax in enumerate(self.ax_cell_E)...
+
+            # Conflict K panel still uses DST E_i mass maps
+            if self.ax_conflict_K is not None:
+                reliability_active = np.asarray(self.sliced.reliability_active, dtype=float)
+                reliability_silent = np.asarray(getattr(self.sliced, 'reliability_silent', None), dtype=float) if getattr(self.sliced, 'reliability_silent', None) is not None else np.ones_like(reliability_active)
+                ei_parts = self._dst_Ei_maps(self.tuning_curves, n, self.tau, reliability_active=reliability_active, reliability_silent=reliability_silent)
+                self.ax_conflict_K.cla()
+                conflict_parts = self._compute_conflict_map(ei_parts['per_cell_E'])
+                self._imshow_map(self.ax_conflict_K, conflict_parts['conflict_map'], self.xbin, self.ybin, rf'Conflict $K={conflict_parts["K"]:.3f}$', cmap='hot') # , vmin=0.0, vmax=1.0
+
+        for i, ax in enumerate(self.ax_cell_L):
+            cmap = self.cell_cmaps[i]
+            self._imshow_map(ax, parts['per_cell_L'][i], self.xbin, self.ybin, rf'L[{self.aclu_list[i]}] custom: $((\tau f)^{n[i]}/{n[i]}!)\,e^{{-\tau f}}$', cmap=cmap)
+        ## END for i, ax in enumerate(self.ax_cell_L)...
+
+        mode_label = 'DST' if self.is_dst else 'Bayesian'
+        n_str = ', '.join([f'{a}:{ni}' for a, ni in zip(self.aclu_list, n)])
+        ml_flat = np.nanargmax(parts['posterior'])
+        ml_ij = np.unravel_index(ml_flat, parts['posterior'].shape)
+        # POSITION_DEPENDENT tempering makes factorial_term spatial ((1/n!)^{α(x)}); title shows nanmean
+        fac_term = np.asarray(parts['factorial_term'], dtype=float)
+        fac_disp = float(np.nanmean(fac_term)) if (fac_term.ndim > 0) else float(fac_term)
+        self.fig.suptitle(rf'{mode_label} 2D decode intuition  |  $\tau={self.tau}$s  |  n=[{n_str}]  |  MAP bin (x,y)_idx={ml_ij}  |  $\prod 1/n!$={fac_disp:.3g}  |  rel={self.reliability_modifier_mode.name}  |  est={self.reliability_estimation_mode.name}', fontsize=11)
+        self.fig.canvas.draw_idle()
+
+
+    def on_slider(self, _=None):
+        self.n = np.array([int(s.val) for s in self.sliders], dtype=int)
+        self.redraw()
+
+
+    def on_cmap_vmax(self, val=None):
+        """Slider callback: update PF ratemap clim upper bound without full recompute when images exist. Posterior clim is unaffected."""
+        vmax = float(self.cmap_vmax_slider.val) if self.cmap_vmax_slider is not None else float(val if val is not None else self.cmap_vmax)
+        self.cmap_vmax = vmax
+        has_pf_ims: bool = bool(self.ims) and any(self.ims.get(f'pf_{i}') is not None for i in range(len(self.ax_cell_pf)))
+        if has_pf_ims:
+            for i, ax in enumerate(self.ax_cell_pf):
+                im_pf = self.ims.get(f'pf_{i}')
+                if im_pf is not None:
+                    im_pf.set_clim(0.0, vmax)
+                # Refresh clim hint in PF title (keep peak/n/α prefix from last redraw)
+                title = ax.get_title()
+                if '  clim=[' in title:
+                    title = title.split('  clim=[')[0]
+                if vmax < 1.0:
+                    title = title + f'  clim=[0, {vmax:.3g}]'
+                ax.set_title(title, fontsize=10)
+            ## END for i, ax in enumerate(self.ax_cell_pf)...
+
+            self.fig.canvas.draw_idle()
+        else:
+            self.redraw()
+
+
+    def reset_cmap_vmax(self):
+        """Reset PF ratemap clim to [0, 1]. Posterior clim is unaffected."""
+        if self.cmap_vmax_slider is not None:
+            self.cmap_vmax_slider.set_val(1.0)
+        else:
+            self.cmap_vmax = 1.0
+            self.redraw()
+
+
+    def set_cmap_vmax_to_observed_nanmax(self):
+        """Set PF clim upper bound to nanmax of the current peak-normalized placefield maps. Posterior clim is unaffected."""
+        vmax = self.observed_cmap_nanmax
+        if vmax is None:
+            pf_maxes: List[float] = []
+            for i in range(len(self.ax_cell_pf)):
+                im_pf = self.ims.get(f'pf_{i}') if self.ims else None
+                if im_pf is not None:
+                    pf_maxes.append(float(np.nanmax(np.asarray(im_pf.get_array(), dtype=float))))
+                ## END if im_pf is not None...
+            ## END for i in range(len(self.ax_cell_pf))...
+            if len(pf_maxes) == 0:
+                return
+            vmax = float(np.nanmax(pf_maxes))
+        vmax = float(vmax)
+        if not np.isfinite(vmax) or vmax <= 0.0:
+            vmax = 1e-12
+        if self.cmap_vmax_slider is not None:
+            s = self.cmap_vmax_slider
+            # Expand slider range if observed max falls outside current [valmin, valmax]
+            if vmax < float(s.valmin):
+                s.valmin = vmax
+            if vmax > float(s.valmax):
+                s.valmax = max(vmax, 1.0)
+            s.set_val(vmax)
+        else:
+            self.cmap_vmax = vmax
+            self.redraw()
+
+
+    def on_reliability_mode(self, label: str):
+        """RadioButtons callback: update ``reliability_modifier_mode`` and recompute if it changed."""
+        new_mode = ReliabilityDecoderModifierMode[label]
+        if new_mode.value == self.reliability_modifier_mode.value:
+            return
+        self.reliability_modifier_mode = new_mode
+        if (new_mode.value == ReliabilityDecoderModifierMode.LIKELIHOOD_TEMPERING.value) and (getattr(self.sliced, 'reliability_active', None) is None):
+            self._ensure_sliced_reliability_metrics(self.sliced)
+        self.redraw()
+
+
+    def on_estimation_mode(self, _label: str):
+        """CheckButtons callback: toggle ``reliability_estimation_mode`` PER_CELL ↔ POSITION_DEPENDENT."""
+        want_pos_dep: bool = bool(self.estimation_mode_check.get_status()[0])
+        new_mode = ReliabilityEstimationMode.POSITION_DEPENDENT if want_pos_dep else ReliabilityEstimationMode.PER_CELL
+        if new_mode.value == self.reliability_estimation_mode.value:
+            return
+        self.reliability_estimation_mode = new_mode
+        self._ensure_sliced_reliability_metrics(self.sliced)
+        self.redraw()
+
+
+    def _ensure_sliced_reliability_metrics(self, sliced: Optional[BayesianPlacemapPositionDecoder] = None):
+        """Sync estimation mode onto ``sliced`` and recompute ``reliability_*`` for the neuron slice."""
+        if sliced is None:
+            sliced = self.sliced
+        assert sliced is not None
+        sliced.reliability_estimation_mode = self.reliability_estimation_mode
+        sliced.compute_reliability_metrics()  # visit tables are preserved by get_by_id; POSITION_DEPENDENT rebuilds spatial maps
+
+
+    def on_drop_negative_terms(self, _label: str):
+        """CheckButtons callback: update ``drop_negative_contributing_terms_mode`` and recompute if it changed."""
+        new_val: bool = bool(self.drop_negative_terms_check.get_status()[0])
+        if new_val == bool(self.drop_negative_contributing_terms_mode):
+            return
+        self.drop_negative_contributing_terms_mode = new_val
+        self.redraw()
+
+
+    def set_all(self, vals):
+        for s, v in zip(self.sliders, vals):
+            s.set_val(int(v))
+        ## END for s, v in zip(self.sliders, vals)...
+
+        self.on_slider()
+
+
+    def _get_export_control_axes(self) -> List[Any]:
+        """Axes that are UI chrome (sliders/buttons/radios) — hidden for plots-only PNG export."""
+        control_axes: List[Any] = list(self.slider_axes or [])
+        if self.cmap_vmax_slider_ax is not None:
+            control_axes.append(self.cmap_vmax_slider_ax)
+        if self.buttons is not None:
+            for btn in self.buttons:
+                ax = getattr(btn, 'ax', None)
+                if ax is not None:
+                    control_axes.append(ax)
+                ## END if ax is not None...
+            ## END for btn in self.buttons...
+        if self.reliability_mode_radio is not None:
+            ax = getattr(self.reliability_mode_radio, 'ax', None)
+            if ax is not None:
+                control_axes.append(ax)
+        if self.drop_negative_terms_check is not None:
+            ax = getattr(self.drop_negative_terms_check, 'ax', None)
+            if ax is not None:
+                control_axes.append(ax)
+        if self.estimation_mode_check is not None:
+            ax = getattr(self.estimation_mode_check, 'ax', None)
+            if ax is not None:
+                control_axes.append(ax)
+        return control_axes
+
+
+    def _build_export_context(self) -> IdentifyingContext:
+        """Build IdentifyingContext used for programmatic figure filenames."""
+        n_tuple = tuple(int(x) for x in np.asarray(self.n).tolist()) if self.n is not None else ()
+        return IdentifyingContext(
+            display='interactive_bayesian_2d_eqn_viewer',
+            decoder_mode=('DST' if self.is_dst else 'Bayesian'),
+            neuron_ids=tuple(self.aclu_list),
+            n=n_tuple,
+            reliability_mode=self.reliability_modifier_mode.name,
+            reliability_estimation_mode=self.reliability_estimation_mode.name,
+        )
+
+
+    def export_to_png(self, export_path: Optional[Union[str, Path]] = None, curr_active_pipeline=None, write_vector_format: bool = False, debug_print: bool = True, **kwargs) -> Path:
+        """Export the mosaic plot panels as PNG using Spike3D figure-export conventions.
+
+        Path resolution (first match wins):
+            1. Explicit ``export_path``
+            2. ``curr_active_pipeline.output_figure(...)`` (arg or ``self.curr_active_pipeline``)
+            3. ``build_and_write_to_file`` → daily programmatic output folder (or ``export_output_parent_path``)
+
+        By default hides sliders/buttons during save (``export_include_controls=False``).
+        Typical kwargs: ``dpi``, ``bbox_inches='tight'``, ``pad_inches=0``.
+        """
+        from pyphocorehelpers.Filesystem.path_helpers import file_uri_from_path
+
+        assert self.fig is not None, "Figure not built yet; call buildUI() first."
+        pipeline = curr_active_pipeline if curr_active_pipeline is not None else self.curr_active_pipeline
+        export_dpi: int = int(np.ceil(float(self.fig.dpi) * float(self.export_dpi_multiplier)))
+        save_kwargs = dict(dpi=export_dpi, bbox_inches='tight', pad_inches=0, write_png=True, write_vector_format=write_vector_format) | kwargs
+
+        control_axes = self._get_export_control_axes()
+        prev_visible = [ax.get_visible() for ax in control_axes]
+        hide_controls: bool = (not bool(self.export_include_controls))
+        if hide_controls:
+            for ax in control_axes:
+                ax.set_visible(False)
+            ## END for ax in control_axes...
+            self.fig.canvas.draw_idle()
+
+        final_context = self._build_export_context()
+        out_paths: List[Path] = []
+        try:
+            with mpl.rc_context({'savefig.transparent': True, 'ps.fonttype': 42, 'pdf.fonttype': 42}):
+                if export_path is not None:
+                    out_path = Path(export_path)
+                    if out_path.suffix.lower() != '.png':
+                        out_path = out_path.with_suffix('.png')
+                    out_path.parent.mkdir(parents=True, exist_ok=True)
+                    fig_save_kwargs = {k: v for k, v in save_kwargs.items() if k not in ('write_png', 'write_vector_format')}
+                    self.fig.savefig(out_path, **fig_save_kwargs)
+                    out_paths = [out_path.resolve()]
+                    if debug_print:
+                        print(f'\t saved "{file_uri_from_path(out_paths[0])}"')
+                elif pipeline is not None:
+                    out_paths, final_context = pipeline.output_figure(final_context, self.fig, debug_print=debug_print, **save_kwargs)
+                else:
+                    if self.export_output_parent_path is not None:
+                        fig_man = FileOutputManager(figure_output_location=FigureOutputLocation.CUSTOM, context_to_path_mode=ContextToPathMode.GLOBAL_UNIQUE, override_output_parent_path=Path(self.export_output_parent_path))
+                    else:
+                        fig_man = FileOutputManager(figure_output_location=FigureOutputLocation.DAILY_PROGRAMMATIC_OUTPUT_FOLDER, context_to_path_mode=ContextToPathMode.GLOBAL_UNIQUE)
+                    out_paths = build_and_write_to_file(self.fig, final_context, fig_man=fig_man, progress_print=debug_print, debug_print=False, **save_kwargs)
+        finally:
+            if hide_controls:
+                for ax, was_visible in zip(control_axes, prev_visible):
+                    ax.set_visible(was_visible)
+                ## END for ax, was_visible in zip(control_axes, prev_visible)...
+                self.fig.canvas.draw_idle()
+
+        assert len(out_paths) > 0, "PNG export produced no output paths."
+        png_paths = [p for p in out_paths if str(p).lower().endswith('.png')]
+        self.last_export_png_path = Path(png_paths[0] if len(png_paths) > 0 else out_paths[0]).resolve()
+        return self.last_export_png_path
+
+
+    def as_viewer_tuple(self):
+        """Return ``(fig, sliced_decoder, neuron_ids)`` for backward compatibility with the old function API."""
+        return self.fig, self.sliced, self.neuron_ids
+
+
+@function_attributes(short_name=None, tags=['figure', 'interactive', 'decoder', 'bayesian', 'intuition', '2D', 'matplotlib', 'DST'], input_requires=[], output_provides=[], uses=['InteractiveBayesian2DEquationDebugger', 'DisjointPlacefieldsExploration.compute_unit_pair_least_overlapping'], used_by=[], creation_date='2026-07-17 13:00', related_items=['DisjointPlacefieldsExploration', 'InteractiveBayesian2DEquationDebugger'])
+def build_interactive_bayesian_2d_eqn_viewer(decoder: BayesianPlacemapPositionDecoder, neuron_ids: Optional[Union[List[int], Tuple[int, ...], int]] = None,
+        all_epochs_decoding_result: Optional[DecodedFilterEpochsResult] = None, seed_epoch_idx: int = 0, seed_t_bin_idx: int = 0,
+        max_spikes_per_cell: int = 15, show_log_likelihood: bool = True, drop_negative_contributing_terms_mode: bool = True,
+        reliability_modifier_mode: ReliabilityDecoderModifierMode = ReliabilityDecoderModifierMode.IGNORE,
+        reliability_estimation_mode: ReliabilityEstimationMode = ReliabilityEstimationMode.PER_CELL,
+        curr_active_pipeline=None, export_output_parent_path: Optional[Path] = None, export_dpi_multiplier: float = 2.0,
+    ):
+    """Interactive 2D Bayesian decode viewer — thin wrapper around ``InteractiveBayesian2DEquationDebugger``.
+
+    Implemented via ``InteractiveBayesian2DEquationDebugger(...)``; returns ``(fig, sliced_decoder, neuron_ids)`` for compatibility.
+    See that class docstring for equation decomposition, DST baseline ``L_0`` row, ``R_i(x)`` row, and usage.
+
+    Export: pass ``curr_active_pipeline`` (or ``export_output_parent_path``) and click **Export PNG**, or call ``fig._bayes_eqn_ui['export_to_png']()``.
+    """
+    dbgr = InteractiveBayesian2DEquationDebugger(decoder=decoder, neuron_ids=neuron_ids,
+        all_epochs_decoding_result=all_epochs_decoding_result, seed_epoch_idx=seed_epoch_idx, seed_t_bin_idx=seed_t_bin_idx,
+        max_spikes_per_cell=max_spikes_per_cell, show_log_likelihood=show_log_likelihood, drop_negative_contributing_terms_mode=drop_negative_contributing_terms_mode,
+        reliability_modifier_mode=reliability_modifier_mode, reliability_estimation_mode=reliability_estimation_mode,
+        curr_active_pipeline=curr_active_pipeline,
+        export_output_parent_path=export_output_parent_path, export_dpi_multiplier=export_dpi_multiplier)
+    return dbgr.as_viewer_tuple()
+
+
+@function_attributes(short_name=None, tags=['performance', 'decode', 'computation'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-07-01 00:00', related_items=[])
+def _resolve_maze_epoch_names_for_multi_context_eval(curr_active_pipeline, maze_epoch_names: Optional[List[str]] = None, minimum_contexts: int = 2, debug_print: bool = False) -> List[str]:
+    """Resolve maze epoch names for multi-context decoder evaluation.
+
+    Resolution order when ``maze_epoch_names`` is None:
+    1. ``sess.active_maze_epochs_df['label']`` if present
+    2. Format-registered class ``non_global_activity_session_names`` (Bapun, NWB, etc.)
+    3. ``NWBDataSessionFormatRegisteredClass._get_activity_epoch_labels(sess)``
+
+    Filters to contexts with a non-None ``pf2D_Decoder`` in ``computation_results``.
+    Requires at least ``minimum_contexts`` contexts (default 2 for context-decoder eval).
+    """
+    from neuropy.core.session.Formats.BaseDataSessionFormats import DataSessionFormatRegistryHolder
+    from neuropy.core.session.Formats.Specific.NWBDataSessionFormat import NWBDataSessionFormatRegisteredClass
+
+    candidate_names: Optional[List[str]] = list(maze_epoch_names) if maze_epoch_names is not None else None
+    if candidate_names is None:
+        if hasattr(curr_active_pipeline.sess, 'active_maze_epochs_df') and (curr_active_pipeline.sess.active_maze_epochs_df is not None):
+            candidate_names = ensure_dataframe(curr_active_pipeline.sess.active_maze_epochs_df)['label'].astype(str).tolist()
+            if debug_print:
+                print(f'_resolve_maze_epoch_names: from active_maze_epochs_df: {candidate_names}')
+        else:
+            format_name: str = curr_active_pipeline.get_session_format_name()
+            format_registry = DataSessionFormatRegistryHolder.get_registry_data_session_type_class_name_dict()
+            if format_name in format_registry:
+                hardcoded_params = format_registry[format_name]._get_session_specific_parameters(session_context=curr_active_pipeline.get_session_context())
+                candidate_names = list(hardcoded_params.non_global_activity_session_names)
+                if debug_print:
+                    print(f'_resolve_maze_epoch_names: from {format_name} hardcoded_params: {candidate_names}')
+            else:
+                candidate_names = NWBDataSessionFormatRegisteredClass._get_activity_epoch_labels(curr_active_pipeline.sess)
+                if debug_print:
+                    print(f'_resolve_maze_epoch_names: from _get_activity_epoch_labels fallback: {candidate_names}')
+
+    resolved_names: List[str] = []
+    for a_name in candidate_names:
+        if a_name not in curr_active_pipeline.computation_results:
+            if debug_print:
+                print(f'  skipping {a_name!r}: not in computation_results')
+            continue
+        computed_data = curr_active_pipeline.computation_results[a_name].computed_data
+        ## DynamicParameters raises KeyError (not AttributeError) for missing keys — use .get(), not hasattr/attr access
+        if (computed_data.get('pf2D_Decoder', None) is None) and (computed_data.get('pf2D_SpyglassClusterlessDecoder', None) is None) and (computed_data.get('pf2D_ClusterlessDecoder', None) is None):
+            if debug_print:
+                print(f'  skipping {a_name!r}: missing pf2D_Decoder / clusterless decoder')
+            continue
+        resolved_names.append(a_name)
+
+    ## END for a_name in candidate_names...
+
+    if hasattr(curr_active_pipeline, 'filtered_sessions'):
+        missing_filtered = [n for n in resolved_names if n not in curr_active_pipeline.filtered_sessions]
+        if missing_filtered and debug_print:
+            print(f'WARN: maze epoch names missing from filtered_sessions (laps may still resolve via time-slice): {missing_filtered}')
+
+    if len(resolved_names) < minimum_contexts:
+        raise ValueError(f'At least {minimum_contexts} maze context(s) with pf2D_Decoder are required; got {resolved_names} (candidates were {candidate_names})')
+    return resolved_names
+
+
+def _rebuild_contextual_pf2D_decoder_from_pf2D_dict(pf2D_Decoder_dict: Dict[str, BasePositionDecoder], debug_print: bool = False) -> Tuple[PfND, BasePositionDecoder]:
+    """Conform bin grids and merge per-context pf2D decoders into one pseudo-context decoder."""
+    contextual_pf2D_dict: Dict[str, PfND] = {name: deepcopy(dec.pf) for name, dec in pf2D_Decoder_dict.items()}
+    reference_pf: Optional[PfND] = None
+    for name, a_pf in contextual_pf2D_dict.items():
+        if reference_pf is None:
+            reference_pf = a_pf
+        else:
+            contextual_pf2D_dict[name], did_update = a_pf.conform_to_position_bins(reference_pf)
+            if debug_print:
+                print(f"  conform_to_position_bins({name}): did_update={did_update}")
+    contextual_pf2D: PfND = PfND.build_merged_directional_placefields(contextual_pf2D_dict, debug_print=debug_print)
+    contextual_pf2D_Decoder: BasePositionDecoder = BasePositionDecoder(contextual_pf2D, setup_on_init=True, post_load_on_init=True, debug_print=False)
+    return contextual_pf2D, contextual_pf2D_Decoder
+
+
+def _build_common_clusterless_decode_data(pf2D_Decoder_dict: Dict[str, BasePositionDecoder]) -> Tuple[np.ndarray, np.ndarray]:
+    """Build a shared multiunit timeline so each context decoder evaluates identical evidence."""
+    multiunits_list = []
+    rtc_time_list = []
+    expected_mark_electrode_shape = None
+    for decoder_name, decoder in pf2D_Decoder_dict.items():
+        multiunits = getattr(decoder, 'multiunits', None)
+        rtc_time = getattr(decoder, 'rtc_time', None)
+        if multiunits is None or rtc_time is None:
+            raise ValueError(f"Clusterless context decoder '{decoder_name}' is missing multiunits/rtc_time.")
+        if expected_mark_electrode_shape is None:
+            expected_mark_electrode_shape = np.shape(multiunits)[1:]
+        elif np.shape(multiunits)[1:] != expected_mark_electrode_shape:
+            raise ValueError(f"Clusterless context decoder '{decoder_name}' multiunits shape {np.shape(multiunits)} does not match expected mark/electrode shape {expected_mark_electrode_shape}.")
+        multiunits_list.append(np.asarray(multiunits, dtype=float))
+        rtc_time_list.append(np.asarray(rtc_time, dtype=float))
+    common_multiunits = np.concatenate(multiunits_list, axis=0)
+    common_rtc_time = np.concatenate(rtc_time_list, axis=0)
+    sort_order = np.argsort(common_rtc_time)
+    common_rtc_time = common_rtc_time[sort_order]
+    common_multiunits = common_multiunits[sort_order]
+    _, unique_indices = np.unique(common_rtc_time, return_index=True)
+    unique_indices = np.sort(unique_indices)
+    return common_multiunits[unique_indices], common_rtc_time[unique_indices]
+
+
+def _stack_context_posteriors_for_epoch(context_posteriors: List[np.ndarray]) -> np.ndarray:
+    """Stack per-context posteriors as (n_pos, n_contexts, n_time) for context marginalization."""
+    flattened_posteriors = []
+    max_n_positions = 0
+    max_n_time_bins = 0
+    for posterior in context_posteriors:
+        posterior = np.asarray(posterior, dtype=float)
+        if posterior.ndim < 2:
+            raise ValueError(f"Context posterior must have at least spatial and time axes; got shape {posterior.shape}.")
+        flat_posterior = posterior.reshape((int(np.prod(posterior.shape[:-1])), posterior.shape[-1]), order='F')
+        flattened_posteriors.append(flat_posterior)
+        max_n_positions = max(max_n_positions, flat_posterior.shape[0])
+        max_n_time_bins = max(max_n_time_bins, flat_posterior.shape[1])
+    stacked = np.full((max_n_positions, len(flattened_posteriors), max_n_time_bins), np.nan, dtype=float)
+    for context_idx, flat_posterior in enumerate(flattened_posteriors):
+        stacked[:flat_posterior.shape[0], context_idx, :flat_posterior.shape[1]] = flat_posterior
+    col_sums = np.nansum(stacked, axis=(0, 1), keepdims=True)
+    col_sums[col_sums == 0] = 1.0
+    return stacked / col_sums
+
+
+def _decode_clusterless_context_specific_epochs(pf2D_Decoder_dict: Dict[str, BasePositionDecoder], filter_epochs, decoding_time_bin_size: float, maze_epoch_names: List[str], debug_print: bool = False) -> DecodedFilterEpochsResult:
+    """Decode each epoch against every clusterless context decoder and stack context posteriors."""
+    common_multiunits, common_rtc_time = _build_common_clusterless_decode_data(pf2D_Decoder_dict)
+    per_context_results: Dict[str, DecodedFilterEpochsResult] = {}
+    for decoder_name in maze_epoch_names:
+        decoder = cast(Any, deepcopy(pf2D_Decoder_dict[decoder_name]))
+        decoder._ensure_fitted_classifier(debug_print=debug_print)
+        decoder.multiunits = common_multiunits
+        decoder.rtc_time = common_rtc_time
+        per_context_results[decoder_name] = decoder.decode_specific_epochs(spikes_df=None, filter_epochs=filter_epochs, decoding_time_bin_size=decoding_time_bin_size, debug_print=debug_print)
+    base_result = per_context_results[maze_epoch_names[0]]
+    stacked_p_x_given_n_list = []
+    marginal_z_list = []
+    for epoch_idx in range(base_result.num_filter_epochs):
+        stacked_epoch_posterior = _stack_context_posteriors_for_epoch([per_context_results[decoder_name].p_x_given_n_list[epoch_idx] for decoder_name in maze_epoch_names])
+        stacked_p_x_given_n_list.append(stacked_epoch_posterior)
+        marginal_z = np.nansum(stacked_epoch_posterior, axis=0)
+        marginal_z_list.append(DynamicContainer(p_x_given_n=marginal_z, most_likely_positions_1D=np.argmax(marginal_z, axis=0) if marginal_z.size > 0 else np.asarray([], dtype=int)))
+    combined_result = deepcopy(base_result)
+    combined_result.decoding_time_bin_size = decoding_time_bin_size
+    combined_result.p_x_given_n_list = stacked_p_x_given_n_list
+    combined_result.marginal_z_list = marginal_z_list
+    return combined_result
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Result container
+# ──────────────────────────────────────────────────────────────────────────────
+
+@define(slots=False, repr=False, eq=False)
+class ContextDecoderPerformanceResult:
+    """Multi-context maze identity decoder performance evaluation.
+
+    Holds all artefacts produced by ``evaluate_context_decoder_performance``.
+
+    Fields
+    ------
+    maze_epoch_names : list[str]
+        Epoch names used as contexts (e.g. ``['maze1', 'maze2']``, ``['roam', 'sprinkle']``,
+        or NWB ``['maze0', ..., 'maze7']``).
+    pf2D_Decoder_dict : dict[str, BasePositionDecoder]
+        One per-context 2-D place-field decoder, keyed by maze epoch name.
+    contextual_pf2D : PfND
+        The merged pseudo-context PfND built from the per-maze pf2Ds.
+    contextual_pf2D_Decoder : BasePositionDecoder
+        The merged decoder used to decode laps.
+    per_maze_laps_decoder_result : dict[str, DecodedFilterEpochsResult]
+        Raw ``decode_specific_epochs`` result for the lap epochs of each maze.
+    per_maze_laps_marginals_df : dict[str, pd.DataFrame]
+        Per-epoch context-marginal summary df for each maze
+        (one probability column per context, plus ``decoded_most_likely_context``).
+    per_maze_context_correctness : dict[str, CompleteDecodedContextCorrectness]
+        ``CompleteDecodedContextCorrectness`` object for each maze.
+    combined_laps_df : pd.DataFrame
+        All lap epochs concatenated with ground-truth and decoded columns,
+        plus ``source_maze``, ``true_context``, ``decoded_most_likely_context``,
+        and ``is_context_correct`` convenience columns.
+    overall_percent_correct : float
+        Fraction of laps across all mazes where the most-likely decoded
+        context matches the actual maze that generated the lap.
+    """
+    maze_epoch_names: List[str] = field()
+    pf2D_Decoder_dict: Dict[str, BasePositionDecoder] = field()
+    contextual_pf2D: PfND = field()
+    contextual_pf2D_Decoder: BasePositionDecoder = field()
+    per_maze_laps_decoder_result: Dict[str, DecodedFilterEpochsResult] = field()
+    per_maze_laps_marginals_df: Dict[str, pd.DataFrame] = field()
+    per_maze_context_correctness: Dict[str, "CompleteDecodedContextCorrectness"] = field()
+    combined_laps_df: pd.DataFrame = field()
+    overall_percent_correct: float = field()
+
+
+    # ──────────────────────────────────────────────────────────────────────────────
+    # Internal helpers
+    # ──────────────────────────────────────────────────────────────────────────────
+    @classmethod
+    def _build_context_marginals_df(cls, decoder_result: DecodedFilterEpochsResult, maze_epoch_names: List[str]) -> pd.DataFrame:
+        """Compute a per-epoch marginal posterior df over all contexts.
+
+        The pseudo-context decoder stacks per-maze pf2Ds along the context axis,
+        so marginalising over x and y gives a (n_contexts, n_time_bins) posterior.
+        We sum time bins inside each epoch to get one probability per epoch per context.
+
+        Returns a DataFrame with columns:
+            ``lap_idx``, ``lap_start_t``, one column per context name,
+            ``decoded_most_likely_context``, and (for 2 contexts only)
+            ``is_most_likely_context_<first_name>`` for backward compatibility.
+        """
+        n_contexts: int = len(maze_epoch_names)
+        n_epochs = decoder_result.num_filter_epochs
+        p_ctx_per_epoch: Dict[str, List[float]] = {name: [] for name in maze_epoch_names}
+
+        for epoch_idx in range(n_epochs):
+            p_x_given_n = decoder_result.p_x_given_n_list[epoch_idx]
+            # Standard pseudo-context shape: (n_xbins, n_ybins, n_contexts, n_tbins).
+            # Clusterless context shape: (n_pos_bins, n_contexts, n_tbins).
+            if np.ndim(p_x_given_n) == 4:
+                marginal_ctx = np.nansum(p_x_given_n, axis=(0, 1))      # (n_contexts, n_tbins)
+            elif np.ndim(p_x_given_n) == 3:
+                marginal_ctx = np.nansum(p_x_given_n, axis=0)           # (n_contexts, n_tbins)
+            else:
+                raise ValueError(f"Context posterior must be 3D or 4D; got shape {np.shape(p_x_given_n)}.")
+            col_sums = np.nansum(marginal_ctx, axis=0, keepdims=True)    # (1, n_tbins)
+            col_sums[col_sums == 0] = 1.0
+            marginal_ctx_norm = marginal_ctx / col_sums
+            epoch_mean = np.nanmean(marginal_ctx_norm, axis=1)           # (n_contexts,)
+            for ctx_idx, ctx_name in enumerate(maze_epoch_names):
+                p_ctx_per_epoch[ctx_name].append(float(epoch_mean[ctx_idx]))
+
+        filter_epochs_df = ensure_dataframe(decoder_result.filter_epochs)
+        marginals_data: Dict[str, np.ndarray] = {
+            'lap_idx': np.arange(n_epochs),
+            'lap_start_t': filter_epochs_df['start'].to_numpy(),
+            'start': filter_epochs_df['start'].to_numpy(),
+            'stop': filter_epochs_df['stop'].to_numpy(),
+            'duration': filter_epochs_df['duration'].to_numpy(),
+        }
+        for ctx_name in maze_epoch_names:
+            marginals_data[ctx_name] = np.array(p_ctx_per_epoch[ctx_name])
+        marginals_df = pd.DataFrame(marginals_data)
+
+        prob_array = marginals_df[maze_epoch_names].to_numpy()
+        most_likely_idx = prob_array.argmax(axis=1)
+        marginals_df['decoded_most_likely_context'] = [maze_epoch_names[i] for i in most_likely_idx]
+
+        if n_contexts == 2:
+            ctx_name_0, ctx_name_1 = maze_epoch_names
+            marginals_df['is_most_likely_context_' + ctx_name_0] = (marginals_df[ctx_name_0] >= marginals_df[ctx_name_1])
+        return marginals_df
+
+
+    @classmethod
+    def _build_bapun_context_marginals_df(cls, decoder_result: DecodedFilterEpochsResult, maze_epoch_names: List[str]) -> pd.DataFrame:
+        """Backward-compatible alias for ``_build_context_marginals_df``."""
+        return cls._build_context_marginals_df(decoder_result=decoder_result, maze_epoch_names=maze_epoch_names)
+
+
+    @classmethod
+    def _check_context_correctness(cls, marginals_df: pd.DataFrame, true_maze_name: str, maze_epoch_names: List[str]) -> "CompleteDecodedContextCorrectness":
+        """Compute correctness arrays and percentages for one maze's laps.
+
+        ``true_maze_name`` is the ground-truth context (e.g. ``'maze1'``).
+        A lap is correct if ``decoded_most_likely_context`` equals ``true_maze_name``.
+        """
+        is_context_correct: np.ndarray = (marginals_df['decoded_most_likely_context'] == true_maze_name).to_numpy()
+        n_laps = len(marginals_df)
+        percent_correct = float(np.sum(is_context_correct)) / n_laps
+
+        correctness_arrays = DecodedContextCorrectnessArraysTuple(
+            is_decoded_track_correct=is_context_correct,
+            is_decoded_dir_correct=np.ones(n_laps, dtype=bool),
+            are_both_decoded_properties_correct=is_context_correct,
+        )
+        percent_tuple = PercentDecodedContextCorrectnessTuple(
+            percent_laps_track_identity_estimated_correctly=percent_correct,
+            percent_laps_direction_estimated_correctly=1.0,
+            percent_laps_estimated_correctly=percent_correct,
+        )
+        return CompleteDecodedContextCorrectness(
+            correctness_arrays_tuple=correctness_arrays,
+            percent_correct_tuple=percent_tuple,
+        )
+
+
+    @classmethod
+    def _check_bapun_context_correctness(cls, marginals_df: pd.DataFrame, true_maze_name: str, maze_epoch_names: List[str]) -> "CompleteDecodedContextCorrectness":
+        """Backward-compatible alias for ``_check_context_correctness``."""
+        return cls._check_context_correctness(marginals_df=marginals_df, true_maze_name=true_maze_name, maze_epoch_names=maze_epoch_names)
+
+
+BapunContextDecoderPerformanceResult = ContextDecoderPerformanceResult
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Public entry-point
+# ──────────────────────────────────────────────────────────────────────────────
+
+@function_attributes(short_name=None, tags=['IMPORTANT', 'multi-context', 'context-decoding', 'performance', 'WORKING', 'bapun', 'nwb'], input_requires=[], output_provides=[], uses=['build_contextual_pf2D_decoder', 'PfND.build_merged_directional_placefields', 'BasePositionDecoder.decode_specific_epochs', '_resolve_maze_epoch_names_for_multi_context_eval', '_resolve_bapun_train_test_split_laps_df'], used_by=[], creation_date='2026-06-10 00:00', related_items=['build_contextual_pf2D_decoder', 'decode_using_contextual_pf2D_decoder', 'LapDecodingGroundTruth._perform_variable_time_bin_lap_groud_truth_performance_testing'])
+def evaluate_context_decoder_performance(curr_active_pipeline, maze_epoch_names: List[str] = None, laps_decoding_time_bin_size: float = 0.5, included_neuron_IDs: Optional[np.ndarray] = None, use_clusterless_decoders: Optional[bool] = None, debug_print: bool = False) -> ContextDecoderPerformanceResult:
+    """Build an N-context pseudo-2D decoder from per-maze pf2Ds and evaluate maze-identity recovery during laps.
+
+    Supports Bapun sessions (``maze1``/``maze2``, ``roam``/``sprinkle``), NWB W-track
+    sessions (``maze0``–``maze7``), and any pipeline with ≥2 computed per-context pf2D decoders.
+
+    Parameters
+    ----------
+    curr_active_pipeline:
+        A fully-computed pipeline whose ``computation_results`` contain
+        ``pf2D_Decoder`` entries for every name in ``maze_epoch_names``.
+    maze_epoch_names:
+        Filtered-session / computation-result keys for each context maze.
+        When None, resolved via ``_resolve_maze_epoch_names_for_multi_context_eval``.
+    laps_decoding_time_bin_size:
+        Desired time-bin size in seconds. Clamped to minimum lap duration per maze.
+    included_neuron_IDs:
+        Optional subset of ACLUs. Restricts decoders via ``.get_by_id(...)`` before merge.
+    use_clusterless_decoders:
+        ``None`` preserves backwards-compatible auto mode: standard decoders are used when
+        present, with clusterless used only as a fallback when standard decoders are absent.
+        ``True`` requires clusterless decoder keys; ``False`` requires standard decoder keys.
+    debug_print:
+        Print intermediate progress information.
+
+    Returns
+    -------
+    ContextDecoderPerformanceResult
+
+    Usage — Bapun TwoMaze
+    ---------------------
+    .. code-block:: python
+
+        result = evaluate_context_decoder_performance(curr_active_pipeline, maze_epoch_names=['maze1', 'maze2'])
+
+    Usage — NWB W-track
+    -------------------
+    .. code-block:: python
+
+        result = evaluate_context_decoder_performance(curr_active_pipeline)  # auto-resolves maze0–maze7 subset
+    """
+    maze_epoch_names = _resolve_maze_epoch_names_for_multi_context_eval(curr_active_pipeline=curr_active_pipeline, maze_epoch_names=maze_epoch_names, debug_print=debug_print)
+
+    # ── 1. Build merged pseudo-context decoder ────────────────────────────────
+    pf2D_Decoder_dict, contextual_pf2D, contextual_pf2D_Decoder = build_contextual_pf2D_decoder(curr_active_pipeline, epochs_to_create_global_from_names=maze_epoch_names, use_clusterless_decoders=use_clusterless_decoders)
+    from pyphoplacecellanalysis.Analysis.Decoder.reconstruction import is_clusterless_position_decoder
+    is_clusterless_context_decode: bool = any(is_clusterless_position_decoder(dec) for dec in pf2D_Decoder_dict.values())
+
+    if included_neuron_IDs is not None:
+        if is_clusterless_context_decode:
+            raise ValueError("included_neuron_IDs is not supported for clusterless context decoding.")
+        pf2D_Decoder_dict = {name: dec.get_by_id(included_neuron_IDs) for name, dec in pf2D_Decoder_dict.items()}
+        contextual_pf2D, contextual_pf2D_Decoder = _rebuild_contextual_pf2D_decoder_from_pf2D_dict(pf2D_Decoder_dict, debug_print=debug_print)
+        if debug_print:
+            print(f"Restricted decoders to {len(included_neuron_IDs)} neurons.")
+
+    if debug_print:
+        print(f"Merged context decoder: {contextual_pf2D_Decoder.pf.ratemap.n_neurons} neurons, n_contexts={len(maze_epoch_names)}")
+
+    # ── 2. Decode laps for each maze individually ─────────────────────────────
+    global_spikes_df = None if is_clusterless_context_decode else deepcopy(curr_active_pipeline.sess.spikes_df)
+
+    per_maze_laps_decoder_result: Dict[str, DecodedFilterEpochsResult] = {}
+    per_maze_laps_marginals_df: Dict[str, pd.DataFrame] = {}
+    per_maze_context_correctness: Dict[str, CompleteDecodedContextCorrectness] = {}
+    per_maze_combined_rows: List[pd.DataFrame] = []
+
+    for maze_name in maze_epoch_names:
+        if debug_print:
+            print(f"\n── Decoding laps for {maze_name} ──")
+
+        laps_df: pd.DataFrame = _resolve_bapun_train_test_split_laps_df(curr_active_pipeline=curr_active_pipeline, maze_name=maze_name, a_decoder=contextual_pf2D_Decoder)
+        laps_epoch_obj: Epoch = ensure_Epoch(laps_df)
+
+        min_lap_duration: float = find_minimum_time_bin_duration(ensure_dataframe(laps_epoch_obj)['duration'].to_numpy())
+        effective_time_bin_size: float = min(laps_decoding_time_bin_size, min_lap_duration)
+        if debug_print:
+            print(f"  {maze_name}: min_lap_duration={min_lap_duration:.3f}s, effective_time_bin_size={effective_time_bin_size:.3f}s")
+
+        if is_clusterless_context_decode:
+            a_decoder_result = _decode_clusterless_context_specific_epochs(pf2D_Decoder_dict=pf2D_Decoder_dict, filter_epochs=laps_epoch_obj, decoding_time_bin_size=effective_time_bin_size, maze_epoch_names=maze_epoch_names, debug_print=False)
+        else:
+            assert global_spikes_df is not None
+            a_decoder_result = contextual_pf2D_Decoder.decode_specific_epochs(spikes_df=deepcopy(global_spikes_df), filter_epochs=laps_epoch_obj, decoding_time_bin_size=effective_time_bin_size, debug_print=False)
+        per_maze_laps_decoder_result[maze_name] = a_decoder_result
+
+        marginals_df: pd.DataFrame = ContextDecoderPerformanceResult._build_context_marginals_df(decoder_result=a_decoder_result, maze_epoch_names=maze_epoch_names)
+        per_maze_laps_marginals_df[maze_name] = marginals_df
+
+        correctness: CompleteDecodedContextCorrectness = ContextDecoderPerformanceResult._check_context_correctness(marginals_df=marginals_df, true_maze_name=maze_name, maze_epoch_names=maze_epoch_names)
+        per_maze_context_correctness[maze_name] = correctness
+
+        pct = correctness.percent_correct_tuple.percent_laps_track_identity_estimated_correctly
+        if debug_print:
+            n_laps = len(marginals_df)
+            print(f"  {maze_name}: {int(round(pct * n_laps))}/{n_laps} laps correct ({pct:.1%})")
+
+        row_df = marginals_df.copy()
+        row_df['source_maze'] = maze_name
+        row_df['true_context'] = maze_name
+        if len(maze_epoch_names) == 2:
+            row_df['true_context_is_maze0'] = (maze_name == maze_epoch_names[0])
+        row_df['is_context_correct'] = correctness.correctness_arrays_tuple.is_decoded_track_correct
+        per_maze_combined_rows.append(row_df)
+
+    combined_laps_df = pd.concat(per_maze_combined_rows, axis='index', ignore_index=True)
+    overall_percent_correct: float = float(combined_laps_df['is_context_correct'].mean())
+    if debug_print:
+        n_total = len(combined_laps_df)
+        n_correct = int(combined_laps_df['is_context_correct'].sum())
+        print(f"\nOverall: {n_correct}/{n_total} laps decoded correctly ({overall_percent_correct:.1%})")
+
+    return ContextDecoderPerformanceResult(
+        maze_epoch_names=maze_epoch_names,
+        pf2D_Decoder_dict=pf2D_Decoder_dict,
+        contextual_pf2D=contextual_pf2D,
+        contextual_pf2D_Decoder=contextual_pf2D_Decoder,
+        per_maze_laps_decoder_result=per_maze_laps_decoder_result,
+        per_maze_laps_marginals_df=per_maze_laps_marginals_df,
+        per_maze_context_correctness=per_maze_context_correctness,
+        combined_laps_df=combined_laps_df,
+        overall_percent_correct=overall_percent_correct,
+    )
+
+
+evaluate_bapun_context_decoder_performance = evaluate_context_decoder_performance
+
+# ### Design notes
+
+# #### How this mirrors existing infrastructure
+
+# | Step | Analogous existing code |
+# |---|---|
+# | Per-maze `pf2D_Decoder` extraction | [`build_contextual_pf2D_decoder`](https://phohale.sourcegraph.app/r/github.com/CommanderPho/pyPhoPlaceCellAnalysis/-/blob/src/pyphoplacecellanalysis/SpecificResults/PendingNotebookCode.py?L553-580) |
+# | `conform_to_position_bins` + `build_merged_directional_placefields` | Same function, lines [565–575](https://phohale.sourcegraph.app/r/github.com/CommanderPho/pyPhoPlaceCellAnalysis/-/blob/src/pyphoplacecellanalysis/SpecificResults/PendingNotebookCode.py?L565-575) |
+# | Time-bin clamping via `find_minimum_time_bin_duration` | [`_perform_variable_time_bin_lap_groud_truth_performance_testing`](https://phohale.sourcegraph.app/r/github.com/CommanderPho/pyPhoPlaceCellAnalysis/-/blob/src/pyphoplacecellanalysis/General/Pipeline/Stages/ComputationFunctions/MultiContextComputationFunctions/DirectionalPlacefieldGlobalComputationFunctions.py?L5922-5929) |
+# | `decode_specific_epochs` per maze | Same call in `_perform_variable_time_bin_lap_groud_truth_performance_testing`, line [5929](https://phohale.sourcegraph.app/r/github.com/CommanderPho/pyPhoPlaceCellAnalysis/-/blob/src/pyphoplacecellanalysis/General/Pipeline/Stages/ComputationFunctions/MultiContextComputationFunctions/DirectionalPlacefieldGlobalComputationFunctions.py?L5929) |
+# | Per-epoch context marginals | [`_build_bapun_context_marginals_df`] mirrors the `marginal_z` logic in [`decode_using_contextual_pf2D_decoder`](https://phohale.sourcegraph.app/r/github.com/CommanderPho/pyPhoPlaceCellAnalysis/-/blob/src/pyphoplacecellanalysis/SpecificResults/PendingNotebookCode.py?L636-652) |
+# | Correctness check | [`_check_result_laps_epochs_df_performance`](https://phohale.sourcegraph.app/r/github.com/CommanderPho/pyPhoPlaceCellAnalysis/-/blob/src/pyphoplacecellanalysis/General/Pipeline/Stages/ComputationFunctions/MultiContextComputationFunctions/DirectionalPlacefieldGlobalComputationFunctions.py?L5820-5851), producing `CompleteDecodedContextCorrectness` |
+# | `included_neuron_IDs` subsetting | [`_perform_variable_time_bin_lap_groud_truth_performance_testing`](https://phohale.sourcegraph.app/r/github.com/CommanderPho/pyPhoPlaceCellAnalysis/-/blob/src/pyphoplacecellanalysis/General/Pipeline/Stages/ComputationFunctions/MultiContextComputationFunctions/DirectionalPlacefieldGlobalComputationFunctions.py?L5885-5906) |
+
+# #### Key differences from the long/short pipeline
+
+# - No `add_laps_groundtruth_information_to_dataframe` call — that function calls `find_LongShortDelta_times()` and assumes `maze_id ∈ {0,1}` meaning long/short. For Bapun sessions the ground truth is simpler: the lap epochs obtained from `filtered_sessions[maze_name].laps` *already are* the maze1 or maze2 laps, so the true context is the maze name itself.
+# - The "context axis" in the posterior is size-2 (maze1, maze2) rather than size-4 (long_LR, long_RL, short_LR, short_RL), matching the 2-decoder case detected by `is_track_identity_only_pseudo2D_decoder` in [`perform_compute_specific_marginals`](https://phohale.sourcegraph.app/r/github.com/CommanderPho/pyPhoPlaceCellAnalysis/-/blob/src/pyphoplacecellanalysis/General/Pipeline/Stages/ComputationFunctions/MultiContextComputationFunctions/DirectionalPlacefieldGlobalComputationFunctions.py?L1682-1690).
+# - `DecodedContextCorrectnessArraysTuple.is_decoded_dir_correct` is set to all-True as direction is not being discriminated; only context identity is evaluated.
+
+from sklearn.metrics import mean_squared_error
+from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions import CustomDecodeEpochsResult
+# from neuropy.core.epoch import EpochHelpers
+from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions import TrainTestLapsSplitting, get_proper_global_spikes_df, CustomDecodeEpochsResult
+
+@metadata_attributes(short_name=None, tags=['performance', 'laps', 'position', 'Bapun', '2D'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-06-20 10:15', related_items=[])
+class BapunPositionDecodingPerformance:
+    """ helps evaluate the performance of the position decoders
+
+
+    from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import BapunPositionDecodingPerformance
+
+    test_err_agg_df, test_err_df, test_decode_results = BapunPositionDecodingPerformance.compute_bapun_train_test_decoder_error_distance(curr_active_pipeline, laps_decoding_time_bin_size=0.250)
+    fig, ax = BapunPositionDecodingPerformance.perform_plot_test_decoder_performance_error_distance(curr_active_pipeline, test_err_df=test_err_df, y_col_name='abs_err_cm_median')
+
+    """
+
+    @classmethod
+    def compute_max_possible_maze_err_cm(cls, curr_active_pipeline):
+        ## compute the maximum error in cm from only the observed positions:
+        pos_df = curr_active_pipeline.sess.position.to_dataframe()
+        
+        pos_column_names = ['x', 'y'] # , 'lin_pos'
+        ## get the nanmin/nanmax of each column, excluding values that exceed the 95% outlier criteria (filtering out rare jumps from position tracking errors)
+        # pos_df[pos_column_names]
+
+        # Calculate the bounds for the central 95% of the data (ignoring NaNs automatically)
+        robust_mins = pos_df[pos_column_names].quantile(0.025)
+        robust_maxs = pos_df[pos_column_names].quantile(0.975)
+
+        # print("Robust Minimums:\n", robust_mins)
+        # print("\nRobust Maximums:\n", robust_maxs)
+
+        # robust_mins.to_numpy(), robust_maxs.to_numpy() 
+
+        range_x, range_y = np.squeeze(robust_maxs.to_numpy() - robust_mins.to_numpy())
+        # range_x, range_y
+        observed_pos_range_max_distance_cm: float = np.sqrt(np.sum(np.power(([range_x, range_y]), 2)))
+        return observed_pos_range_max_distance_cm
+
+
+    @function_attributes(short_name=None, tags=['MAIN', 'bapun', 'train-test', 'decoder', 'error'], input_requires=[], output_provides=[], uses=['compute_train_test_split_epochs_decoders'], used_by=[], creation_date='2026-06-20 10:14', related_items=[])
+    @classmethod
+    def compute_bapun_train_test_decoder_error_distance(cls, curr_active_pipeline, training_data_portion: float = 9.0/10.0, laps_decoding_time_bin_size: float = 0.250, maze_epoch_names: Optional[List[str]] = None, use_clusterless_decoders: Optional[bool] = None, use_spyglass_clusterless_decoders: Optional[bool] = None, debug_print: bool = False):
+        """ computes new decoders based on the "train" data -- defined as a certain percentage of each lap, and then determine the decoder errors per lap (in cm) for each lap
+
+        use_clusterless_decoders:
+            None preserves backwards-compatible auto mode: standard decoders are used when
+            present, with clusterless used only as a fallback when standard decoders are absent.
+            True requires clusterless decoder keys; False requires standard decoder keys.
+            Clusterless decoders decode from their RTC multiunits/rtc_time and ignore global
+            spike counts. ``laps_decoding_time_bin_size`` remains the DecodedFilterEpochsResult
+            metadata value; measured positions are compared at the decoded bin centers.
+        """
+        from pyphoplacecellanalysis.Analysis.Decoder.reconstruction import DecodedFilterEpochsResult, is_clusterless_position_decoder
+        from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import compute_train_test_split_epochs_decoders
+        from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions import TrainTestLapsSplitting, get_proper_global_spikes_df, CustomDecodeEpochsResult
+
+        test_data_portion: float = 1.0 - training_data_portion # test data portion is 1/10 of the total duration
+
+        print(f'training_data_portion: {training_data_portion}, test_data_portion: {test_data_portion}')
+
+        # laps_df: pd.DataFrame = deepcopy(curr_active_pipeline.sess.laps.to_dataframe())
+
+        # laps_training_df, laps_test_df = EpochHelpers.split_epochs_into_training_and_test(epochs_df=laps_df, training_data_portion=training_data_portion, debug_print=debug_print)
+
+        # laps_df
+        # laps_training_df
+        # laps_test_df 
+
+        ## 2026-06-19 - Working part
+
+        # OpenField: maze_epoch_names=['roam', 'sprinkle']  |  TwoMaze: ['maze1', 'maze2']
+        train_test_result = compute_train_test_split_epochs_decoders(curr_active_pipeline=curr_active_pipeline, maze_epoch_names=maze_epoch_names, training_data_portion=training_data_portion, laps_decoding_time_bin_size=laps_decoding_time_bin_size, use_clusterless_decoders=use_clusterless_decoders, use_spyglass_clusterless_decoders=use_spyglass_clusterless_decoders, debug_print=debug_print)
+
+        def _has_non_clusterless_decoders(decoder_dict) -> bool:
+            return (decoder_dict is not None) and any(not is_clusterless_position_decoder(a_decoder) for a_decoder in decoder_dict.values())
+
+        needs_global_spikes_df = _has_non_clusterless_decoders(train_test_result.train_lap_specific_pf1D_Decoder_dict) or _has_non_clusterless_decoders(getattr(train_test_result, 'train_lap_specific_lin_pos_Decoder_dict', None))
+        global_spikes_df: Optional[pd.DataFrame] = get_proper_global_spikes_df(curr_active_pipeline) if needs_global_spikes_df else None
+        test_decode_results: Dict[str, DecodedFilterEpochsResult] = TrainTestLapsSplitting.decode_using_new_decoders(global_spikes_df, train_lap_specific_pf1D_Decoder_dict=train_test_result.train_lap_specific_pf1D_Decoder_dict, test_epochs_dict=train_test_result.test_epochs_dict, laps_decoding_time_bin_size=laps_decoding_time_bin_size)
+
+        ## INPUTS: test_decode_results
+        global_measured_position_df: pd.DataFrame = curr_active_pipeline.sess.position.to_dataframe().dropna(subset=['lap'])
+
+        # test only (held-out)
+        test_measured, test_decoded, test_err_df_dict = CustomDecodeEpochsResult.build_measured_decoded_position_comparison(test_decode_results, global_measured_position_df=global_measured_position_df)
+        if getattr(train_test_result, 'train_lap_specific_lin_pos_Decoder_dict', None):
+            test_decode_results_lin_pos: Dict[str, DecodedFilterEpochsResult] = TrainTestLapsSplitting.decode_using_new_decoders(global_spikes_df, train_lap_specific_pf1D_Decoder_dict=train_test_result.train_lap_specific_lin_pos_Decoder_dict, test_epochs_dict=train_test_result.test_epochs_dict, laps_decoding_time_bin_size=laps_decoding_time_bin_size)
+            _, _, test_err_df_dict_lin_pos = CustomDecodeEpochsResult.build_measured_decoded_position_comparison(test_decode_results_lin_pos, global_measured_position_df=global_measured_position_df)
+            for maze_name, df_2d in test_err_df_dict.items():
+                ## lin_pos decoder primary median → rename as 1D metric when joining into 2D frame:
+                df_lin = test_err_df_dict_lin_pos[maze_name][['t', 'abs_err_cm_median']].rename(columns={'abs_err_cm_median': 'abs_err_cm_1D_median'})
+                test_err_df_dict[maze_name] = df_2d.merge(df_lin, on='t', how='left')
+            ## END for maze_name, df_2d in test_err_df_dict.items()...
+            if debug_print:
+                print(f'merged lin_pos decoder errors for mazes: {list(test_err_df_dict_lin_pos.keys())}')
+        for k, df in test_err_df_dict.items():
+            df['maze'] = k
+        test_err_df: pd.DataFrame = pd.concat(list(test_err_df_dict.values()))
+
+        # Performed aggregations grouped on column: 'maze' — median abs-error only:
+        agg_kwargs = dict(abs_err_cm_median_mean=('abs_err_cm_median', 'mean'), abs_err_cm_median_median=('abs_err_cm_median', 'median'))
+        if 'abs_err_cm_2D_median' in test_err_df.columns:
+            agg_kwargs.update(abs_err_cm_2D_median_mean=('abs_err_cm_2D_median', 'mean'), abs_err_cm_2D_median_median=('abs_err_cm_2D_median', 'median'))
+        if 'abs_err_cm_1D_median' in test_err_df.columns:
+            agg_kwargs.update(abs_err_cm_1D_median_mean=('abs_err_cm_1D_median', 'mean'), abs_err_cm_1D_median_median=('abs_err_cm_1D_median', 'median'))
+        test_err_agg_df = test_err_df.groupby(['maze']).agg(**agg_kwargs).reset_index()
+
+        ## OUTPUTS: test_err_df, test_err_agg_df
+        return (test_err_agg_df, test_err_df, test_decode_results)
+
+
+    @function_attributes(short_name=None, tags=['plot', 'bapun', 'train-test', 'decoder', 'figure'], input_requires=[], output_provides=[], uses=['compute_max_possible_maze_err_cm'], used_by=[], creation_date='2026-06-20 09:47', related_items=[])
+    @classmethod
+    def perform_plot_test_decoder_performance_error_distance(cls, curr_active_pipeline, test_err_df: pd.DataFrame, y_col_name='abs_err_cm_median', title_string: str = 'Test Lap Decoded vs Measured Position Median Abs Error', subtitle_string: Optional[str] = None, ax = None):
+        """ plots the train/test split performance results across laps/time (median abs error over valid bins).
+        """
+        from flexitext import flexitext
+        from neuropy.utils.matplotlib_helpers import FormattedFigureText
+
+        def _subfn_plot_max_possible_maze_err_cm(observed_pos_range_max_distance_cm, ax):
+            # a_max_line = ax.hlines(observed_pos_range_max_distance_cm)
+
+            # a_max_line = ax.hlines(observed_pos_range_max_distance_cm)
+            # Assuming 'ax' is your existing Axes object and 'y_value' is where you want the line
+            a_max_line = ax.axhline(y=observed_pos_range_max_distance_cm, color='r', linestyle='--', linewidth=1.5, )
+            # 1. Plot the horizontal line
+
+            # 2. Add the text label at the right edge of the plot
+            a_max_line_label = ax.text(
+                x=0.01,                      # 0.01 puts it just slightly off the left edge (0.0 is the exact edge)
+                # x=1.01,                      # Just past the right edge (1.0 is the far right)
+                y=observed_pos_range_max_distance_cm,                   # Align perfectly with the line's y-value
+                s=f"Max Err [cm]: {observed_pos_range_max_distance_cm:.2f}",   # Your label string
+                color='r',
+                va='top',                    # 'top' means the top of the text sits on the y-value (pushing text below the line)
+                # va='bottom',                    # 'top' means the top of the text sits on the y-value (pushing text below the line)
+                ha='left',                   # 'left' aligns the left side of the text with your x-coordinate
+                transform=ax.get_yaxis_transform() # Crucial: x is in axes coords (0-1), y is in data coords
+            )
+
+            ax.set_ylim([0.0, observed_pos_range_max_distance_cm + (observed_pos_range_max_distance_cm * 0.02)])
+            return {'max_line': a_max_line, 'max_line_label': a_max_line_label}
+
+        _allowed_y_cols = ('abs_err_cm_median', 'abs_err_cm_1D_median', 'abs_err_cm_2D_median')
+        assert y_col_name in _allowed_y_cols, f"y_col_name: {y_col_name} is not in {_allowed_y_cols}"
+        assert y_col_name in test_err_df.columns, f"y_col_name: {y_col_name} missing from test_err_df.columns: {list(test_err_df.columns)}"
+
+        if y_col_name == 'abs_err_cm_1D_median':
+            pos_df = curr_active_pipeline.sess.position.to_dataframe()
+            observed_pos_range_max_distance_cm: float = float(np.nanmax(pos_df['lin_pos'].to_numpy()) - np.nanmin(pos_df['lin_pos'].to_numpy())) if ('lin_pos' in pos_df.columns) else cls.compute_max_possible_maze_err_cm(curr_active_pipeline)
+        else:
+            observed_pos_range_max_distance_cm: float = cls.compute_max_possible_maze_err_cm(curr_active_pipeline)
+
+
+        if subtitle_string is None:
+            subtitle_string = f'metric: {y_col_name}, all_epochs'
+
+        active_context = curr_active_pipeline.build_display_context_for_session(f'test_decoded_measured_{y_col_name}')
+        title_string = 'Test Lap Decoded vs Measured Position Median Abs Error'
+        
+        ax = test_err_df.plot.scatter(x='t', y=y_col_name, ax=ax)
+        # ax = test_err_df.plot.scatter(x='t', y='sq_err_sprinkle', ax=ax, color='orange', label='sprinkle')
+
+        ## split by maze mode:
+        # ax = test_err_df.plot.scatter(x='t', y='sq_err_roam', label='roam')
+        # ax = test_err_df.plot.scatter(x='t', y='sq_err_sprinkle', ax=ax, color='orange', label='sprinkle')
+
+        _max_line_artists = _subfn_plot_max_possible_maze_err_cm(observed_pos_range_max_distance_cm=observed_pos_range_max_distance_cm, ax=ax)
+
+        fig = ax.get_figure()
+        ax.legend()
+        fig.suptitle('')
+        ax.set_title('')
+
+        text_formatter = FormattedFigureText.init_from_margins(top_margin=0.82, left_margin=0.18, right_margin=0.95, bottom_margin=0.18)
+        text_formatter.setup_margins(fig)
+        flexitext(0.01, 0.85, f'<size:20><weight:bold>{title_string}</></>\n<size:9>{subtitle_string}</>', va="bottom", xycoords="figure fraction")
+        text_formatter.add_flexitext_context_footer(active_context=active_context)
+        fig.canvas.manager.set_window_title(f'{title_string} - {active_context.get_description(separator=" | ")}')
+
+        return fig, ax
 
 
 
 
-@function_attributes(short_name=None, tags=['lap', 'binned_pos'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-03-05 02:09', related_items=[])
+
+
+
+
+@metadata_attributes(short_name=None, tags=['batch', 'bapun', '2D'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-05-12 11:12', related_items=[])
+class BapunBatchHelpers:
+    """ tools for helping with batch computation of Bapun sessions
+
+    from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import BapunBatchHelpers
+
+    _out = BapunBatchHelpers.run_all(curr_active_pipeline=curr_active_pipeline)
+    
+    """
+    @classmethod
+    def run_all(cls, curr_active_pipeline, time_bin_size: float = 0.020, epochs_decoding_time_bin_size = 0.200, **kwargs):
+        """ runs all post-computation (plotting, rendering, etc) batch operations for the Bapun OpenFiled-type sessions 
+        """
+        ## Resume by default: skip clobbering extant preprocessing when rerunning batch computations.
+        curr_active_pipeline = cls.run_all_computations(curr_active_pipeline, time_bin_size=time_bin_size, epochs_decoding_time_bin_size=epochs_decoding_time_bin_size, overwrite_extant=kwargs.pop('overwrite_extant', False))
+
+        _out_dict = None
+        try:
+            _out_dict = cls.run_all_rendering(curr_active_pipeline)
+        except Exception as e:
+            print(f'BapunBatchHelpers.run_all_rendering(...) failed with exception: {e}. Continuing.')
+            # raise e
+            pass
+
+        return curr_active_pipeline, _out_dict
+
+    @classmethod
+    def run_all_computations(cls, curr_active_pipeline, time_bin_size: float = 0.020, epochs_decoding_time_bin_size = 0.200, overwrite_extant: bool=False):
+        """ runs all computation batch operations for the Bapun OpenFiled-type sessions 
+        """
+        from neuropy.core.session.Formats.BaseDataSessionFormats import HardcodedProcessingParameters
+        from neuropy.core.session.Formats.BaseDataSessionFormats import DataSessionFormatRegistryHolder, DataSessionFormatBaseRegisteredClass
+        from neuropy.core.session.Formats.Specific.BapunDataSessionFormat import BapunDataSessionFormatRegisteredClass
+        from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import final_process_bapun_all_comps
+
+        try:
+        # time_bin_size: float = 0.010 # 10ms bins
+         # 20ms bins
+            curr_active_pipeline = final_process_bapun_all_comps(curr_active_pipeline=curr_active_pipeline, posthoc_save=False, time_bin_size=time_bin_size, overwrite_extant=overwrite_extant)
+            # curr_active_pipeline = final_process_bapun_all_comps(curr_active_pipeline=curr_active_pipeline, posthoc_save=True)
+        except Exception as e:
+            print(f'exception: {e}')
+            # raise e
+            pass
+
+        ## 9m
+        # desired_time_bin_size = 0.010 # 10ms
+        # desired_time_bin_size = 0.250 # 250ms
+        # desired_time_bin_size = epochs_decoding_time_bin_size # 250ms
+        curr_active_pipeline.perform_specific_computation(computation_functions_name_includelist=['directional_decoders_decode_continuous'], computation_kwargs_list=[{'time_bin_size': epochs_decoding_time_bin_size, 'should_disable_cache': False}], enabled_filter_names=None, fail_on_exception=False, debug_print=False)
+
+        # # 2m 12s for 250ms
+        # from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import build_non_kdiba_directional_decoders
+        # # epochs_decoding_time_bin_size = 0.2 ## 200ms for speed here
+        # new_decoder_dict, continuous_specific_decoded_results_dict, (contextual_pf2D_Decoder, contextual_pf2D_dict) = build_non_kdiba_directional_decoders(curr_active_pipeline, epochs_decoding_time_bin_size=epochs_decoding_time_bin_size)
+        # # 22m 8.5s - for 200ms
+
+        return curr_active_pipeline
+
+
+
+    @classmethod
+    def run_all_rendering(cls, curr_active_pipeline, save_figures_only:bool=False):
+        """ runs all post-computation (plotting, rendering, etc) batch operations for the Bapun OpenFiled-type sessions 
+
+        Now attempting to be analagous to `pyphoplacecellanalysis.SpecificResults.PhoDiba2023Paper.main_complete_figure_generations` fcn for Bapun (non-KDiba) sessions.
+
+        When `save_figures_only=True`, only matplotlib file exports are run (ratemaps, occupancy). Interactive PyQt outputs
+        (spike raster windows, decoder sync plotters, video export) are skipped for headless/batch operation.
+
+        """
+        from neuropy.utils.matplotlib_helpers import matplotlib_file_only, matplotlib_configuration, matplotlib_configuration_update
+        from neuropy.core.session.Formats.BaseDataSessionFormats import HardcodedProcessingParameters
+        from neuropy.core.session.Formats.Specific.BapunDataSessionFormat import BapunDataSessionFormatRegisteredClass
+        from neuropy.core.epoch import Epoch, ensure_dataframe, ensure_Epoch, EpochsAccessor
+        from pyphoplacecellanalysis.Pho2D.PyQtPlots.TimeSynchronizedPlotters.TimeSynchronizedPlacefieldsPlotter import TimeSynchronizedPlacefieldsPlotter
+        from pyphocorehelpers.plotting.figure_management import PhoActiveFigureManager2D, capture_new_figures_decorator
+        from pyphoplacecellanalysis.GUI.PyQtPlot.Widgets.DockAreaWrapper import DockAreaWrapper
+        from pyphoplacecellanalysis.General.Mixins.ExportHelpers import programmatic_render_to_file, programmatic_display_to_PDF, extract_figures_from_display_function_output
+
+        _out_dict = {}
+        hardcoded_params: HardcodedProcessingParameters = BapunDataSessionFormatRegisteredClass._get_session_specific_parameters(session_context=curr_active_pipeline.get_session_context())
+        _restore_previous_matplotlib_settings_callback = matplotlib_configuration_update(is_interactive=not save_figures_only, backend='AGG' if save_figures_only else 'Qt5Agg')
+
+        try:
+            try:
+                curr_active_pipeline.reload_default_display_functions()
+                curr_active_pipeline.prepare_for_display()
+                fig_man = PhoActiveFigureManager2D(name=f'fig_man')
+                fig_man.close_all()
+            except Exception as e:
+                print(f'run_all_rendering setup failed with exception: {e}. Continuing.')
+
+            subset_includelist = hardcoded_params.decoder_building_session_names
+            print(f'subset_includelist: {subset_includelist}')
+            display_fn_kwargs = dict(subplots=(None, 5))
+
+            try:
+                _out_dict['ratemaps_2D_paths'] = programmatic_render_to_file(curr_active_pipeline=curr_active_pipeline, curr_display_function_name='_display_2d_placefield_result_plot_ratemaps_2D', subset_includelist=subset_includelist, write_vector_format=True, write_png=True, debug_print=True, **display_fn_kwargs)
+            except Exception as e:
+                print(f'programmatic_render_to_file `_display_2d_placefield_result_plot_ratemaps_2D` failed with exception: {e}. Continuing.')
+
+            try:
+                _out_dict['occupancy_paths'] = programmatic_render_to_file(curr_active_pipeline=curr_active_pipeline, curr_display_function_name='_display_2d_placefield_occupancy', subset_includelist=subset_includelist, write_vector_format=True, write_png=True, debug_print=True)
+            except Exception as e:
+                print(f'programmatic_render_to_file `_display_2d_placefield_occupancy` failed with exception: {e}. Continuing.')
+
+            if not save_figures_only:
+                from neuropy.utils.mixins.time_slicing import TimeColumnAliasesProtocol
+                from pyphoplacecellanalysis.GUI.PyQtPlot.Widgets.SpikeRasterWidgets.Spike2DRaster import Spike2DRaster
+                from pyphoplacecellanalysis.GUI.Qt.SpikeRasterWindows.Spike3DRasterWindowWidget import Spike3DRasterWindowWidget
+                from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import build_proper_epoch_intervals
+                from pyphoplacecellanalysis.Pho2D.PyQtPlots.TimeSynchronizedPlotters.TimeSynchronizedPositionDecoderPlotter import TimeSynchronizedPositionDecoderPlotter
+                from pyphoplacecellanalysis.GUI.PyQtPlot.Widgets.ContainerBased.PhoContainerTool import GenericPyQtGraphContainer
+                from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import build_combined_time_synchronized_Bapun_decoders_window
+                from pyphoplacecellanalysis.GUI.PyQtPlot.Widgets.DockAreaWrapper import PhoDockAreaContainingWindow
+                from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions import DirectionalDecodersContinuouslyDecodedResult, decoding_continuous_cache_key
+                from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import build_contextual_pf2D_decoder, decode_using_contextual_pf2D_decoder
+
+                active_2d_plot = None
+                sync_plotters = None
+                directional_decoders_decode_result = None
+
+                try:
+                    active_spikes_df = deepcopy(curr_active_pipeline.sess.spikes_df)
+                    # active_time_variable_name = active_spikes_df.spikes.time_variable_name
+                    active_spikes_df = active_spikes_df.spikes.fixing_time_column()
+                    active_time_variable_name = active_spikes_df.spikes.time_variable_name
+                    print(f'active_time_variable_name: {active_time_variable_name}')
+                    # if active_time_variable_name != 't':
+                    #     active_spikes_df = TimeColumnAliasesProtocol.renaming_synonym_columns_if_needed(active_spikes_df, required_columns_synonym_dict=["t":{active_time_variable_name,'t_rel_seconds', 't_seconds']})
+                    #     active_spikes_df = active_spikes_df.drop(columns=[active_time_variable_name], inplace=False)
+                    #     active_spikes_df.spikes.set_time_variable_name('t')
+
+                    
+                    spike_raster_window, (active_2d_plot, active_3d_plot, *_all_outputs_dict) = Spike3DRasterWindowWidget.find_or_create_if_needed(curr_active_pipeline, force_create_new=False, allow_replace_hardcoded_main_plots_with_tracks=True, active_session_configuration_context='maze_GLOBAL')
+                except Exception as e:
+                    print(f'Spike3DRasterWindowWidget.find_or_create_if_needed failed with exception: {e}. Continuing.')
+
+                try:
+                    a_rect_item, an_interval_ds = build_proper_epoch_intervals(curr_active_pipeline=curr_active_pipeline, active_2d_plot=active_2d_plot)
+                except Exception as e:
+                    print(f'build_proper_epoch_intervals failed with exception: {e}. Continuing.')
+
+                try:
+                    force_recompute: bool = True
+                    directional_decoders_decode_result: DirectionalDecodersContinuouslyDecodedResult = curr_active_pipeline.global_computation_results.computed_data['DirectionalDecodersDecoded']
+                    if (directional_decoders_decode_result is None) or force_recompute:
+                        if force_recompute:
+                            print(f'force_recompute is True, so `directional_decoders_decode_result` will be recomputed...')
+                        else:
+                            print(f'directional_decoders_decode_result is missing, recomputing....')
+                        active_laps_decoding_time_bin_size = 0.250
+                        active_laps_decoding_slideby = None
+                        epochs_to_create_global_from_names = hardcoded_params.non_global_activity_session_names
+                        contextual_pf2D_dict, contextual_pf2D, contextual_pf2D_Decoder = build_contextual_pf2D_decoder(curr_active_pipeline, epochs_to_create_global_from_names=epochs_to_create_global_from_names)
+                        all_context_filter_epochs_decoder_result, global_only_epoch = decode_using_contextual_pf2D_decoder(curr_active_pipeline, contextual_pf2D_Decoder=contextual_pf2D_Decoder, active_laps_decoding_time_bin_size=active_laps_decoding_time_bin_size, slideby=active_laps_decoding_slideby, epochs_to_merge_as_global_epoch_names=epochs_to_create_global_from_names)
+                        global_spikes_df: pd.DataFrame = deepcopy(curr_active_pipeline.sess.spikes_df)
+                        directional_decoders_decode_result = DirectionalDecodersContinuouslyDecodedResult(pf1D_Decoder_dict=contextual_pf2D_dict, pseudo2D_decoder=contextual_pf2D_Decoder, spikes_df=global_spikes_df, continuously_decoded_result_cache_dict={decoding_continuous_cache_key(active_laps_decoding_time_bin_size, active_laps_decoding_slideby):{'pseudo2D': all_context_filter_epochs_decoder_result}})
+                        curr_active_pipeline.global_computation_results.computed_data['DirectionalDecodersDecoded'] = directional_decoders_decode_result
+                        print(f'\tdone recomputing.')
+                except Exception as e:
+                    print(f'directional decoders recompute failed with exception: {e}. Continuing.')
+
+                try:
+                    if directional_decoders_decode_result is None:
+                        directional_decoders_decode_result = curr_active_pipeline.global_computation_results.computed_data['DirectionalDecodersDecoded']
+                    _out_container_new: GenericPyQtGraphContainer = build_combined_time_synchronized_Bapun_decoders_window(curr_active_pipeline, included_filter_names=hardcoded_params.non_global_activity_session_names, fixed_window_duration=1.0, directional_decoders_decode_result=directional_decoders_decode_result, controlling_widget=active_2d_plot, create_new_controlling_widget=False)
+                    active_2d_plot: Spike2DRaster = _out_container_new.ui.controlling_widget
+                    sync_plotters: Dict[str, TimeSynchronizedPositionDecoderPlotter] = _out_container_new.ui.sync_plotters
+                    win: PhoDockAreaContainingWindow = _out_container_new.ui.root_dockAreaWindow
+                    for an_epoch_name, a_plotter in sync_plotters.items():
+                        a_plotter.ui.root_plot.setTitle(f'PositionDecoder -  t = {a_plotter.last_window_time}')
+                except Exception as e:
+                    print(f'build_combined_time_synchronized_Bapun_decoders_window failed with exception: {e}. Continuing.')
+
+                try:
+                    export_video_paths = {}
+                    if sync_plotters is None or len(sync_plotters) == 0:
+                        raise ValueError('sync_plotters is empty or None, cannot export video.')
+                    export_video_parent_folder = curr_active_pipeline.get_output_path().joinpath('videos').resolve()
+                    export_video_parent_folder.mkdir(exist_ok=True)
+                    an_epoch_name: str = list(sync_plotters.keys())[0]
+                    an_export_video_path = export_video_parent_folder.joinpath(f'2026-05-12_decoder_{an_epoch_name}.avi')
+                    epochs_df: pd.DataFrame = curr_active_pipeline.sess.epochs.to_dataframe()
+                    curr_epoch_info = epochs_df[epochs_df['label'] == an_epoch_name].iloc[0]
+                    start_t: float = curr_epoch_info['start']
+                    end_t: float = curr_epoch_info['stop']
+                    print(f'exporting to "{an_export_video_path}" for start_t: {start_t}, end_t: {end_t}...')
+                    a_plotter = sync_plotters[an_epoch_name]
+                    video_path = a_plotter.export_video(an_export_video_path, start_t=start_t, end_t=end_t, fps=30.0, debug_print=False)
+                    print(f'\texport to video_path: "{video_path.resolve().as_posix()}" complete.')
+                    export_video_paths[an_epoch_name] = video_path
+                    _out_dict['export_video_paths'] = export_video_paths
+                except Exception as e:
+                    print(f'decoder video export failed with exception: {e}. Continuing.')
+            else:
+                print(f'Skipping interactive PyQt rendering (save_figures_only=True).')
+
+        finally:
+            if _restore_previous_matplotlib_settings_callback is not None:
+                try:
+                    _restore_previous_matplotlib_settings_callback()
+                except Exception as e:
+                    print(f'restoring previous matplotlib settings failed with exception: {e}. Continuing.')
+
+        return _out_dict
+
+
+
+    @classmethod
+    def build_agg_df_to_matr(cls, agg_pos_df: pd.DataFrame, bin_info, col_name: str='t_count') -> NDArray:
+        """ builds an explicit matrix from the aggregation dataframe
+
+        ## Usage:
+            pos_df = curr_active_pipeline.sess.position.to_dataframe()
+
+            directional_decoders_decode_result: DirectionalDecodersContinuouslyDecodedResult = curr_active_pipeline.global_computation_results.computed_data['DirectionalDecodersDecoded']
+            all_directional_pf1D_Decoder_dict: Dict[str, BasePositionDecoder] = directional_decoders_decode_result.pf1D_Decoder_dict
+
+            for a_decoder_name in decoder_names:
+                pos_df = curr_active_pipeline.filtered_sessions[a_decoder_name].position.to_dataframe()
+                a_decoder: BasePositionDecoder = all_directional_pf1D_Decoder_dict[a_decoder_name]
+                pos_df = pos_df.position.adding_binned_position_columns(a_decoder.xbin, a_decoder.ybin) # active_computation_config=curr_active_pipeline.active_configs['roam'].computation_config)  # 
+                ## INPUTS: pos_df
+                bin_info = pos_df.metadata.metadata.get('bin_info', None)
+                assert bin_info is not None
+
+            # Performed 5 aggregations grouped on columns: 'binned_x', 'binned_y'
+            agg_pos_df: pd.DataFrame = pos_df.groupby(['binned_x', 'binned_y']).agg(speed_xy_mean=('speed_xy', 'mean'), speed_xy_mode=('speed_xy', lambda s: s.value_counts().index[0]), speed_xy_min=('speed_xy', 'min'), speed_xy_max=('speed_xy', 'max'), dt_sum=('dt', 'sum'), t_count=('t', 'count')).reset_index()
+            # (decoder_output_dict_dicts[a_decoder_name]['continuous']['x_values'], decoder_output_dict_dicts[a_decoder_name]['continuous']['y_values'])
+            agg_pos_df
+
+            occupancy_n_samples = BapunBatchHelpers.build_agg_df_to_matr(agg_pos_df=agg_pos_df, bin_info=bin_info, col_name='t_count')
+            occupancy_n_samples
+            
+            speed_xy_mean_matr = BapunBatchHelpers.build_agg_df_to_matr(agg_pos_df=agg_pos_df, bin_info=bin_info, col_name='speed_xy_mean')
+            speed_xy_mean_matr
+
+        """
+        a_position_binned_activity_matr = np.zeros(shape=((bin_info['xnum_bins']-1), (bin_info['ynum_bins']-1))) # , dtype='uint64'
+        agg_pos_df = agg_pos_df[agg_pos_df[col_name] > 0] ## pre filter so there's less iteration needed
+        for a_row in agg_pos_df.itertuples():
+            a_position_binned_activity_matr[(a_row.binned_x-1), (a_row.binned_y-1)] += getattr(a_row, col_name)
+
+        return a_position_binned_activity_matr
+
+# ==================================================================================================================================================================================================================================================================================== #
+# 2026-04-27 - Momentum-angle change prosessing                                                                                                                                                                                                                                        #
+# ==================================================================================================================================================================================================================================================================================== #
+
+class MomentumHelpers:
+    """
+    Usage:
+        from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import MomentumHelpers
+
+        pos_df = curr_active_pipeline.sess.position.to_dataframe()
+
+        directional_decoders_decode_result: DirectionalDecodersContinuouslyDecodedResult = curr_active_pipeline.global_computation_results.computed_data['DirectionalDecodersDecoded']
+        all_directional_pf1D_Decoder_dict: Dict[str, BasePositionDecoder] = directional_decoders_decode_result.pf1D_Decoder_dict
+        a_decoder: BasePositionDecoder = all_directional_pf1D_Decoder_dict[a_decoder_name]
+        pos_df = pos_df.position.adding_binned_position_columns(a_decoder.xbin, a_decoder.ybin) # active_computation_config=curr_active_pipeline.active_configs['roam'].computation_config)  # 
+        pos_df, extra_dict = MomentumHelpers.add_momentum_related_computed_columns(pos_df)
+        pos_df
+
+        _out = MomentumHelpers.plot_momentum_turning_radius_comparison_figures(extra_dict=extra_dict)
+
+    """
+    @classmethod
+    def perform_compute_momentum_vectors(cls, pos_df, pos_col_names = ['x', 'y'], momentum_vector_col_names = ['momentum_x_smooth', 'momentum_y_smooth'], momentum_xy_col_name = 'momentum_xy', 
+                                        head_dir_angle_col_name: str = 'approx_head_dir_degrees', momentum_filter_window_length: int = 5, should_plot: bool = False):
+        """ adds 'momentum_xy' columns
+        """
+        from scipy.signal import savgol_filter
+
+        # velocity_col_names = ['velocity_x', 'velocity_y']
+        # velocity_smooth_col_names = ['velocity_x_smooth', 'velocity_y_smooth']
+        active_col_names = pos_col_names
+        # active_col_names = velocity_col_names
+
+        
+        for a_col, a_momentum_col in zip(active_col_names, momentum_vector_col_names):
+            pos_df[a_momentum_col] = savgol_filter(pos_df[a_col], window_length=momentum_filter_window_length, polyorder=2, deriv=1) # deriv=1 means this returns velocity/momentum
+            if should_plot:
+                pos_df.plot(x='t', y=a_momentum_col) ## miraculously already normalized between [-1, +1] for both axes!!
+
+        pos_df[momentum_xy_col_name] = list(zip(pos_df[momentum_vector_col_names[0]].to_numpy(), pos_df[momentum_vector_col_names[1]].to_numpy()))
+
+
+        # Compute momentum v. maximum turn radius effect variables: __________________________________________________________________________________________________________________________________________________________________________________________________________________________ #
+        momentum_mag = np.sqrt(np.power(pos_df[momentum_vector_col_names[0]].to_numpy(), 2) + np.power(pos_df[momentum_vector_col_names[1]].to_numpy(), 2))
+
+        if ('speed_xy' not in pos_df.columns):
+            pos_df['speed_xy'] = np.sqrt(np.power(pos_df['velocity_x_smooth'], 2) +  np.power(pos_df['velocity_y_smooth'], 2)) ## TODO: maybe use the smoothed/filtered instead?
+            
+
+        if (head_dir_angle_col_name not in pos_df.columns):
+            ## compute it!
+            assert (head_dir_angle_col_name == 'approx_head_dir_degrees'), f"(head_dir_angle_col_name must be 'approx_head_dir_degrees' but was actually head_dir_angle_col_name: '{head_dir_angle_col_name}')"
+            print(f'WARNING: head_dir_angle_col_name: {head_dir_angle_col_name} is not in pos_df.columns: {list(pos_df.columns)}.\n\tcomputing it!')
+            # pos_df['approx_head_dir_degrees'] = ((np.rad2deg(np.arctan2(pos_df['velocity_y_smooth'], pos_df['velocity_x_smooth'])) + 360) % 360) # arctan2 is required to get the angle right
+            pos_df[head_dir_angle_col_name] = ((np.rad2deg(np.arctan2(pos_df[momentum_vector_col_names[1]], pos_df[momentum_vector_col_names[0]])) + 360) % 360) # arctan2 is required to get the angle right -- note it is supposed to by y-first
+            # pos_df = pos_df.dropna(axis='index', subset=[head_dir_angle_col_name]) ## TODO: probably don't want to drop the NaNs
+
+
+        # dTheta_dt: change in head direction
+        is_discrete_angle: bool = (head_dir_angle_col_name == 'head_dir_angle_binned') 
+        if is_discrete_angle:
+            ## handle the discrete binned version first (so it finds the minimal difference and not the maximal one) by converting to degrees first
+            theta = (pos_df[head_dir_angle_col_name].to_numpy().astype(float) * 360.0) ## convert to degrees instead of discrete angle bin idx (0-7)
+            theta = np.deg2rad(theta)
+            
+        else:
+            theta = np.deg2rad(pos_df[head_dir_angle_col_name].to_numpy())
+
+        dtheta = np.angle(np.exp(1j * np.diff(theta)))  # wrapped difference in radians
+        dt_steps = np.ones_like(dtheta, dtype=float)
+        if ('t' in pos_df.columns):
+            t_values = pos_df['t'].to_numpy().astype(float)
+            dt_steps = np.diff(t_values)
+        dTheta_dt = np.divide(np.abs(np.rad2deg(dtheta)), dt_steps, out=np.zeros_like(dtheta, dtype=float), where=np.abs(dt_steps) > 1e-12)
+
+        # if is_discrete_angle:
+        #     ## convert back to discrete angle idx post-hoc
+        #     dTheta_dt = np.round(dTheta_dt / 360.0).astype(int) ## convert to degrees instead of discrete angle bin idx (0-7)
+
+        extra_dict = dict(momentum_mag=momentum_mag[1:], dTheta_dt=dTheta_dt, dtheta=dtheta)
+
+        return pos_df, extra_dict
+
+
+    @classmethod
+    def add_momentum_related_computed_columns(cls, pos_df):
+        """ 
+
+        Usage:
+            from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import add_momentum_related_computed_columns
+
+            pos_df = curr_active_pipeline.sess.position.to_dataframe()
+            pos_df = add_momentum_related_computed_columns(pos_df)
+            pos_df
+
+
+        """
+        # ## OPTION 1: Compute from 'approx_head_dir_degrees':
+        # if 'heading_unit_xy' not in pos_df.columns:
+        #     ## compute it
+        #     h: float = 1.0
+        #     pos_df['heading_unit_xy'] = pos_df['approx_head_dir_degrees'].map(lambda approx_head_dir_degrees: ((np.cos(np.radians(approx_head_dir_degrees)) * h), (np.sin(np.radians(approx_head_dir_degrees)) * h)))
+
+
+        ## OPTION 2: Compute it from smoothed velocities like original AI implemementation -- handles low speeds that would otherwise cause jitter:
+        def _subfn_add_heading_unit_xy(df: pd.DataFrame, vx_col: str = 'velocity_x_smooth', vy_col: str = 'velocity_y_smooth', speed_threshold: float = 0.01, fill_method: str = 'ffill') -> pd.DataFrame:
+            """
+            Compute heading unit vectors (ux, uy) from smoothed velocities.
+            Rows with speed <= threshold or non‑finite velocities are marked invalid.
+            Invalid headings can be filled forward ('ffill'), backward ('bfill'),
+            or left as NaN (fill_method=None).
+
+            Returns df with new column 'heading_unit_xy' containing tuples (ux, uy).
+
+            fill_method # 'ffill', 'bfill', or None (no fill) 
+
+            """
+            vx = df[vx_col].to_numpy()
+            vy = df[vy_col].to_numpy()
+            speed = np.hypot(vx, vy)
+
+            valid = (speed > speed_threshold) & np.isfinite(vx) & np.isfinite(vy)
+
+            ux = np.full(len(df), np.nan, dtype=float)
+            uy = np.full(len(df), np.nan, dtype=float)
+
+            # Compute heading only where valid
+            ux[valid] = vx[valid] / speed[valid]
+            uy[valid] = vy[valid] / speed[valid]
+
+            # Apply requested fill method
+            if fill_method == 'ffill':
+                ux = pd.Series(ux).ffill().to_numpy()
+                uy = pd.Series(uy).ffill().to_numpy()
+            elif fill_method == 'bfill':
+                ux = pd.Series(ux).bfill().to_numpy()
+                uy = pd.Series(uy).bfill().to_numpy()
+            # else: leave NaN as is
+
+            # Create tuple column
+            df['heading_unit_xy'] = [ (ux[i], uy[i]) for i in range(len(df))]
+            return df
+
+
+        # 2D Momentum Arrow __________________________________________________________________________________________________________________________________________________________________________________________________________________________________________________________________ #
+
+
+
+        # if 'heading_unit_xy' not in pos_df.columns:
+        pos_df = _subfn_add_heading_unit_xy(pos_df) # modifies in‑place
+
+        ## add quaternion-derived heading direction
+        has_optitrack_recorded_head_dir_columns: bool = False
+        if 'quat_head_dir_degrees' not in pos_df.columns:
+            quat_col_names = ('rx', 'ry', 'rz', 'rw')
+            if all((a_col in pos_df.columns) for a_col in quat_col_names):
+                pos_df = pos_df.position.adding_quat_head_dir_degrees_columns()
+                assert 'quat_head_dir_degrees' in pos_df.columns
+                has_optitrack_recorded_head_dir_columns = True
+            else:
+                has_optitrack_recorded_head_dir_columns = False
+        
+        has_optitrack_recorded_head_dir_columns = ('quat_head_dir_degrees' in pos_df.columns)
+
+        if has_optitrack_recorded_head_dir_columns:
+            h: float = 1.0
+            pos_df['heading_unit_xy_quat'] = pos_df['quat_head_dir_degrees'].map(lambda approx_head_dir_degrees: ((np.cos(np.radians(approx_head_dir_degrees)) * h), (np.sin(np.radians(approx_head_dir_degrees)) * h)))
+
+
+        pos_df, extra_dict = cls.perform_compute_momentum_vectors(pos_df=pos_df, pos_col_names = ['x', 'y'], momentum_vector_col_names = ['momentum_x_smooth', 'momentum_y_smooth'], momentum_xy_col_name = 'momentum_xy',
+                                                            head_dir_angle_col_name='approx_head_dir_degrees') ## continuous in space version
+
+        # pos_df, extra_dict = cls.perform_compute_momentum_vectors(pos_df=pos_df, pos_col_names = ['x', 'y'], momentum_vector_col_names = ['momentum_x_smooth', 'momentum_y_smooth'], momentum_xy_col_name = 'momentum_xy',
+        #                                                     head_dir_angle_col_name='head_dir_angle_binned') ## continuous in space version but not angle version (just to see what happens)
+
+
+        ## binned-position verion
+        binned_pos_col_names = ('binned_x', 'binned_y')
+        if all((a_col in pos_df.columns) for a_col in binned_pos_col_names):
+            pos_df, extra_dict_binned = cls.perform_compute_momentum_vectors(pos_df=pos_df, pos_col_names = binned_pos_col_names, momentum_vector_col_names = ['momentum_binned_x_smooth', 'momentum_binned_y_smooth'], momentum_xy_col_name = 'momentum_binned_xy',
+                                                                        head_dir_angle_col_name='approx_head_dir_degrees', ## this non-discrete angle version works
+                                                                        # head_dir_angle_col_name='head_dir_angle_binned',
+                                                                        )
+            extra_dict.update({f"{k}_binned":v for k, v in extra_dict_binned.items()}) # adds ['momentum_mag_binned', 'dTheta_dt_binned']
+        
+
+        if ('speed_xy' not in pos_df.columns):
+            pos_df['speed_xy'] = np.sqrt(np.power(pos_df['velocity_x_smooth'], 2) +  np.power(pos_df['velocity_y_smooth'], 2)) ## TODO: maybe use the smoothed/filtered instead?
+            
+
+        # Define the bounds for the 90% range (5th to 95th percentile)
+        lower_bound = pos_df['speed_xy'].quantile(0.05)
+        upper_bound = pos_df['speed_xy'].quantile(0.95)
+
+        # Apply normalization and clip values outside the [0, 1] range
+        pos_df['speed_xy_normalized'] = (pos_df['speed_xy'] - lower_bound) / (upper_bound - lower_bound).clip(0, 1)
+
+        return pos_df, extra_dict
+
+
+    @classmethod
+    def fit_analytical_function(cls, momentum, omega, p0=[10.0]):
+        from scipy.optimize import curve_fit
+
+        # Assuming you have your data in two numpy arrays:
+        # momentum = df['momentum_mag'].values
+        # omega = df['dHeadingAngle/dt'].values
+
+        # ---------------------------------------------------------
+        # Step 1: Define the analytical function y = c / x
+        # ---------------------------------------------------------
+        def boundary_model(x, c):
+            return c / x
+
+        # ---------------------------------------------------------
+        # Step 2: Extract the upper boundary of the scatter plot
+        # ---------------------------------------------------------
+        # Filter out values where momentum is dangerously close to 0 
+        # to avoid division by zero errors in our model.
+        mask = momentum > 0.01 
+        x_filtered = momentum[mask]
+        y_filtered = omega[mask]
+
+        # Define the number of bins. 50-100 is usually good for smooth envelopes.
+        num_bins = 50
+        bins = np.linspace(x_filtered.min(), x_filtered.max(), num_bins)
+
+        # np.digitize efficiently assigns each x-value to a bin index
+        bin_indices = np.digitize(x_filtered, bins)
+
+        boundary_x = []
+        boundary_y = []
+
+        # Loop through each bin to find the peak y-value
+        for i in range(1, len(bins)):
+            # Get all y-values that fall inside the current bin
+            y_in_bin = y_filtered[bin_indices == i]
+            
+            if len(y_in_bin) > 10: # Only count bins with enough data points
+                # Use the 99th percentile to drop anomalous tracking noise
+                y_peak = np.percentile(y_in_bin, 99) 
+                
+                # Calculate the center of the bin for the x-coordinate
+                x_center = (bins[i-1] + bins[i]) / 2.0
+                
+                boundary_x.append(x_center)
+                boundary_y.append(y_peak)
+
+        # Convert our new boundary line to numpy arrays
+        boundary_x = np.array(boundary_x)
+        boundary_y = np.array(boundary_y)
+
+        # ---------------------------------------------------------
+        # Step 3: Fit the curve to the extracted boundary
+        # ---------------------------------------------------------
+        # p0=[10.0] is an initial guess for the constant 'c'. 
+        popt, pcov = curve_fit(boundary_model, boundary_x, boundary_y, p0=p0)
+
+        c_optimal = popt[0]
+
+        print(f"Optimal constant c = {c_optimal:.2f}")
+
+        ## convert to proper units to get units in Newtons
+        F_max = c_optimal * (np.pi / 180.0)
+        
+        print(f"Optimal constant F_max = {F_max:.4f}")
+        
+        # To plot the resulting curve over your scatter plot later:
+        # x_plot = np.linspace(0.01, x_filtered.max(), 500)
+        # y_plot = boundary_model(x_plot, c_optimal)
+        # plt.plot(x_plot, y_plot, color='red', linewidth=2)
+        # return c_optimal, (popt, pcov), (boundary_x, boundary_y)
+
+        def plot_analytical_fit_curve(ax=None, **kwargs):
+            """ captures: x_filtered, c_optimal
+            """
+            x_plot = np.linspace(0.01, x_filtered.max(), 500)
+            y_plot = boundary_model(x_plot, c_optimal)
+            if ax is None:
+                fig, ax = plt.subplots()
+                
+            ax.plot(x_plot, y_plot, color='red', linewidth=1, **kwargs)
+            eqn_text = rf"$\omega = \frac{{c}}{{p}},\; c={c_optimal:.2f}$"
+            ax.text(0.98, 0.95, eqn_text, transform=ax.transAxes, ha='right', va='top', color='red')
+            # plt.plot(x_plot, y_plot, color='red', linewidth=2, ax=ax, **kwargs)
+            
+
+        output_dict = {'x_filtered': x_filtered, 'boundary_model': boundary_model,
+                        'c_optimal': c_optimal, 'F_max': F_max,
+                        'popt': popt, 'pcov': pcov,
+                        'boundary_x': boundary_x, 'boundary_y': boundary_y,
+                        'plot_analytical_fit_curve': plot_analytical_fit_curve,
+        }
+        return output_dict
+
+
+
+
+
+    @classmethod
+    def plot_momentum_turning_radius_comparison_figures(cls, extra_dict, momentum_mag_v_turning_radius_comparison_dict = None, n_1d_hist_bins: int = 25, figure_name: str ='GENERIC'):
+        """
+        Usage:
+            _out = MomentumHelpers.plot_momentum_turning_radius_comparison_figures(extra_dict=extra_dict)
+        """
+        ## INPUTS: extra_dict
+        if momentum_mag_v_turning_radius_comparison_dict is None:
+            momentum_mag_v_turning_radius_comparison_dict = dict(continuous=['momentum_mag', 'dTheta_dt'],
+                binned=['momentum_mag_binned', 'dTheta_dt_binned'],
+            )
+            
+        output_dict = {}
+
+
+        for a_plot_name, a_plot_variables in momentum_mag_v_turning_radius_comparison_dict.items():
+            
+            x_values, y_values = [np.asarray(extra_dict[k]) for k in a_plot_variables]
+            valid_mask = np.isfinite(x_values) & np.isfinite(y_values)
+            x_values = x_values[valid_mask]
+            y_values = y_values[valid_mask]
+            x_min, x_max = 0.0, 1.4
+
+            # c_optimal, (popt, pcov), (boundary_x, boundary_y) = cls.fit_analytical_function(momentum=x_values, omega=y_values)
+            an_output_dict = cls.fit_analytical_function(momentum=x_values, omega=y_values)
+            
+            output_dict[a_plot_name] = {'x_values': x_values, 'y_values': y_values,
+                                        **an_output_dict,
+            }
+
+            plot_analytical_fit_curve_fn = an_output_dict.get('plot_analytical_fit_curve', None)
+            
+            fig = plt.figure(f"{figure_name}: {a_plot_name}", clear=True)
+            grid_spec = fig.add_gridspec(2, 2, width_ratios=(4.0, 1.2), height_ratios=(1.2, 4.0), wspace=0.05, hspace=0.05)
+            ax_hist_x = fig.add_subplot(grid_spec[0, 0])
+            ax_scatter = fig.add_subplot(grid_spec[1, 0], sharex=ax_hist_x)
+            ax_hist_y = fig.add_subplot(grid_spec[1, 1], sharey=ax_scatter)
+
+            ax_scatter.scatter(x_values, y_values, alpha=0.5, s=8)
+            if plot_analytical_fit_curve_fn is not None:
+                plot_analytical_fit_curve_fn(ax=ax_scatter)
+            ax_scatter.set_xlim(x_min, x_max)
+            ax_scatter.set_xlabel('momentum_mag')
+            ax_scatter.set_ylabel('dHeadingAngle/dt [deg]')
+       
+            ax_scatter.set_title(f'{figure_name}: effect of high momentum on maximum turn radius: {a_plot_name}')
+
+            x_in = x_values[(x_values >= x_min) & (x_values <= x_max)]
+            ax_hist_x.hist(x_in, bins=np.linspace(x_min, x_max, (n_1d_hist_bins+1)), color='tab:blue', alpha=0.7)
+            # ax_hist_x.hist(x_values, bins=25, color='tab:blue', alpha=0.7)
+            ax_hist_x.tick_params(axis='x', labelbottom=False)
+            ax_hist_x.set_ylabel('count')
+
+            ax_hist_y.hist(y_values, bins=n_1d_hist_bins, orientation='horizontal', color='tab:orange', alpha=0.7)
+            ax_hist_y.tick_params(axis='y', labelleft=False)
+            ax_hist_y.set_xlabel('count')
+            
+        ## END for a_plot_name, a_plot_variables in momentum_mag_v_turning_radius_comparison_dict...
+
+        return output_dict
+
+    @function_attributes(short_name=None, tags=['MAIN'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-04-28 04:55', related_items=[])
+    @classmethod
+    def main_behavior_momentum_analysis(cls, curr_active_pipeline, maze_names = ['roam', 'sprinkle']):
+        """
+                from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import MomentumHelpers
+
+                decoder_pos_dfs, decoder_extra_dicts, _out = MomentumHelpers.main_behavior_momentum_analysis(curr_active_pipeline=curr_active_pipeline)
+
+        """
+        pos_df = curr_active_pipeline.sess.position.to_dataframe()
+
+        directional_decoders_decode_result: DirectionalDecodersContinuouslyDecodedResult = curr_active_pipeline.global_computation_results.computed_data['DirectionalDecodersDecoded']
+        all_directional_pf1D_Decoder_dict: Dict[str, BasePositionDecoder] = directional_decoders_decode_result.pf1D_Decoder_dict
+
+        # a_decoder: BasePositionDecoder = all_directional_pf1D_Decoder_dict[a_decoder_name]
+        # pos_df = pos_df.position.adding_binned_position_columns(a_decoder.xbin, a_decoder.ybin) # active_computation_config=curr_active_pipeline.active_configs['roam'].computation_config)  # 
+        # pos_df, extra_dict = MomentumHelpers.add_momentum_related_computed_columns(pos_df)
+        # pos_df
+
+        decoder_pos_dfs = {}
+        decoder_extra_dicts = {}
+        decoder_graphics_out_dict = {}
+
+        for a_decoder_name in maze_names:
+            pos_df = curr_active_pipeline.filtered_sessions[a_decoder_name].position.to_dataframe()
+            a_decoder: BasePositionDecoder = all_directional_pf1D_Decoder_dict[a_decoder_name]
+            pos_df = pos_df.position.adding_binned_position_columns(a_decoder.xbin, a_decoder.ybin) # active_computation_config=curr_active_pipeline.active_configs['roam'].computation_config)  # 
+            pos_df, decoder_extra_dicts[a_decoder_name] = MomentumHelpers.add_momentum_related_computed_columns(pos_df)
+            decoder_pos_dfs[a_decoder_name] = pos_df
+            decoder_graphics_out_dict[a_decoder_name] = MomentumHelpers.plot_momentum_turning_radius_comparison_figures(extra_dict=decoder_extra_dicts[a_decoder_name], figure_name=a_decoder_name)
+            
+        return decoder_pos_dfs, decoder_extra_dicts, decoder_graphics_out_dict
+
+
+
+    @function_attributes(short_name=None, tags=['MAIN'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-04-28 04:55', related_items=[])
+    @classmethod
+    def perform_decoded_epochs_momentum_analysis(cls, a_decoded_PBEs_result, figure_name: str = 'GENERIC', **kwargs):        
+        """
+        NOTE: Almost was able to use
+            a_pos_df, extra_dict_binned = MomentumHelpers.perform_compute_momentum_vectors(pos_df=a_pos_df, pos_col_names = ['binned_x', 'binned_y'], momentum_vector_col_names = ['momentum_binned_x_smooth', 'momentum_binned_y_smooth'], momentum_xy_col_name = 'momentum_binned_xy',
+                                                                        head_dir_angle_col_name='approx_head_dir_degrees', ## this non-discrete angle version works
+                                                                        # head_dir_angle_col_name='head_dir_angle_binned',
+                                                                        momentum_filter_window_length = 3,
+                                                                        )
+            a_pos_df
+
+        for all these computations, but couldn't quite due to issue with decoded PBEs having too few of time points so had to reimplement here.
+                
+
+        
+        Usage:
+                from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import MomentumHelpers
+                from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.PredictiveDecodingComputations import PredictiveDecoding, DecodingLocalityMeasures, PredictiveDecodingComputationsContainer, PredictiveDecodingComputationsContainerContainer
+                from pyphoplacecellanalysis.Analysis.Decoder.reconstruction import BayesianPlacemapPositionDecoder
+
+                _container_container: PredictiveDecodingComputationsContainerContainer = curr_active_pipeline.global_computation_results.computed_data['PredictiveDecoding']
+                assert _container_container is not None
+                container: PredictiveDecodingComputationsContainer = _container_container.container
+                masked_container: PredictiveDecodingComputationsContainer = _container_container.masked_container
+
+                a_decoded_PBEs_result = masked_container.epochs_decoded_result_cache_dict[0.025]['roam']
+                
+        """
+
+        # a_decoded_PBEs_result.filter_epochs ## 74 epochs
+        # a_decoded_PBEs_result.most_likely_positions_list
+
+        pos_col_names = ['binned_x', 'binned_y']
+        momentum_vector_col_names = ['momentum_binned_x', 'momentum_binned_y']
+        momentum_xy_col_name = 'momentum_binned_xy'
+        head_dir_angle_col_name='approx_head_dir_degrees'
+
+        epoch_pos_dfs = []
+        epoch_extra_dicts = []
+
+        for epoch_idx, a_pos_list in enumerate(a_decoded_PBEs_result.most_likely_position_indicies_list):
+            a_pos_df = pd.DataFrame((a_pos_list.T + 1), columns=pos_col_names)
+            a_pos_df['epoch_idx'] = epoch_idx
+            a_pos_df['t_bin_idx'] = a_pos_df.index.astype(int)
+            
+            # a_pos_df
+            ## Mostly extracted from `MomentumHelpers.perform_compute_momentum_vectors(...)`
+            a_pos_df[momentum_vector_col_names] = a_pos_df[pos_col_names].diff(axis=0)
+            a_pos_df[momentum_xy_col_name] = list(zip(a_pos_df[momentum_vector_col_names[0]].to_numpy(), a_pos_df[momentum_vector_col_names[1]].to_numpy()))
+
+            # Compute momentum v. maximum turn radius effect variables: __________________________________________________________________________________________________________________________________________________________________________________________________________________________ #
+            momentum_mag = np.sqrt(np.power(a_pos_df[momentum_vector_col_names[0]].to_numpy(), 2) + np.power(a_pos_df[momentum_vector_col_names[1]].to_numpy(), 2))
+            # a_pos_df
+
+            a_pos_df[head_dir_angle_col_name] = ((np.rad2deg(np.arctan2(a_pos_df[momentum_vector_col_names[1]], a_pos_df[momentum_vector_col_names[0]])) + 360) % 360) # arctan2 is required to get the angle right -- note it is supposed to by y-first
+
+            theta = np.deg2rad(a_pos_df[head_dir_angle_col_name].to_numpy())
+            dtheta = np.angle(np.exp(1j * np.diff(theta)))  # wrapped difference in radians
+            dt_steps = np.ones_like(dtheta, dtype=float)
+            if ('t' in a_pos_df.columns):
+                dt_steps = np.diff(a_pos_df['t'].to_numpy().astype(float))
+            dTheta_dt = np.divide(np.abs(np.rad2deg(dtheta)), dt_steps, out=np.zeros_like(dtheta, dtype=float), where=np.abs(dt_steps) > 1e-12)
+            an_extra_dict = dict(momentum_mag=momentum_mag[1:], dTheta_dt=dTheta_dt, dtheta=dtheta)
+            ## OUTPUTS: a_pos_df, extra_dict
+            epoch_pos_dfs.append(a_pos_df)
+            epoch_extra_dicts.append(an_extra_dict)
+
+        epoch_pos_result_df: pd.DataFrame = pd.concat(epoch_pos_dfs, ignore_index=True)
+
+        ## flatten out extra_dict
+        extra_dict = {}
+        for an_epoch_extra_dict in epoch_extra_dicts:
+            for k, v in an_epoch_extra_dict.items():
+                if k not in extra_dict:
+                    extra_dict[k] = []
+                extra_dict[k].append(v)
+                
+
+        extra_dict = {k:np.concatenate(v) for k, v in extra_dict.items()}
+        ## OUTPUTS: epoch_pos_result_df, extra_dict
+
+        epoch_pos_result_df
+
+        ## PLOT:
+        momentum_mag_v_turning_radius_comparison_dict = dict(binned=['momentum_mag', 'dTheta_dt'],
+            # binned=['momentum_mag_binned', 'dTheta_dt_binned'],
+        )
+
+        _out = MomentumHelpers.plot_momentum_turning_radius_comparison_figures(extra_dict=extra_dict, momentum_mag_v_turning_radius_comparison_dict=momentum_mag_v_turning_radius_comparison_dict, figure_name=figure_name, **kwargs)
+
+
+    @classmethod
+    def compute_momentum_limited_change_df(cls, df: pd.DataFrame, dtheta_col: str = 'dtheta', dtheta_dt_max_col: str = 'dTheta_dt_max', dt: float = 1.0, dt_col: Optional[str] = 'dt', eps: float = 1e-12) -> pd.DataFrame:  # df, F_max: float, a_max: float = 303.0, mass_m: float = 1.0):
+        """
+                import numpy as np
+                import pandas as pd
+                from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import MomentumHelpers
+        
+                a_decoder_name = 'roam'
+                ## INPUTS: decoder_pos_dfs, decoder_extra_dicts
+                # df: pd.DataFrame = deepcopy(pos_df)
+                df: pd.DataFrame = deepcopy(decoder_pos_dfs[a_decoder_name])
+
+                ## Add in `extra_dict`
+                extra_dict = decoder_extra_dicts[a_decoder_name] # decoder_output_dict_dicts[a_decoder_name]['continuous']
+                extra_dict
+
+                c_optimal: float = decoder_output_dict_dicts[a_decoder_name]['continuous']['c_optimal']
+                F_max: float = decoder_output_dict_dicts[a_decoder_name]['continuous']['F_max'] # c_optimal * (np.pi / 180.0)
+                F_max
+                
+                # df['momentum_mag'] ## drop the first entry
+                df = df.iloc[1:]
+                df['momentum_mag'] = extra_dict['momentum_mag'] ## drop the first entry
+                df['dtheta'] = extra_dict['dtheta'] ## drop the first entry
+                df['dTheta_dt'] = extra_dict['dTheta_dt'] ## drop the first entry
+
+
+
+                momentum_respecting_df: pd.DataFrame = MomentumHelpers.compute_momentum_limited_change_df(df=df)
+                momentum_respecting_df
+
+        """
+        ## ['momentum_mag', 'dTheta_dt', 'dtheta']
+
+        df = df.copy()
+
+        n_rows: int = len(df)
+        raw_rad = df[dtheta_col].astype(float).to_numpy()
+        raw_deg = np.rad2deg(raw_rad)
+        max_rate_deg_per_s = df[dtheta_dt_max_col].astype(float).abs().to_numpy()
+        dt_arr = df[dt_col].astype(float).to_numpy() if (dt_col is not None and dt_col in df.columns) else np.full(n_rows, float(dt), dtype=float)
+        dt_safe = np.where(np.abs(dt_arr) > eps, dt_arr, np.nan)
+        max_step_deg = max_rate_deg_per_s * dt_arr
+
+        requested_with_queue_deg = np.zeros(n_rows, dtype=float)
+        applied_dtheta_deg = np.zeros(n_rows, dtype=float)
+        queued_after_deg = np.zeros(n_rows, dtype=float)
+
+        queue_deg = 0.0
+        for i in range(n_rows):
+            request_deg = raw_deg[i] + queue_deg
+            applied_deg = np.clip(request_deg, -max_step_deg[i], max_step_deg[i])
+            queue_deg = request_deg - applied_deg
+
+            requested_with_queue_deg[i] = request_deg
+            applied_dtheta_deg[i] = applied_deg
+            queued_after_deg[i] = queue_deg
+
+        requested_with_queue = np.deg2rad(requested_with_queue_deg)
+        applied_dtheta = np.deg2rad(applied_dtheta_deg)
+        queued_after = np.deg2rad(queued_after_deg)
+
+        if n_rows > 0:
+            assert ('x_smooth' in df.columns) and ('y_smooth' in df.columns), f"Expected 'x_smooth' and 'y_smooth' in df.columns but got: {list(df.columns)}"
+            x_orig = df['x_smooth'].astype(float).to_numpy()
+            y_orig = df['y_smooth'].astype(float).to_numpy()
+            step_dx_orig = np.diff(x_orig, prepend=x_orig[0])
+            step_dy_orig = np.diff(y_orig, prepend=y_orig[0])
+            step_mag_orig = np.hypot(step_dx_orig, step_dy_orig)
+
+            if ('velocity_x_smooth' in df.columns) and ('velocity_y_smooth' in df.columns):
+                theta_orig = np.unwrap(np.arctan2(df['velocity_y_smooth'].astype(float).to_numpy(), df['velocity_x_smooth'].astype(float).to_numpy()))
+            else:
+                theta_orig = np.unwrap(np.arctan2(step_dy_orig, step_dx_orig))
+                if n_rows > 1 and (not np.isfinite(theta_orig[0])):
+                    theta_orig[0] = theta_orig[1]
+
+            theta_limited = np.zeros(n_rows, dtype=float)
+            theta_limited[0] = theta_orig[0]
+            for i in range(1, n_rows):
+                theta_limited[i] = theta_limited[i - 1] + applied_dtheta[i - 1]
+
+            dx_limited = step_mag_orig * np.cos(theta_limited)
+            dy_limited = step_mag_orig * np.sin(theta_limited)
+            dx_limited[0] = 0.0
+            dy_limited[0] = 0.0
+
+            x_limited = np.cumsum(dx_limited) + x_orig[0]
+            y_limited = np.cumsum(dy_limited) + y_orig[0]
+
+            vel_x_limited = np.divide(np.diff(x_limited, prepend=x_limited[0]), dt_safe, out=np.zeros(n_rows, dtype=float), where=np.isfinite(dt_safe))
+            vel_y_limited = np.divide(np.diff(y_limited, prepend=y_limited[0]), dt_safe, out=np.zeros(n_rows, dtype=float), where=np.isfinite(dt_safe))
+            speed_xy_limited = np.hypot(vel_x_limited, vel_y_limited)
+            approx_head_dir_degrees_limited = (np.rad2deg(np.arctan2(vel_y_limited, vel_x_limited)) + 360.0) % 360.0
+
+            df['x_smooth'] = x_limited
+            df['y_smooth'] = y_limited
+            df['velocity_x_smooth'] = vel_x_limited
+            df['velocity_y_smooth'] = vel_y_limited
+            df['speed_xy'] = speed_xy_limited
+            df['approx_head_dir_degrees'] = approx_head_dir_degrees_limited
+            df['step_mag_original'] = step_mag_orig
+            df['step_mag_limited'] = np.hypot(np.diff(x_limited, prepend=x_limited[0]), np.diff(y_limited, prepend=y_limited[0]))
+            df['step_mag_preserved'] = np.abs(df['step_mag_limited'] - df['step_mag_original']) <= eps
+
+        dTheta_dt_applied = np.divide(applied_dtheta_deg, dt_arr, out=np.zeros(n_rows, dtype=float), where=np.abs(dt_arr) > eps)
+        turn_balance_residual_deg = requested_with_queue_deg - applied_dtheta_deg - queued_after_deg
+        df['requested_dtheta_with_queue'] = requested_with_queue
+        df['dtheta_applied'] = applied_dtheta
+        df['dTheta_dt_applied'] = dTheta_dt_applied
+        df['turn_queue'] = queued_after
+        df['respects_turn_limit'] = np.abs(df['dTheta_dt_applied']) <= np.abs(df[dtheta_dt_max_col]) + eps
+        df['turn_balance_residual_deg'] = turn_balance_residual_deg
+        df['queue_conservation_ok'] = np.abs(turn_balance_residual_deg) <= eps
+        df['turn_rate_margin_deg_per_s'] = np.abs(df[dtheta_dt_max_col]) - np.abs(df['dTheta_dt_applied'])
+
+        return df
+
+
+
+    @classmethod
+    def plot_momentum_pyqtgraph_line_plot(cls, df: pd.DataFrame, track_root_graphics_layout_widget, active_subplot_name: str = 'xy_plot_item', momentum_respecting_df: Optional[pd.DataFrame]=None, skip_bounds_plot: bool = True):
+        """
+        from qtpy import QtCore
+        from pyphoplacecellanalysis.GUI.PyQtPlot.Widgets.SpikeRasterWidgets.Spike2DRaster import SynchronizedPlotMode
+
+        track_name: str = 'CustomMomentumCurvePlot'
+        # track_ts_widget, track_fig, track_ax_list, dDisplayItem = spike_raster_plt_2d.add_new_matplotlib_render_plot_widget(name=track_name)
+        a_time_sync_pyqtgraph_widget, track_root_graphics_layout_widget, track_plot_item, dDisplayItem = active_2d_plot.add_new_embedded_pyqtgraph_render_plot_widget(name=track_name, dockSize=(500, 100), sync_mode=SynchronizedPlotMode.TO_WINDOW)
+        track_plot_item
+        
+        curves_dict = MomentumHelpers.plot_momentum_pyqtgraph_line_plot(df=df, track_root_graphics_layout_widget=track_root_graphics_layout_widget)
+        
+        
+        curves_dict = MomentumHelpers.plot_momentum_pyqtgraph_line_plot(df=df, track_root_graphics_layout_widget=track_root_graphics_layout_widget, momentum_respecting_df=momentum_respecting_df, skip_bounds_plot=True)
+
+
+        """
+        def _subfn_perform_plot(df, active_plot_item, curve_kwargs=None, legend_suffix: str=''):
+            ## CAPTURES: skip_bounds_plot: bool = False
+            
+            ## BEGIN MAIN PLOTTING
+            curves_dict = {}
+            if curve_kwargs is None:
+                curve_kwargs = {'x': dict(pen=pg.mkPen(pg.mkColor(255, 0, 0, 200), width=0.2)), 'y': dict(pen=pg.mkPen(pg.mkColor(0, 255, 0, 200), width=0.2))}
+                
+            # curve_kwargs = dict(pen='r', symbol='t', symbolPen='r', symbolBrush='g')
+            curves_dict['x_smooth'] = active_plot_item.plot(x=df['t'].to_numpy(), y=df['x_smooth'].to_numpy(), name='x_smooth', **curve_kwargs['x'])
+            curves_dict['y_smooth'] = active_plot_item.plot(x=df['t'].to_numpy(), y=df['y_smooth'].to_numpy(), name='y_smooth', **curve_kwargs['y'])
+            legend.addItem(curves_dict['x_smooth'], f'x_smooth{legend_suffix}')
+            legend.addItem(curves_dict['y_smooth'], f'y_smooth{legend_suffix}')
+
+
+            # Add lower/upper bounds curves ______________________________________________________________________________________________________________________________________________________________________________________________________________________________________________________ #
+
+            if not skip_bounds_plot:
+                # bounds_curve_kwargs = {'x': dict(pen=pg.mkPen(pg.mkColor(255, 0, 0, 100), width=0.5)), 'y': dict(pen=pg.mkPen(pg.mkColor(0, 255, 0, 100), width=0.5))} # dict(pen='r', symbol='t', symbolPen='r', symbolBrush='g')
+                # bounds_curve_kwargs = {'x': dict(pen=pg.mkPen(None)), 'y': dict(pen=pg.mkPen(None))} # dict(pen='r', symbol='t', symbolPen='r', symbolBrush='g')
+                bounds_curve_kwargs = {'x': dict(pen=pg.mkPen((144, 0, 0, 100), width=1, style=QtCore.Qt.DashLine)), 'y': dict(pen=pg.mkPen((0, 144, 0, 100), width=1, style=QtCore.Qt.DashLine))} # dict(pen='r', symbol='t', symbolPen='r', symbolBrush='g')
+                # bounds_curve_brush_kwargs = {'x': dict(pen=pg.mkPen(pg.mkColor(255, 0, 0, 100), width=1), brush=pg.mkBrush(255, 0, 0, 200)), 'y': dict(pen=pg.mkPen(pg.mkColor(0, 255, 0, 100), width=1), brush=pg.mkBrush(0, 255, 0, 200))} # dict(pen='r', symbol='t', symbolPen='r', symbolBrush='g')
+                # bounds_curve_brush_kwargs = {'x': dict(pen=pg.mkPen(None), brush=pg.mkBrush(255, 0, 0, 200)), 'y': dict(pen=pg.mkPen(None), brush=pg.mkBrush(0, 255, 0, 200))}
+                bounds_curve_brush_kwargs = {'x': dict(pen=None, brush=pg.mkBrush(255, 0, 0, 200)), 'y': dict(pen=None, brush=pg.mkBrush(0, 255, 0, 200))}
+                ## Make a dashed yellow line 2px wide
+
+                bounds_curve_names = [('x_next_upper', 'x_next_lower'), ('y_next_upper', 'y_next_lower')]
+                for (upper_bound_name, lower_bound_name) in bounds_curve_names:
+                    fill_between_item_name: str = lower_bound_name.removesuffix('_lower') ## "x_next", "y_next"
+                    x_or_y_name: str = fill_between_item_name.removesuffix('_next') ## "x_next", "y_next"
+                    curves_dict[lower_bound_name] = active_plot_item.plot(x=df['t'].to_numpy(), y=df[lower_bound_name].to_numpy(), name=lower_bound_name, **bounds_curve_kwargs[x_or_y_name])
+                    curves_dict[upper_bound_name] = active_plot_item.plot(x=df['t'].to_numpy(), y=df[upper_bound_name].to_numpy(), name=upper_bound_name, **bounds_curve_kwargs[x_or_y_name])
+                    legend.addItem(curves_dict[lower_bound_name], lower_bound_name)
+                    legend.addItem(curves_dict[upper_bound_name], upper_bound_name)
+                    
+                    # fill_between_item_name: str = lower_bound_name.removesuffix('_lower') ## "x_next", "y_next"
+                    fill_between_item_name = f"{fill_between_item_name}_bounds"
+                    curves_dict[fill_between_item_name] = pg.FillBetweenItem(curves_dict[lower_bound_name], curves_dict[upper_bound_name], **bounds_curve_brush_kwargs[x_or_y_name]) # , name=fill_between_item_name
+                    # legend.addItem(curves_dict[fill_between_item_name], fill_between_item_name)
+
+                ## END for (upper_bound_name, lower_bound_name) in bound...
+                
+                # df['x_next_upper']
+                # df['x_next_lower']
+
+                # df['y_next_upper']
+                # df['y_next_lower']
+            ## END if not skip_bounds_plot
+            return curves_dict
+    
+
+        # ==================================================================================================================================================================================================================================================================================== #
+        # BEGIN FUNCTION BODY                                                                                                                                                                                                                                                                  #
+        # ==================================================================================================================================================================================================================================================================================== #
+        
+        ## add a new dock
+
+        ## INPUTS: track_root_graphics_layout_widget, track_plot_item
+
+        ## Create subplots
+        xy_plot_item = track_root_graphics_layout_widget.addPlot(row=0, col=0)
+        legend = pg.LegendItem((80,60), offset=(70,20))
+        legend.setParentItem(xy_plot_item.graphicsItem())
+        # xy_plot_item
+
+        # momentum_plot_item = track_root_graphics_layout_widget.addPlot(row=1, col=0)
+        # momentum_plot_item
+
+        # subplot_axes = {'xy_plot_item': xy_plot_item, 'momentum_plot_item': momentum_plot_item}
+        # active_plot_item = subplot_axes[active_subplot_name]
+        
+        curves_dict = {}
+        curves_dict.update(**_subfn_perform_plot(df=df, active_plot_item=xy_plot_item))
+
+        if momentum_respecting_df is not None:
+            # momentum_plot_item = track_root_graphics_layout_widget.addPlot(row=1, col=0)
+            momentum_plot_item = xy_plot_item ## plot on same plot
+            curve_kwargs = {'x': dict(pen=pg.mkPen(pg.mkColor(88, 10, 10, 100), width=0.5)), 'y': dict(pen=pg.mkPen(pg.mkColor(10, 88, 10, 100), width=0.5))} ## slightly darker
+            curves_dict.update(**_subfn_perform_plot(df=momentum_respecting_df, active_plot_item=momentum_plot_item, curve_kwargs=curve_kwargs, legend_suffix='constrain')) # subplot_axes['momentum_plot_item']
+
+        return curves_dict
+
+
+
+# Pre 2026-04-27 HippocampalSWRDynamics Repo Conversions _____________________________________________________________________________________________________________________________________________________________________________________________________________________________ #
+
+from types import SimpleNamespace
+import numpy as np
+from neuropy.core.epoch import ensure_dataframe
+# from replay_structure.config import RatDay_Preprocessing_Parameters
+# from replay_structure.ratday_preprocessing import RatDay_Preprocessing
+# # from scripts.local.preprocess_spikemat_data import run_spikemat_preprocessing
+# from replay_structure.read_write import save_ratday_data
+# from replay_structure.metadata import (
+#     DATA_PATH,
+#     string_to_session_indicator,
+#     Session_List,
+#     Session_Name,
+# )
+
+class RepoConvert_HippocampalSWRDynamics:
+    """ converts Neuropy piepline data into compatible sessions 
+
+
+    from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import RepoConvert_HippocampalSWRDynamics
+
+    """
+
+    @classmethod
+    def _first_present_column(cls, df, candidate_names, label: str) -> str:
+        valid_candidate_names = [name for name in candidate_names if name is not None]
+        for name in valid_candidate_names:
+            if name in df.columns:
+                return name
+        raise KeyError(f"Could not find a {label} column. Tried: {valid_candidate_names}. Available columns: {list(df.columns)}")
+
+    @classmethod
+    def build_matlab_like_from_neuropy_pipeline(cls, kdiba_pipeline: NeuropyPipeline):
+        sess = kdiba_pipeline.sess
+        if (sess.pbe is None) or (len(sess.pbe) == 0):
+            raise ValueError("`kdiba_pipeline.sess.pbe` is missing or empty. Load or compute PBEs before building RatDay_Preprocessing.")
+
+        spikes_df = sess.spikes_df.copy()
+        pos_df = sess.position.to_dataframe().copy()
+        pbe_df = ensure_dataframe(sess.pbe).copy()
+
+        pos_time_col = cls._first_present_column(pos_df, [getattr(pos_df.position, 'time_variable_name', None), 't', 'time', 't_rel_seconds'], 'position time')
+        pos_x_col = cls._first_present_column(pos_df, ['x'], 'position x')
+        pos_y_col = cls._first_present_column(pos_df, ['y'], 'position y')
+        spike_time_col = cls._first_present_column(spikes_df, ['t_rel_seconds', 't', 'time'], 'spike time')
+        spike_id_col = cls._first_present_column(spikes_df, ['aclu', 'neuron_id'], 'spike unit id')
+        pbe_start_col = cls._first_present_column(pbe_df, ['start', 't_start'], 'PBE start')
+        pbe_stop_col = cls._first_present_column(pbe_df, ['stop', 't_stop', 'end'], 'PBE stop')
+
+        spike_times_s = spikes_df[spike_time_col].to_numpy(dtype=float)
+        spike_aclus = spikes_df[spike_id_col].to_numpy()
+        unique_aclus = np.unique(spike_aclus)
+        dense_zero_based_ids = np.searchsorted(unique_aclus, spike_aclus)
+        spike_data = np.column_stack([spike_times_s, dense_zero_based_ids + 1])
+
+        pos_times_s = pos_df[pos_time_col].to_numpy(dtype=float)
+        pos_x = pos_df[pos_x_col].to_numpy(dtype=float)
+        pos_y = pos_df[pos_y_col].to_numpy(dtype=float)
+        position_data = np.column_stack([pos_times_s, pos_x, pos_y, np.zeros(len(pos_df), dtype=float)])
+
+        ripple_times = np.column_stack([
+            pbe_df[pbe_start_col].to_numpy(dtype=float),
+            pbe_df[pbe_stop_col].to_numpy(dtype=float),
+        ])
+        significant_ripples = np.arange(1, len(ripple_times) + 1, dtype=int)
+
+        matlab_like_data = SimpleNamespace(
+            SignificantRipples=significant_ripples,
+            RippleTimes=ripple_times,
+            InhibitoryNeurons=np.array([], dtype=int),
+            ExcitatoryNeurons=np.arange(1, len(unique_aclus) + 1, dtype=int),
+            WellLocations=np.empty((0, 2), dtype=float),
+            WellSequence=np.array([], dtype=int),
+            SpikeData=spike_data,
+            PositionData=position_data,
+        )
+        adapter_metadata = {
+            'n_pbes': len(ripple_times),
+            'n_position_samples': len(pos_df),
+            'n_spikes': len(spikes_df),
+            'n_dense_cells': len(unique_aclus),
+            'aclu_to_dense_zero_based_id': {int(aclu): int(i) for i, aclu in enumerate(unique_aclus)},
+            'position_time_col': pos_time_col,
+            'spike_time_col': spike_time_col,
+            'spike_id_col': spike_id_col,
+        }
+        return matlab_like_data, adapter_metadata
+
+
+
+
+
+@function_attributes(short_name=None, tags=['lap', 'binned_pos', '2026-03-13_lap_up_down_deflection_score'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-03-05 02:09', related_items=[])
 def compute_lap_binned_occupancies(a_sess, a_decoder):
     """ Returns the occupancies during each lap
+    
+    # Also adds the `2026-03-13_lap_up_down_deflection_score` ____________________________________________________________________________________________________________________________________________________________________________________________________________________________ #
+    reeturns a numbeer for each lap indicating the degree of positive or negative deflection from the reward equator (midline passing through both reward wells)
+    1. conveert lap position binned_y to equator_binned_y by subtracting the equator bin number.
+    2. for each x-value, find the most-extreme (positive or negative) binned_y that the animal visits during that and get a mask
+    3. take the sum of these y-values to approximate the area under the curve.
+    
+    Adds columns:  ['lap_aoc_score', 'lap_ptp_y_span', 'lap_aoc_norm_score']
+    
     
     Usage:
     
@@ -153,6 +5732,8 @@ def compute_lap_binned_occupancies(a_sess, a_decoder):
         occupancy_counts_df_dict, lap_occupancy_n_samples_dict, lap_occupancy_seconds_dict, a_lap_occupancy_matricies_dict = compute_lap_binned_occupancies(a_sess=a_sess, a_decoder=a_decoder)
         lap_occupancy_seconds_dict
 
+        
+    
     """
     a_lap_occupancy_matricies_dict: Dict[str, Any] = {}
     
@@ -177,19 +5758,46 @@ def compute_lap_binned_occupancies(a_sess, a_decoder):
     lap_occupancy_n_samples_dict: Dict[types.epoch_index, NDArray] = {}
     lap_occupancy_seconds_dict: Dict[types.epoch_index, NDArray] = {}
 
+    lap_aoc_score_dict: Dict[types.epoch_index, float] = {}
+    lap_ptp_y_span_dict: Dict[types.epoch_index, float] = {}
+
+
     laps_unique_ids = a_lap_only_pos_df.lap.unique()
     n_laps: int = len(laps_unique_ids)
     lap_id_to_matrix_IDX_map = dict(zip(laps_unique_ids, np.arange(n_laps)))
     a_lap_occupancy_matricies_dict['laps_unique_ids'] = laps_unique_ids
     a_lap_occupancy_matricies_dict['lap_id_to_matrix_IDX_map'] = lap_id_to_matrix_IDX_map
 
-
+    ## add the equator relative binned_y positions
+    binned_y_ids = np.arange(len(a_decoder.ybin_centers)) + 1
+    equator_binned_y_id: int = np.median(binned_y_ids)
+    max_aoc_score: float = binned_y_ids[-1] * len(a_decoder.xbin_centers) ## visiting every possible x-bin at a maximum value, used to normalize
+    
+    binned_y_equator_ids = binned_y_ids - equator_binned_y_id
+    a_lap_only_pos_df['binned_y_equator_rel'] = a_lap_only_pos_df['binned_y'].astype(int) - equator_binned_y_id ## subtract off the equator
+    a_lap_only_pos_df['binned_y_abs_distance_from_equator'] = np.abs(a_lap_only_pos_df['binned_y_equator_rel'].to_numpy())
+    
     curr_position_df_split = a_lap_only_pos_df.pho.partition_df_dict(partitionColumn='lap')
     # occupancy_counts_df_dict = {k:v.groupby(['binned_x', 'binned_y']).agg(t_count=('t', 'count')).reset_index() for k, v in curr_position_df_split.items()}
 
+
     # for a_spikes_df in split_spikes_dfs:
     for a_lap, a_lap_pos_df in curr_position_df_split.items():
-    # for a_lap, an_occupancy_counts_df in occupancy_counts_df_dict.items():
+        # np.unique(a_lap_pos_df['binned_y_equator_rel'])
+        # _temp_lap_pos_df = deepcopy(a_lap_pos_df).set_index('binned_x')
+        # _temp_lap_pos_df = a_lap_pos_df.groupby(['binned_x']).agg(binned_y_equator_idxmax=('binned_y_abs_distance_from_equator', 'idxmax'), binned_y_equator_rel_max=('binned_y_abs_distance_from_equator', 'max')).reset_index()
+
+        ## approximate area-under thee curve AoC by summing up the most extreme y-values
+        _temp_lap_pos_df = (
+            a_lap_pos_df
+            .sort_values(['binned_x', 'binned_y_abs_distance_from_equator'], ascending=[True, False])
+            .drop_duplicates('binned_x')
+            .loc[:, ['binned_x', 'binned_y_equator_rel']]
+        )
+        a_lap_aoc_score: float = np.nansum(_temp_lap_pos_df['binned_y_equator_rel'].to_numpy()) 
+        a_lap_ptp_y_span: float = np.ptp(a_lap_pos_df['binned_y_equator_rel']) ## how many y-bins the rat spans during this lap
+        lap_aoc_score_dict[a_lap] = a_lap_aoc_score
+        lap_ptp_y_span_dict[a_lap] = a_lap_ptp_y_span
 
         an_occupancy_counts_df = a_lap_pos_df.groupby(['binned_x', 'binned_y']).agg(t_count=('t', 'count')).reset_index()
         occupancy_counts_df_dict[a_lap] = an_occupancy_counts_df
@@ -202,8 +5810,10 @@ def compute_lap_binned_occupancies(a_sess, a_decoder):
         lap_occupancy_n_samples_dict[a_lap] = a_position_binned_activity_matr
         lap_occupancy_seconds_dict[a_lap] = a_position_binned_activity_matr.astype(float) * mean_sampling_rate_sec
         
-    ## OUTPUTS: occupancy_counts_df_dict, lap_occupancy_n_samples_dict, lap_occupancy_seconds_dict
-    
+    ## OUTPUTS: occupancy_counts_df_dict, lap_occupancy_n_samples_dict, lap_occupancy_seconds_dict, lap_aoc_score_dict, lap_ptp_y_span_dict
+
+    a_lap_occupancy_matricies_dict['lap_aoc_score_dict'] = lap_aoc_score_dict    
+    a_lap_occupancy_matricies_dict['lap_ptp_y_span_dict'] = lap_ptp_y_span_dict
 
     # ==================================================================================================================================================================================================================================================================================== #
     # Compute Aggregated Results (Matricies)                                                                                                                                                                                                                                               #
@@ -258,7 +5868,10 @@ def compute_lap_binned_occupancies(a_sess, a_decoder):
     #TODO 2026-03-05 11:56: - [ ] Could improve further by adding a dilation radius to the animal's path, so we're effectively only looking at times that they traversed a new *area* of the track, not just a path that was slightly different than there previous one
     
     # Add to the laps_df (which is propagated back to the sess object) ___________________________________________________________________________________________________________________________________________________________________________________________________________________ #
-    lap_df_columns_to_add_dict = {'lap_novelty_score': lap_novelty_score, 'lap_novelty_ratio_score': a_lap_occupancy_matricies_dict['lap_novelty_ratio_score']}
+    lap_df_columns_to_add_dict = {'lap_novelty_score': lap_novelty_score, 'lap_novelty_ratio_score': a_lap_occupancy_matricies_dict['lap_novelty_ratio_score'],
+                                  'lap_aoc_score': np.array(list(lap_aoc_score_dict.values())), 'lap_ptp_y_span': np.array(list(lap_ptp_y_span_dict.values())),
+                                  'lap_aoc_norm_score': (np.array(list(lap_aoc_score_dict.values())) / max_aoc_score), # 'lap_ptp_y_span_norm': np.array(list(lap_ptp_y_span_dict.values())),
+                                  }
     for k, v in lap_df_columns_to_add_dict.items():
         a_laps_obj.update_columns(columns=pd.DataFrame({'lap_id': laps_df.lap_id, f"{k}": v}), join_on='lap_id', fill_value=np.nan, inplace=True)
     
@@ -275,42 +5888,126 @@ def compute_lap_binned_occupancies(a_sess, a_decoder):
 
     return occupancy_counts_df_dict, lap_occupancy_n_samples_dict, lap_occupancy_seconds_dict, a_lap_occupancy_matricies_dict
 
+
+from neuropy.utils.mixins.metadata_helpers import DataframeMetadataProtocol, MetadataAccessor
+from neuropy.core.position import PositionAccessor, Position
+
 @define(slots=False, eq=False)
 class BinnedOccupancyComparisons:
-    """ Compares decoded/measured occupancies between PBEs/Laps/etc on the Bapun 2D maze
+    """ Compares decoded vs. measured occupancies between PBEs/Laps/etc on the Bapun 2D maze
 
     from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import BinnedOccupancyComparisons
 
     occ_comp: BinnedOccupancyComparisons = BinnedOccupancyComparisons()
         
+    ## from masked_container:
     across_all_time_bin_p_x_given_n_dict, (_subfn_add_single_row, win, cmap, curr_row) = occ_comp.plot_decoded_and_measured_occupancies(curr_active_pipeline=curr_active_pipeline, masked_container=masked_container)
+
+    ## from separate:
+    across_all_time_bin_p_x_given_n_dict, (_subfn_add_single_row, win, cmap, curr_row) = occ_comp.plot_decoded_and_measured_occupancies(curr_active_pipeline=curr_active_pipeline,
+                                                                                            pf1D_Decoder_dict = masked_container.pf1D_Decoder_dict,
+                                                                                            epochs_decoded_result_cache_dict = masked_container.epochs_decoded_result_cache_dict,
+                                                                                        )
+                                                                                        
+                                                                                        
     
+    ## from separate:
+    across_all_time_bin_p_x_given_n_dict, (_subfn_add_single_row, win, cmap, curr_row) = occ_comp.plot_decoded_and_measured_occupancies(curr_active_pipeline=curr_active_pipeline,
+                                                                                            pf1D_Decoder_dict = masked_container.pf1D_Decoder_dict,
+                                                                                            epochs_decoded_result_cache_dict = masked_container.epochs_decoded_result_cache_dict,
+                                                                                        )
+                                                                                        
+                                                                                        
+                                                                                        
     
     """
     ## DO ONCE:
-    decoder_cache: dict[str, dict] = field(default={'laps': {}})
+    decoder_cache: dict[str, dict] = field(default={'laps': {}, 'pbe': {}})
     
     
     @function_attributes(short_name=None, tags=['GREAT'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-03-03 16:32', related_items=[])
-    def plot_decoded_and_measured_occupancies(self, curr_active_pipeline, masked_container): 
-        """ plots a comparison between decoded occupancy during various periods and observed """
-
-        decoder_cache = self.decoder_cache
+    def plot_decoded_and_measured_occupancies(self, curr_active_pipeline, 
+                                              pf1D_Decoder_dict=None, epochs_decoded_result_cache_dict=None, masked_container=None,
+                                              extant_pbe_decoding_time_bin_size: float = 0.025, decoder_names: List[str]=None,
+                                              show_optional_bottom_occupancy_rows: bool = False): 
+        """ plots a comparison between decoded occupancy during various periods and observed 
         
-        def _subfn_add_single_row(win, curr_row, cmap, column_data):
-            """Add one row of images + colorbars + labels. column_data is list of (image_array, title) per column. Returns next row index (curr_row + 2)."""
-            for col_idx, (image_data, title) in enumerate(column_data):
-                win.addLabel(text=title, row=curr_row, col=col_idx * 2, colspan=2)
+        pf1D_Decoder_dict = masked_container.pf1D_Decoder_dict
+        epochs_decoded_result_cache_dict = masked_container.epochs_decoded_result_cache_dict
+        """            
+        if masked_container is not None:
+            assert pf1D_Decoder_dict is None
+            assert epochs_decoded_result_cache_dict is None
+            ## set fromt he masked_container:
+            pf1D_Decoder_dict = masked_container.pf1D_Decoder_dict
+            epochs_decoded_result_cache_dict = masked_container.epochs_decoded_result_cache_dict
 
-                vb = win.addViewBox(row=(curr_row + 1), col=col_idx*2)
+        if decoder_names is None:
+            decoder_names = list(pf1D_Decoder_dict.keys()) # ['roam', 'sprinkle']
+            print(f'decoder_names: {decoder_names}')
+            
+        decoder_cache = self.decoder_cache
+
+        def _row_shared_limits(*arrays):
+            stacked = np.concatenate([np.asarray(a, dtype=float).ravel() for a in arrays], axis=0)
+            stacked = stacked[np.isfinite(stacked)]
+            if stacked.size == 0:
+                return 0.0, 1.0
+            vmin, vmax = float(np.min(stacked)), float(np.max(stacked))
+            if vmax <= vmin:
+                vmax = vmin + np.finfo(float).eps
+            return vmin, vmax
+
+        def _row_shared_limits_percentile_cap(*arrays, p_high: float = 99.0):
+            """Like _row_shared_limits but vmax = p_high percentile so rare hot bins do not crush mid-range contrast (values above cap saturate on the colorbar)."""
+            stacked = np.concatenate([np.asarray(a, dtype=float).ravel() for a in arrays], axis=0)
+            stacked = stacked[np.isfinite(stacked)]
+            if stacked.size == 0:
+                return 0.0, 1.0
+            vmin, vmax = float(np.min(stacked)), float(np.percentile(stacked, p_high))
+            if vmax <= vmin:
+                vmax = vmin + np.finfo(float).eps
+            return vmin, vmax
+
+        def _row_symmetric_limits(*arrays):
+            """Shared vmin/vmax symmetric about zero (for difference maps)."""
+            stacked = np.concatenate([np.asarray(a, dtype=float).ravel() for a in arrays], axis=0)
+            stacked = stacked[np.isfinite(stacked)]
+            if stacked.size == 0:
+                return -1.0, 1.0
+            lim = float(np.max(np.abs(stacked)))
+            if lim == 0.0:
+                lim = np.finfo(float).eps
+            return -lim, lim
+
+        def _column_banner_name(dk: str) -> str:
+            return 'Directed' if dk == 'roam' else 'Sprinkle' if dk == 'sprinkle' else str(dk)
+
+        def _safe_epoch_ids_from_label_or_order(filter_epochs_df: pd.DataFrame, label_column_name: str = 'label') -> pd.Series:
+            """Build int epoch IDs from numeric labels, falling back to row order for blank/non-numeric labels."""
+            if label_column_name in filter_epochs_df.columns:
+                label_ids = pd.to_numeric(filter_epochs_df[label_column_name], errors='coerce')
+            else:
+                label_ids = pd.Series(np.nan, index=filter_epochs_df.index)
+            fallback_ids = pd.Series(np.arange(len(filter_epochs_df), dtype=int), index=filter_epochs_df.index)
+            return label_ids.fillna(fallback_ids).astype(int)
+
+        def _subfn_add_single_row(win, curr_row, cmap, column_data, vmin, vmax, colorbar_label, row_side_label):
+            """Add one row of images + labels; one ColorBarItem on the rightmost column only (shared vmin/vmax for the row). column_data is list of (image_array, title) per column. row_side_label is drawn vertically in column 0. Returns next row index (curr_row + 2)."""
+            win.addLabel(text=row_side_label, row=curr_row, col=0, rowspan=2, angle=-90, size='12pt', bold=True)
+            for col_idx, (image_data, title) in enumerate(column_data):
+                col0 = 1 + col_idx * 2
+                win.addLabel(text=title, row=curr_row, col=col0, colspan=2)
+                vb = win.addViewBox(row=(curr_row + 1), col=col0)
                 img_item = pg.ImageItem(image_data, title=title)
                 img_item.setLookupTable(cmap.getLookupTable())
+                img_item.setLevels((vmin, vmax))
                 vb.addItem(img_item)
                 vb.setAspectLocked(True)
-                cbar = pg.ColorBarItem(colorMap=cmap, label=title, values=(np.nanmin(image_data), np.nanmax(image_data)))
-                cbar.setImageItem(img_item)
-                win.addItem(cbar, row=(curr_row + 1), col=col_idx*2 + 1)
-                
+                if col_idx == len(column_data) - 1:
+                    cbar = pg.ColorBarItem(colorMap=cmap, label=colorbar_label, values=(vmin, vmax), rounding=None)
+                    cbar.setImageItem(img_item)
+                    win.addItem(cbar, row=(curr_row + 1), col=col0 + 1)
             return curr_row + 2
 
 
@@ -318,36 +6015,70 @@ class BinnedOccupancyComparisons:
         # BEGIN FUNCTION BODY                                                                                                                                                                                                                                                                  #
         # ==================================================================================================================================================================================================================================================================================== #
         
-        time_bins_size: float = 0.025
+        # extant_pbe_decoding_time_bin_size: float = 0.025
 
-        win = pg.GraphicsLayoutWidget(title="Decoded PBE Occupancy (Roam vs Sprinkle)")
+        _session_uid: str = curr_active_pipeline.get_session_context().get_description_as_session_global_uid()
+
+        win = pg.GraphicsLayoutWidget(title=f"{_session_uid} — BinnedOccupancyComparisons — columns: Directed (roam) vs Sprinkle; shared color scale per row")
         
-
         across_all_time_bin_p_x_given_n_dict = {}
 
         cmap = pg.colormap.get('viridis')  # added
 
+        if extant_pbe_decoding_time_bin_size not in decoder_cache['pbe']:
+            decoder_cache['pbe'][extant_pbe_decoding_time_bin_size] = {} ## INIT
+
+        win.addLabel(text=_session_uid, row=0, col=0, colspan=1 + 2 * len(decoder_names), size='12pt', bold=True)
+        win.addLabel(text='', row=1, col=0)
+        for col_idx, nm in enumerate(decoder_names):
+            win.addLabel(text=_column_banner_name(nm), row=1, col=1 + col_idx * 2, colspan=2, size='24pt', bold=True)
+        curr_row: int = 2
+        _subtitle_mean_posterior = 'mean posterior mass per spatial bin (÷ n_timebins)'
+
         # Plot decoded PBES __________________________________________________________________________________________________ #
-        curr_row: int = 0
-        for a_decoder_name in ['roam', 'sprinkle']:
+        for a_decoder_name in decoder_names:
             pbes_df: pd.DataFrame = ensure_dataframe(curr_active_pipeline.filtered_sessions[a_decoder_name].pbe)
-            a_decoder = masked_container.pf1D_Decoder_dict[a_decoder_name]
-            decoded_PBEs_result: DecodedFilterEpochsResult = masked_container.epochs_decoded_result_cache_dict[time_bins_size][a_decoder_name]
+            a_decoder = pf1D_Decoder_dict[a_decoder_name]
+            decoded_PBEs_result: DecodedFilterEpochsResult = epochs_decoded_result_cache_dict.get(extant_pbe_decoding_time_bin_size, {}).get(a_decoder_name, None)
+
+            if decoded_PBEs_result is None:
+                # Needs recompute using the decoder __________________________________________________________________________________________________________________________________________________________________________________________________________________________________________________ #
+                if a_decoder_name not in decoder_cache['pbe'][extant_pbe_decoding_time_bin_size]:
+                    print(f'\tperforming recompute for PBEs for epoch {a_decoder_name}...')
+                    decoder_cache['pbe'][extant_pbe_decoding_time_bin_size][a_decoder_name] = a_decoder.decode_specific_epochs(spikes_df=a_decoder.spikes_df, filter_epochs=pbes_df, decoding_time_bin_size=extant_pbe_decoding_time_bin_size)
+                    
+                decoded_PBEs_result: DecodedFilterEpochsResult = decoder_cache['pbe'][extant_pbe_decoding_time_bin_size][a_decoder_name]
+                decoded_PBEs_result.filter_epochs._df['pbe_id'] = _safe_epoch_ids_from_label_or_order(decoded_PBEs_result.filter_epochs._df) ## Prefer labels when numeric; directional-decoder PBEs can have blank labels.
+                # decoded_PBEs_result.filter_epochs._df['original_epoch_idx'] = decoded_PBEs_result.filter_epochs._df['pbe_id'].astype(int) ## it already is an inbetween_lap_id because it's built from the laps
+                
+            # END ________________________________________________________________________________________________________________________________________________________________________________________________________________________________________________________________________________ #
+            
+            ## OUTPUTS: decoded_PBEs_result
+            assert decoded_PBEs_result is not None, f"decoded_PBEs_result is None even after computation was supposedly done!"
+
             n_timebins, flat_time_bin_containers, timebins_p_x_given_n = decoded_PBEs_result.flatten()
             cumm_flattened_p_x_given_n = np.nansum(timebins_p_x_given_n, axis=-1)
             cumm_flattened_p_x_given_n = cumm_flattened_p_x_given_n / float(n_timebins)
             across_all_time_bin_p_x_given_n_dict[a_decoder_name] = cumm_flattened_p_x_given_n
-        column_data = [(across_all_time_bin_p_x_given_n_dict['roam'], "decoded PBE occupancy roam"), (across_all_time_bin_p_x_given_n_dict['sprinkle'], "decoded PBE occupancy sprinkle")]
-        curr_row = _subfn_add_single_row(win, curr_row, cmap, column_data)
+            
+        # column_data = [(across_all_time_bin_p_x_given_n_dict['roam'], "decoded PBE occupancy roam"), (across_all_time_bin_p_x_given_n_dict['sprinkle'], "decoded PBE occupancy sprinkle")]
+        _pbe_row_arrays = [across_all_time_bin_p_x_given_n_dict[nm] for nm in decoder_names]
+        vmin, vmax = _row_shared_limits(*_pbe_row_arrays)
+        column_data = [(across_all_time_bin_p_x_given_n_dict[nm], _subtitle_mean_posterior) for nm in decoder_names]
+        curr_row = _subfn_add_single_row(win, curr_row, cmap, column_data, vmin, vmax, "posterior density", "Decoded PBE") # posterior density (row scale shared)
+        decoded_pbe_p_x_given_n_dict = dict(across_all_time_bin_p_x_given_n_dict)
 
         ## OUTPUTS: across_all_time_bin_p_x_given_n_dict
 
 
         # Plot measured occupancy as a separate row: _________________________________________________________________________ #
-        occupancy_roam = masked_container.pf1D_Decoder_dict['roam'].pf.occupancy
-        occupancy_sprinkle = masked_container.pf1D_Decoder_dict['sprinkle'].pf.occupancy
-        column_data = [(occupancy_roam, "measured occupancy roam"), (occupancy_sprinkle, "measured occupancy sprinkle")]
-        curr_row = _subfn_add_single_row(win, curr_row, cmap, column_data)
+        # occupancy_roam = pf1D_Decoder_dict['roam'].pf.occupancy
+        # occupancy_sprinkle = pf1D_Decoder_dict['sprinkle'].pf.occupancy
+        # column_data = [(occupancy_roam, "measured occupancy roam"), (occupancy_sprinkle, "measured occupancy sprinkle")]
+        _raw_occ_arrays = [pf1D_Decoder_dict[nm].pf.occupancy for nm in decoder_names]
+        vmin, vmax = _row_shared_limits_percentile_cap(*_raw_occ_arrays, p_high=99.0)
+        column_data = [(pf1D_Decoder_dict[nm].pf.occupancy, 'raw (time in bin or samples; not normalized like decoder)') for nm in decoder_names]
+        curr_row = _subfn_add_single_row(win, curr_row, cmap, column_data, vmin, vmax, "Occupancy (sec)", "Measured Decoder") # raw — row scale; vmax = 99th %ile (hot bins saturate)
 
 
         # Plot decoded LAPs __________________________________________________________________________________________________ #
@@ -357,15 +6088,15 @@ class BinnedOccupancyComparisons:
         if decoding_time_bin_size not in decoder_cache['laps']:
             decoder_cache['laps'][decoding_time_bin_size] = {} ## INIT
 
-        for a_decoder_name in ['roam', 'sprinkle']:
+        for a_decoder_name in decoder_names:
             laps_df: pd.DataFrame = ensure_dataframe(curr_active_pipeline.filtered_sessions[a_decoder_name].laps.to_dataframe())
-            a_decoder = masked_container.pf1D_Decoder_dict[a_decoder_name]
+            a_decoder = pf1D_Decoder_dict[a_decoder_name]
 
             if a_decoder_name not in decoder_cache['laps'][decoding_time_bin_size]:
                 decoder_cache['laps'][decoding_time_bin_size][a_decoder_name] = a_decoder.decode_specific_epochs(spikes_df=a_decoder.spikes_df, filter_epochs=laps_df, decoding_time_bin_size=decoding_time_bin_size)
                 
             a_decoded_laps_epochs_result: DecodedFilterEpochsResult = decoder_cache['laps'][decoding_time_bin_size][a_decoder_name]
-            a_decoded_laps_epochs_result.filter_epochs._df['lap_id'] = a_decoded_laps_epochs_result.filter_epochs._df['label'].astype(int) ## it already is an inbetween_lap_id because it's built from the laps
+            a_decoded_laps_epochs_result.filter_epochs._df['lap_id'] = _safe_epoch_ids_from_label_or_order(a_decoded_laps_epochs_result.filter_epochs._df) ## Prefer labels when numeric; fall back to row order for blank/non-numeric labels.
             a_decoded_laps_epochs_result.filter_epochs._df['original_epoch_idx'] = a_decoded_laps_epochs_result.filter_epochs._df['lap_id'].astype(int) ## it already is an inbetween_lap_id because it's built from the laps
             n_timebins, flat_time_bin_containers, timebins_p_x_given_n = a_decoded_laps_epochs_result.flatten()
             cumm_flattened_p_x_given_n = np.nansum(timebins_p_x_given_n, axis=-1)
@@ -373,25 +6104,97 @@ class BinnedOccupancyComparisons:
             across_all_time_bin_p_x_given_n_dict[a_decoder_name] = cumm_flattened_p_x_given_n
 
 
-        column_data = [(across_all_time_bin_p_x_given_n_dict['roam'], "decoded Runs occupancy roam"), (across_all_time_bin_p_x_given_n_dict['sprinkle'], "decoded Runs occupancy sprinkle")]
-        curr_row = _subfn_add_single_row(win, curr_row, cmap, column_data)
-
-
-        # Plot measured lap-only occupancy as a separate row: _________________________________________________________________________ #
-        occupancy_roam = masked_container.pf1D_Decoder_dict['roam'].pf.probability_normalized_occupancy
-        occupancy_sprinkle = masked_container.pf1D_Decoder_dict['sprinkle'].pf.probability_normalized_occupancy
-        column_data = [(occupancy_roam, "measured occupancy roam"), (occupancy_sprinkle, "measured occupancy sprinkle")]
-        curr_row = _subfn_add_single_row(win, curr_row, cmap, column_data)
-
-
-        # a_decoder.pf.occupancy
         # column_data = [(across_all_time_bin_p_x_given_n_dict['roam'], "decoded Runs occupancy roam"), (across_all_time_bin_p_x_given_n_dict['sprinkle'], "decoded Runs occupancy sprinkle")]
-        # _subfn_add_single_row(win, curr_row, cmap, column_data)
-        
+        _laps_row_arrays = [across_all_time_bin_p_x_given_n_dict[nm] for nm in decoder_names]
+        vmin, vmax = _row_shared_limits(*_laps_row_arrays)
+        column_data = [(across_all_time_bin_p_x_given_n_dict[nm], _subtitle_mean_posterior) for nm in decoder_names]
+        curr_row = _subfn_add_single_row(win, curr_row, cmap, column_data, vmin, vmax, "P_norm", "Decoded laps")
+
+        # Plot decoded PBE − decoded laps difference _________________________________________________________________________ #
+        decoded_pbe_minus_laps_dict = {nm: decoded_pbe_p_x_given_n_dict[nm] - across_all_time_bin_p_x_given_n_dict[nm] for nm in decoder_names}
+        _pbe_minus_laps_row_arrays = [decoded_pbe_minus_laps_dict[nm] for nm in decoder_names]
+        vmin, vmax = _row_symmetric_limits(*_pbe_minus_laps_row_arrays)
+        column_data = [(decoded_pbe_minus_laps_dict[nm], 'decoded PBE − decoded laps') for nm in decoder_names]
+        curr_row = _subfn_add_single_row(win, curr_row, pg.colormap.get('bwr', 'matplotlib'), column_data, vmin, vmax, "Δ posterior", "PBE − laps")
+
+        # Bottom optional rows: measured P_norm + full-session all-pos occupancy (n and s) + PBE−session P_norm diff. Hidden by default; set show_optional_bottom_occupancy_rows=True to append.
+        if show_optional_bottom_occupancy_rows:
+            # Plot measured lap-only occupancy as a separate row: _________________________________________________________________________ #
+            # occupancy_roam = pf1D_Decoder_dict['roam'].pf.probability_normalized_occupancy
+            # occupancy_sprinkle = pf1D_Decoder_dict['sprinkle'].pf.probability_normalized_occupancy
+            # column_data = [(occupancy_roam, "measured occupancy roam"), (occupancy_sprinkle, "measured occupancy sprinkle")]
+            _pnorm_arrays = [pf1D_Decoder_dict[nm].pf.probability_normalized_occupancy for nm in decoder_names]
+            vmin, vmax = _row_shared_limits_percentile_cap(*_pnorm_arrays, p_high=99.0)
+            column_data = [(pf1D_Decoder_dict[nm].pf.probability_normalized_occupancy, 'probability-normalized occupancy (comparable to a distribution)') for nm in decoder_names]
+            curr_row = _subfn_add_single_row(win, curr_row, cmap, column_data, vmin, vmax, "P_norm", "Measured Decoder") #  row scale; vmax = 99th %ile (hot bins saturate)
+
+            # Plot measured all-positions occupancy (full session position on each decoder's bin grid) _________________________________________________________________________________________________________________________________________________________________________________________________ #
+            all_pos_occ_n_samples_dict: Dict[str, Any] = {}
+            all_pos_occ_sec_dict: Dict[str, Any] = {}
+            for nm in decoder_names:
+                curr_sess = curr_active_pipeline.filtered_sessions[nm]
+                a_decoder = pf1D_Decoder_dict[nm]
+                position_sampling_rate_Hz: float = curr_sess.position_sampling_rate
+                mean_sampling_rate_sec: float = 1.0 / position_sampling_rate_Hz
+                pos_obj: Position = curr_sess.position
+                updated_metadata = {'sampling_rate': position_sampling_rate_Hz, 'mean_sampling_rate_sec': mean_sampling_rate_sec}
+                pos_obj.metadata.update(**updated_metadata)
+                pos_obj.update_df_metadata(**updated_metadata)
+                pos_df: pd.DataFrame = pos_obj.to_dataframe()
+                occ_samples, occ_sec = pos_df.position.compute_binned_position_occupancy(xbin_edges=a_decoder.xbin, ybin_edges=a_decoder.ybin, position_sampling_rate_Hz=position_sampling_rate_Hz)
+                all_pos_occ_n_samples_dict[nm] = occ_samples
+                all_pos_occ_sec_dict[nm] = occ_sec
+            _all_pos_n_samples_arrays = [all_pos_occ_n_samples_dict[nm] for nm in decoder_names]
+            vmin, vmax = _row_shared_limits_percentile_cap(*_all_pos_n_samples_arrays, p_high=99.0)
+            column_data = [(all_pos_occ_n_samples_dict[nm], 'all recorded positions (sample counts per bin)') for nm in decoder_names]
+            curr_row = _subfn_add_single_row(win, curr_row, cmap, column_data, vmin, vmax, 'Samples', 'All-pos occupancy (n)')
+            _all_pos_sec_arrays = [all_pos_occ_sec_dict[nm] for nm in decoder_names]
+            vmin, vmax = _row_shared_limits_percentile_cap(*_all_pos_sec_arrays, p_high=99.0)
+            column_data = [(all_pos_occ_sec_dict[nm], 'all recorded positions (seconds per bin)') for nm in decoder_names]
+            curr_row = _subfn_add_single_row(win, curr_row, cmap, column_data, vmin, vmax, 'Occupancy (sec)', 'All-pos occupancy (s)')
+
+            # Plot decoded PBE − across-session probability-normalized occupancy _____________________________________________ #
+            all_pos_pnorm_dict = {nm: all_pos_occ_sec_dict[nm] / np.nansum(all_pos_occ_sec_dict[nm]) for nm in decoder_names}
+            decoded_pbe_minus_session_pnorm_dict = {nm: decoded_pbe_p_x_given_n_dict[nm] - all_pos_pnorm_dict[nm] for nm in decoder_names}
+            _pbe_minus_session_pnorm_row_arrays = [decoded_pbe_minus_session_pnorm_dict[nm] for nm in decoder_names]
+            vmin, vmax = _row_symmetric_limits(*_pbe_minus_session_pnorm_row_arrays)
+            column_data = [(decoded_pbe_minus_session_pnorm_dict[nm], 'decoded PBE − across-session P_norm') for nm in decoder_names]
+            curr_row = _subfn_add_single_row(win, curr_row, pg.colormap.get('bwr', 'matplotlib'), column_data, vmin, vmax, "Δ posterior", "PBE − session P_norm")
+
+        # Equal height for each heatmap row: rows 0–1 = suptitle + column banners (fixed); from row 2: even rows = subtitle labels (fixed), odd rows = ViewBoxes (share space evenly).
+        _grid_layout = win.ci.layout
+        for _r in range(_grid_layout.rowCount()):
+            if _r <= 1 or (_r % 2 == 0):
+                _grid_layout.setRowStretchFactor(_r, 0)
+            else:
+                _grid_layout.setRowStretchFactor(_r, 1)
+        _grid_layout.activate()
+
         win.show()
-        return across_all_time_bin_p_x_given_n_dict, (_subfn_add_single_row, win, cmap, curr_row)
+        return across_all_time_bin_p_x_given_n_dict, (_subfn_add_single_row, win, cmap, curr_row, _session_uid)
 
 
+    
+    def export_figure(self, win, out_path: Path):
+        """ 
+
+        out_path = curr_active_pipeline.get_output_path().joinpath(f"binned_occupancy_comparisons.svg")
+        out_path = occ_comp.export_figure(win=win, out_path=out_path)
+
+        """
+        # from pyqtgraph.exporters import SVGExporter
+
+        # # Ensure layout is updated after show()
+        # win.scene().update()
+        # SVGExporter(win.scene()).export("binned_occupancy_comparisons.svg")
+
+        from pyqtgraph.exporters import SVGExporter
+
+        # out_path = curr_active_pipeline.get_output_path().joinpath(f"binned_occupancy_comparisons.svg") # (final_context=IdentifyingContext(f'binned_occupancy_comparisons'), make_foolder_if_needed=True)
+        # After plot_decoded_and_measured_occupancies(...)
+        SVGExporter(win.ci).export(out_path)
+        print(f'exported to out_path: {out_path}')
+        return out_path
 
 
 # ==================================================================================================================================================================================================================================================================================== #
@@ -402,8 +6205,9 @@ import numpy as np
 import pandas as pd
 from sklearn.neighbors import NearestNeighbors
 
+@metadata_attributes(short_name=None, tags=['novelty', '2D', 'bapun', 'self-avoidance'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-03-03 10:09', related_items=[])
 class PositionNovelty:
-    """
+    """ Occupancy and Position Novelty 
 
     Prompt: "scientific literature scores for indicating the novelty of a given 2D path through an environment"
     
@@ -1103,7 +6907,7 @@ def _plot_shapely_lap_detect_maze(ax=None):
 
 #     for a_decoder_name in included_epoch_names:
 #         a_decoder = masked_container.pf1D_Decoder_dict[a_decoder_name]
-#         a_decoded_result = masked_container.epochs_decoded_result_cache_dict[a_t_bin_size][a_decoder_name] # DecodedFilterEpochsResult
+#         a_decoded_result = epochs_decoded_result_cache_dict[a_t_bin_size][a_decoder_name] # DecodedFilterEpochsResult
 #         a_decoded_filter_epochs_df: pd.DataFrame = a_decoded_result.filter_epochs
 #         decoder_epoch_flat_mask_future_past_result_dict[a_decoder_name] = masked_container.debug_computed_dict[a_decoder_name]['prominence_future_past_analysis']['_out_epoch_flat_mask_future_past_result']
 #         ## updates: decoder_flat_matching_results_list_ds_dict
@@ -1608,15 +7412,22 @@ from collections import deque
 from pyphoplacecellanalysis.Analysis.Decoder.reconstruction import DecodedFilterEpochsResult
 
 
-@metadata_attributes(short_name=None, tags=['BEST', 'posterior', 'position-like', 'diffusivity', 'spread'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-01-08 08:52', related_items=[])
+@metadata_attributes(short_name=None, tags=['BEST', 'posterior', 'position-like', 'diffusivity', 'spread', '2D', '1D'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-01-08 08:52', related_items=[])
 class PositionLikePosteriorScoring:
     """
-    A utility class for calculating Position-Like Information (PLI) scores -- how "position-like" a given decoded 2D posterior probability is.
-    
+    Position-Like Information (PLI) scores -- how "position-like" a decoded posterior is,
     using explicit bin edges for physical distance calculations.
 
+    Primary APIs (``calculate_pli_score``, ``compute_and_plot_posterior_stack``,
+    ``filter_to_position_like_epochs_only``) **auto-dispatch** to the 1D implementations when the
+    posterior looks 1D (``y_edges``/``ybin`` omitted, or BATCH ``(n_pos, n_t)`` layout). Explicit
+    ``*_1d`` methods remain available for advanced/direct use.
 
-    Usage:
+    Geometry and cutoffs still differ by path — do not mix numeric thresholds:
+      - 2D: ``(n_x, n_y)`` per time bin; locality σ uses arena **diagonal**; cutoffs ``0.42`` / ``0.7``.
+      - 1D: ``(n_pos,)`` or ``(n_pos, n_t)``; locality σ uses **track length**; cutoffs ``*_1d``.
+
+    ## 2D PLI (default)
 
         from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import PositionLikePosteriorScoring
 
@@ -1643,7 +7454,7 @@ class PositionLikePosteriorScoring:
             print(f"Shape of first epoch: {p_x_given_n_list[0].shape}")
 
 
-        ## INPUTS: p_x_given_n_list
+        ## INPUTS: p_x_given_n_list / flat_p_x_given_n_list with shape (n_x, n_y, n_t)
 
 
 
@@ -1660,37 +7471,83 @@ class PositionLikePosteriorScoring:
         scoring_results = PositionLikePosteriorScoring.compute_and_plot_posterior_stack(
             flat_p_x_given_n_list,
             x_edges=xbin,
-            y_edges=ybin, 
-            should_plot_results=False, 
+            y_edges=ybin,
+            should_plot_results=False,
         )
-
-
-        scoring_results
-
-
-
 
         page_idx: int = 200
         max_n_frames_to_plot = 60
-
         _ = PositionLikePosteriorScoring.compute_and_plot_posterior_stack(
-            flat_p_x_given_n_list[:, :, (max_n_frames_to_plot*page_idx):],
-            x_edges=xbin,
-            y_edges=ybin, 
-            should_plot_results=True,
-            max_n_frames_to_plot = max_n_frames_to_plot,
+                flat_p_x_given_n_list[:, :, (max_n_frames_to_plot*page_idx):],
+                x_edges=xbin,
+                y_edges=ybin, 
+                should_plot_results=True,
+                max_n_frames_to_plot = max_n_frames_to_plot,
+            )
+
+    ## 1D PLI (linear track / BATCH decoded_posteriors.h5)
+
+    BATCH ``(decoded_posteriors).h5`` files store **1D** ``p_x_given_n`` as ``(n_pos, n_t)`` per epoch
+    (from ``marginal_x``). They do **not** store ``xbin`` edges — only ``n_xbins``. Supply matching
+    ``x_edges`` from the directional decoder (``a_decoder.xbin``) with ``len(x_edges) == n_pos + 1``.
+
+    Do **not** reuse 2D cutoffs (``0.42`` / ``0.7``) on 1D scores.
+
+    1D cutoffs (``position_like_score_cutoff_1d=0.55``, ``high_quality_score_cutoff_1d=0.78``) were
+    calibrated on 5 kdiba BATCH ``*-(decoded_posteriors)*.h5`` files under ``K:/scratch/collected_outputs``
+    (gor01/two 2006-6-07 & 2006-6-09; gor01/one 2006-6-12; gor01/two 2006-6-12; pin01/one 11-03),
+    scoring each time bin as the **max** PLI-1D over ``long_LR/long_RL/short_LR/short_RL`` with
+    track-length σ=20% and approximate long-track edges ``linspace(59.08, 228.69, 60)``.
+    On that sample, lap median≈0.62 / lap 90th≈0.80; ripple bins tend to score *higher* (sharper)
+    than laps, so cutoffs target sharpness/locality rather than epoch-type separation.
+    For single-decoder scoring (e.g. only ``long_LR``), pass rates are lower — either take the
+    max across decoders or lower the cutoff for that use case.
+
+        from pathlib import Path
+        import numpy as np
+        from pyphoplacecellanalysis.Pho2D.data_exporting import PosteriorExporting
+        from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import PositionLikePosteriorScoring
+
+        load_path = Path(r"K:/scratch/collected_outputs/2026-10-28_GL-kdiba_gor01_two_2006-6-07_16-40-19__withNormalComputedReplays-qclu_[1, 2, 4, 6, 7, 8, 9]-frateThresh_2.0-(decoded_posteriors)_tbin-0.05.h5")
+        out_dict, _meta = PosteriorExporting.load_decoded_posteriors_from_HDF5(load_path=load_path, debug_print=False)
+
+        decoder_name = "long_LR"
+        epochs_name = "ripple"  # or "laps"
+        epoch_idx = 0
+        p_x_given_n = out_dict[decoder_name][epochs_name]["p_x_given_n"][epoch_idx]  # (n_pos, n_t)
+
+        # Must match decode binning (not stored in H5) — e.g. directional decoder `.xbin`:
+        x_edges = a_decoder.xbin  # len(x_edges) == n_pos + 1
+        # kdiba long-track approximate edges used in 1D cutoff calibration:
+        # x_edges = np.linspace(59.08, 228.69, p_x_given_n.shape[0] + 1)
+
+        # Primary API auto-dispatches to 1D when y_edges is omitted:
+        scoring_df = PositionLikePosteriorScoring.compute_and_plot_posterior_stack(
+            p_x_given_n, x_edges=x_edges, should_plot_results=False,
+        )
+        # Equivalent explicit 1D call:
+        # scoring_df = PositionLikePosteriorScoring.compute_and_plot_posterior_stack_1d(p_x_given_n, x_edges=x_edges, should_plot_results=False)
+        # scoring_df columns: t_bin_idx, score, sharpness, locality, rms_cm, is_position_like_1d, is_position_like
+
+        # Score all epochs for one decoder/epoch-type in the loaded H5 dict:
+        all_epochs_df, per_epoch_dfs = PositionLikePosteriorScoring.score_h5_loaded_decoder_epochs_1d(
+            out_dict, decoder_name=decoder_name, epochs_name=epochs_name, x_edges=x_edges,
         )
 
-
-
     """
+    # 2D PLI cutoffs (arena-diagonal locality) — do not use on 1D scores
     high_quality_score_cutoff: float = 0.7
     position_like_score_cutoff: float = 0.42
 
+    # 1D PLI cutoffs (track-length locality). Calibrated separately from 2D; see class docstring (2026-11-04 kdiba BATCH).
+    high_quality_score_cutoff_1d: float = 0.78
+    position_like_score_cutoff_1d: float = 0.55
+    sigma_tolerated_track_length_percent_1d: float = 0.20
 
 
 
-    @function_attributes(short_name=None, tags=['ALL'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-01-09 15:26', related_items=[])
+
+    @function_attributes(short_name=None, tags=['ALL'], input_requires=[], output_provides=[], uses=['cls.filter_to_position_like_epochs_only', 'DecodingLocalityMeasures.compute_locality_measures_for_posterior', 'DecodingLocalityMeasures.perform_build_locality_measures_df'], used_by=[], creation_date='2026-01-09 15:26', related_items=[])
     @classmethod
     def _main_run_all(cls, container): 
         """
@@ -1740,7 +7597,7 @@ class PositionLikePosteriorScoring:
         a_decoder: BayesianPlacemapPositionDecoder = list(container.pf1D_Decoder_dict.values())[0]
 
         # 2025-01-08 - Mask based on position-like bins only _________________________________________________________________________________________________________________________________________________________________________________________________________________________________ #
-        a_masked_result, scoring_results = PositionLikePosteriorScoring.filter_to_position_like_epochs_only(decoded_local_epochs_result=decoded_local_epochs_result, xbin=a_decoder.xbin, ybin=a_decoder.ybin, position_like_score_cutoff=0.42, num_min_position_like_t_bins=3)
+        a_masked_result, scoring_results = cls.filter_to_position_like_epochs_only(decoded_local_epochs_result=decoded_local_epochs_result, xbin=a_decoder.xbin, ybin=a_decoder.ybin, position_like_score_cutoff=0.42, num_min_position_like_t_bins=3)
 
         # active_epochs_result = decoded_local_epochs_result
         active_epochs_result = a_masked_result
@@ -1798,19 +7655,49 @@ class PositionLikePosteriorScoring:
         a_decoder: BayesianPlacemapPositionDecoder = list(container.pf1D_Decoder_dict.values())[0]
 
         # 2025-01-08 - Mask based on position-like bins only _________________________________________________________________________________________________________________________________________________________________________________________________________________________________ #
-        a_masked_result, scoring_results = PositionLikePosteriorScoring.filter_to_position_like_epochs_only(decoded_local_epochs_result=decoded_local_epochs_result, xbin=a_decoder.xbin, ybin=a_decoder.ybin, position_like_score_cutoff=0.42, num_min_position_like_t_bins=3)
+        a_masked_result, scoring_results = cls.filter_to_position_like_epochs_only(decoded_local_epochs_result=decoded_local_epochs_result, xbin=a_decoder.xbin, ybin=a_decoder.ybin, position_like_score_cutoff=0.42, num_min_position_like_t_bins=3)
         return a_masked_result
 
 
-
-
+    @classmethod
+    def _should_use_1d_pli(cls, arr, x_edges, y_edges=None) -> bool:
+        """Return True when ``arr`` should be scored with the 1D PLI path (vs 2D spatial)."""
+        arr = np.asarray(arr)
+        if y_edges is None:
+            return True
+        y_edges = np.asarray(y_edges)
+        if len(y_edges) <= 2:
+            return True
+        if arr.ndim == 1:
+            return True
+        x_edges = np.asarray(x_edges)
+        n_x_expected = len(x_edges) - 1
+        n_y_expected = len(y_edges) - 1
+        if arr.ndim == 2:
+            if arr.shape == (n_x_expected, n_y_expected):
+                return False  # single 2D spatial frame
+            if (arr.shape[0] == n_x_expected) and (arr.shape[1] != n_y_expected):
+                return True  # BATCH (n_pos, n_t)
+            if (arr.shape[1] == 1) and (arr.shape[0] == n_x_expected):
+                return True
+            return False
+        if arr.ndim == 3:
+            return int(arr.shape[1]) == 1  # degenerate y
+        return False
 
 
     @classmethod
-    def calculate_pli_score(cls, posterior, x_edges, y_edges, w_sharpness=0.4, w_locality=0.6, noise_threshold_percent=0.02, sigma_tolerated_env_diagonal_percent: float = 0.20):
+    def calculate_pli_score(cls, posterior, x_edges, y_edges=None, w_sharpness=0.4, w_locality=0.6, noise_threshold_percent=0.02, sigma_tolerated_env_diagonal_percent: float = 0.20):
         """
         Calculates PLI score and returns individual components.
+
+        Auto-dispatches to ``calculate_pli_1d_score`` when the posterior is 1D (``y_edges`` omitted,
+        or BATCH ``(n_pos,)`` / ``(n_pos, 1)`` layout). Explicit ``*_1d`` methods remain available.
+        ``sigma_tolerated_env_diagonal_percent`` applies only to the 2D path.
         """
+        if cls._should_use_1d_pli(posterior, x_edges=x_edges, y_edges=y_edges):
+            return cls.calculate_pli_1d_score(posterior, x_edges=x_edges, w_sharpness=w_sharpness, w_locality=w_locality, noise_threshold_percent=noise_threshold_percent)
+
         # 1. Preprocessing & Noise Filtering
         P = np.array(posterior, dtype=float)
         
@@ -1873,15 +7760,415 @@ class PositionLikePosteriorScoring:
         else: return "Ambiguous", "red"
 
 
+    # ==================================================================================================================================================================================================================================================================================== #
+    # 1D PLI — linear-track / BATCH H5 posteriors (separate from 2D APIs above/below)                                                                                                                                                                                                      #
+    # ==================================================================================================================================================================================================================================================================================== #
+
+    @function_attributes(short_name=None, tags=['1D', 'position-like', 'score', 'posterior'], input_requires=[], output_provides=[], uses=[], used_by=['cls.compute_and_plot_posterior_stack_1d'], creation_date='2026-11-04 00:00', related_items=['cls.calculate_pli_score'])
+    @classmethod
+    def calculate_pli_1d_score(cls, posterior_1d, x_edges, w_sharpness=0.4, w_locality=0.6, noise_threshold_percent=0.02, sigma_tolerated_track_length_percent: Optional[float] = None):
+        """
+        Calculates **1D** PLI score for a single time-bin posterior ``(n_pos,)`` or ``(n_pos, 1)``.
+
+        Sharpness uses ``log(n_pos)``. Locality RMS is along the track only; σ is
+        ``sigma_tolerated_track_length_percent * track_length`` (default class attr ``0.20``).
+
+        Prefer calling ``calculate_pli_score`` (auto-dispatches here). Do not pass 2D ``(n_x, n_y)`` grids.
+        """
+        if sigma_tolerated_track_length_percent is None:
+            sigma_tolerated_track_length_percent = cls.sigma_tolerated_track_length_percent_1d
+
+        P = np.asarray(posterior_1d, dtype=float)
+        if P.ndim == 2:
+            if P.shape[1] == 1:
+                P = P[:, 0]
+            elif P.shape[0] == 1:
+                P = P[0, :]
+            else:
+                raise ValueError(f'calculate_pli_1d_score expects a 1D posterior (n_pos,) or (n_pos, 1); got shape {P.shape}. For 2D (n_x, n_y) grids use calculate_pli_score.')
+        elif P.ndim != 1:
+            raise ValueError(f'calculate_pli_1d_score expects a 1D posterior; got ndim={P.ndim}, shape={P.shape}. For 2D use calculate_pli_score.')
+
+        peak_val = np.max(P)
+        if peak_val > 0:
+            P = P.copy()
+            P[P < (peak_val * noise_threshold_percent)] = 0.0
+
+        total_p = np.sum(P)
+        if total_p == 0 or np.isnan(total_p):
+            return 0.0, {'sharpness': 0.0, 'locality': 0.0, 'rms_cm': 0.0}
+
+        P = P / total_p
+        n_pos = int(P.shape[0])
+        x_edges = cls._coerce_x_edges_1d(x_edges, n_pos)
+
+        bin_w_cm = float(np.abs(np.mean(np.diff(x_edges))))
+        track_length_cm = float(np.max(x_edges) - np.min(x_edges))
+
+        map_idx = int(np.argmax(P))
+
+        P_safe = P[P > 0]
+        entropy = -np.sum(P_safe * np.log(P_safe))
+        max_entropy = np.log(n_pos) if n_pos > 1 else 0.0
+        s_sharpness = 1.0 if max_entropy == 0 else 1.0 - (entropy / max_entropy)
+        s_sharpness = float(np.clip(s_sharpness, 0, 1))
+
+        indices = np.arange(n_pos, dtype=float)
+        dx = (indices - map_idx) * bin_w_cm
+        rms_dist = float(np.sqrt(np.sum(P * (dx ** 2))))
+
+        sigma_tolerated = track_length_cm * float(sigma_tolerated_track_length_percent)
+        if sigma_tolerated <= 0:
+            s_locality = 0.0
+        else:
+            s_locality = float(np.exp(-(rms_dist / sigma_tolerated)))
+
+        score = (w_sharpness * s_sharpness) + (w_locality * s_locality)
+        return float(score), {'sharpness': s_sharpness, 'locality': s_locality, 'rms_cm': rms_dist}
+
+
+    @function_attributes(short_name=None, tags=['1D', 'position-like', 'score', 'posterior', 'vectorized'], input_requires=[], output_provides=[], uses=['cls._normalize_posterior_1d_stack', 'cls._coerce_x_edges_1d'], used_by=['SpatialSubsequenceExtraction.extract_spatial_subsequences'], creation_date='2026-12-08 00:00', related_items=['cls.calculate_pli_1d_score'])
+    @classmethod
+    def calculate_pli_1d_scores_stack(cls, posterior_stack, x_edges, w_sharpness=0.4, w_locality=0.6, noise_threshold_percent=0.02, sigma_tolerated_track_length_percent: Optional[float] = None) -> Dict[str, NDArray]:
+        """Vectorized **1D** PLI for a ``(n_pos, n_t)`` stack. Same math as ``calculate_pli_1d_score`` on each column.
+
+        Returns arrays of length ``n_t``: ``score``, ``sharpness``, ``locality``, ``rms_cm``, ``map_cm``, ``map_idx``.
+        ``map_cm`` is NaN when the column has no probability mass.
+        """
+        if sigma_tolerated_track_length_percent is None:
+            sigma_tolerated_track_length_percent = cls.sigma_tolerated_track_length_percent_1d
+
+        P = cls._normalize_posterior_1d_stack(posterior_stack).astype(float, copy=True)
+        n_pos, n_t = int(P.shape[0]), int(P.shape[1])
+        x_edges_arr = cls._coerce_x_edges_1d(x_edges, n_pos)
+        score = np.zeros((n_t,), dtype=float)
+        sharpness = np.zeros((n_t,), dtype=float)
+        locality = np.zeros((n_t,), dtype=float)
+        rms_cm = np.zeros((n_t,), dtype=float)
+        map_cm = np.full((n_t,), np.nan, dtype=float)
+        map_idx = np.zeros((n_t,), dtype=int)
+        if (n_pos == 0) or (n_t == 0):
+            return {'score': score, 'sharpness': sharpness, 'locality': locality, 'rms_cm': rms_cm, 'map_cm': map_cm, 'map_idx': map_idx}
+
+        with np.errstate(all='ignore'):
+            peak = np.nanmax(P, axis=0)
+        peak = np.where(np.isfinite(peak), peak, 0.0)
+        positive_peak = peak > 0.0
+        if np.any(positive_peak):
+            thresh = peak * float(noise_threshold_percent)
+            below = P < thresh[np.newaxis, :]
+            P[below & positive_peak[np.newaxis, :]] = 0.0
+
+        total = np.nansum(P, axis=0)
+        bad = (~np.isfinite(total)) | (total == 0.0)
+        total_safe = np.where(bad, 1.0, total)
+        P = P / total_safe[np.newaxis, :]
+        if np.any(bad):
+            P[:, bad] = 0.0
+
+        with np.errstate(divide='ignore', invalid='ignore'):
+            log_P = np.where(P > 0.0, np.log(P), 0.0)
+        entropy = -np.sum(np.where(P > 0.0, P * log_P, 0.0), axis=0)
+        max_entropy = float(np.log(n_pos)) if n_pos > 1 else 0.0
+        if max_entropy == 0.0:
+            sharpness = np.ones((n_t,), dtype=float)
+        else:
+            sharpness = np.clip(1.0 - (entropy / max_entropy), 0.0, 1.0)
+        sharpness = np.where(bad, 0.0, sharpness)
+
+        map_idx = np.argmax(P, axis=0).astype(int)
+        bin_w_cm = float(np.abs(np.mean(np.diff(x_edges_arr))))
+        track_length_cm = float(np.max(x_edges_arr) - np.min(x_edges_arr))
+        indices = np.arange(n_pos, dtype=float)[:, np.newaxis]
+        dx = (indices - map_idx[np.newaxis, :].astype(float)) * bin_w_cm
+        rms_cm = np.sqrt(np.sum(P * (dx ** 2), axis=0))
+        rms_cm = np.where(bad, 0.0, rms_cm)
+        sigma_tolerated = track_length_cm * float(sigma_tolerated_track_length_percent)
+        if sigma_tolerated <= 0.0:
+            locality = np.zeros((n_t,), dtype=float)
+        else:
+            locality = np.exp(-(rms_cm / sigma_tolerated))
+        locality = np.where(bad, 0.0, locality)
+        score = (float(w_sharpness) * sharpness) + (float(w_locality) * locality)
+        score = np.where(bad, 0.0, score)
+        x_centers = 0.5 * (x_edges_arr[:-1] + x_edges_arr[1:])
+        map_cm = x_centers[map_idx]
+        map_cm = np.where(bad, np.nan, map_cm)
+        return {'score': score.astype(float), 'sharpness': sharpness.astype(float), 'locality': locality.astype(float), 'rms_cm': rms_cm.astype(float), 'map_cm': map_cm.astype(float), 'map_idx': map_idx}
+
+
+    @classmethod
+    def get_pli_1d_quality_label(cls, score):
+        """Quality label using **1D** cutoffs (not 2D ``position_like_score_cutoff`` / ``high_quality_score_cutoff``)."""
+        if score >= cls.high_quality_score_cutoff_1d:
+            return "Position-Like HQ", "limegreen"
+        elif score >= cls.position_like_score_cutoff_1d:
+            return "Position-Like", "green"
+        else:
+            return "Ambiguous", "red"
+
+
+    @classmethod
+    def _normalize_posterior_1d_stack(cls, posterior_stack) -> NDArray:
+        """Normalize to ``(n_pos, n_t)``. Rejects 2D spatial stacks (use 2D APIs instead)."""
+        posterior_stack = np.asarray(posterior_stack, dtype=float)
+        if posterior_stack.ndim == 1:
+            return posterior_stack[:, np.newaxis]
+        if posterior_stack.ndim == 2:
+            # Ambiguous: (n_pos, n_t) is intended. A true 2D spatial grid (n_x, n_y) with n_y>1
+            # must not be scored here — callers with single-frame 2D should use calculate_pli_score.
+            # Convention: treat 2D arrays as (n_pos, n_t) for the 1D path (BATCH H5 layout).
+            return posterior_stack
+        if posterior_stack.ndim == 3:
+            raise ValueError(f'_normalize_posterior_1d_stack got 3D shape {posterior_stack.shape}; this looks like a 2D spatial stack (n_x, n_y, n_t). Use compute_and_plot_posterior_stack / calculate_pli_score instead.')
+        raise ValueError(f'_normalize_posterior_1d_stack expected 1D or 2D array (n_pos,) / (n_pos, n_t); got shape {posterior_stack.shape}')
+
+
+    @classmethod
+    def _coerce_x_edges_1d(cls, x_edges, n_pos: int) -> NDArray:
+        """Return float bin edges with length ``n_pos + 1`` (BATCH H5 does not store edges)."""
+        _x_edges_hint = (
+            'x_edges must be position bin edges in cm with len == n_pos+1 '
+            '(e.g. directional decoder `.xbin`). Do not use `np.array(...)` from docstring examples — '
+            'that creates an array containing Ellipsis, not bin edges.'
+        )
+        if x_edges is Ellipsis:
+            raise TypeError(_x_edges_hint)
+        try:
+            x_edges_arr = np.asarray(x_edges, dtype=float).ravel()
+        except (TypeError, ValueError) as exc:
+            raise TypeError(f'{_x_edges_hint} Got {type(x_edges).__name__!r}.') from exc
+        if len(x_edges_arr) != (n_pos + 1):
+            raise ValueError(f'len(x_edges) must be n_pos+1={n_pos + 1}, got {len(x_edges_arr)}')
+        return x_edges_arr
+
+
+    @function_attributes(short_name=None, tags=['1D', 'position-like', 'score', 'posterior', 'plot'], input_requires=[], output_provides=[], uses=['cls.calculate_pli_1d_score', 'cls.get_pli_1d_quality_label', 'cls._normalize_posterior_1d_stack'], used_by=['cls.score_h5_loaded_decoder_epochs_1d'], creation_date='2026-11-04 00:00', related_items=['cls.compute_and_plot_posterior_stack'])
+    @classmethod
+    def compute_and_plot_posterior_stack_1d(cls, posterior_stack, x_edges, noise_threshold_percent=0.02, should_plot_results=False, max_n_frames_to_plot: int = 20, cols: int = 5, debug_print: bool = False, position_like_score_cutoff_1d: Optional[float] = None, **pli_score_kwargs) -> pd.DataFrame:
+        """
+        Score a 1D posterior stack ``(n_pos, n_t)`` (BATCH H5 layout).
+
+        Returns a DataFrame with columns ``t_bin_idx``, ``score``, ``sharpness``, ``locality``, ``rms_cm``, ``is_position_like_1d``.
+        Uses ``position_like_score_cutoff_1d`` (not the 2D cutoff).
+        """
+        if position_like_score_cutoff_1d is None:
+            position_like_score_cutoff_1d = cls.position_like_score_cutoff_1d
+
+        posterior_stack = cls._normalize_posterior_1d_stack(posterior_stack)
+        n_pos, n_frames = posterior_stack.shape
+        x_edges = cls._coerce_x_edges_1d(x_edges, n_pos)
+
+        if should_plot_results:
+            frames_to_process = min(n_frames, max_n_frames_to_plot)
+            if n_frames > max_n_frames_to_plot:
+                print(f"Processing first {max_n_frames_to_plot} of {n_frames} frames.")
+        else:
+            frames_to_process = n_frames
+
+        if debug_print:
+            print(f"{'Frame':<6} | {'Score':<6} | {'Label':<15} | {'RMS (cm)':<8} | {'Sharpness':<9} | {'Locality':<9}")
+            print("-" * 80)
+
+        scoring_results = []
+        for t in range(frames_to_process):
+            current_posterior = posterior_stack[:, t]
+            score, comps = cls.calculate_pli_1d_score(current_posterior, x_edges=x_edges, noise_threshold_percent=noise_threshold_percent, **pli_score_kwargs)
+            a_record = {'t': t, 'score': score}
+            a_record.update(**comps)
+            if should_plot_results:
+                label, color = cls.get_pli_1d_quality_label(score)
+                a_record.update(**{'label': label, 'color': color, 'data': current_posterior})
+            scoring_results.append(a_record)
+            if debug_print:
+                label, _color = cls.get_pli_1d_quality_label(score)
+                print(f"T={t:<4} | {score:.4f} | {label:<15} | {comps['rms_cm']:<8.1f} | {comps['sharpness']:.4f}    | {comps['locality']:.4f}")
+        ## END for t in range(frames_to_process)...
+
+        if should_plot_results:
+            rows = math.ceil(frames_to_process / cols)
+            fig, axes = plt.subplots(rows, cols, figsize=(cols * 3.5, rows * 2.8))
+            axes = np.atleast_1d(axes).flatten()
+            x_centers = 0.5 * (x_edges[:-1] + x_edges[1:])
+            for i in range(len(axes)):
+                if i < frames_to_process:
+                    res = scoring_results[i]
+                    ax = axes[i]
+                    ax.plot(x_centers, res['data'], color=res['color'], linewidth=1.5)
+                    ax.fill_between(x_centers, res['data'], alpha=0.25, color=res['color'])
+                    title_str = (f"T[{res['t']}]: {res['label']}\n" f"Score: {res['score']:.2f} (S: {res['sharpness']:.2f} | L: {res['locality']:.2f})")
+                    ax.set_title(title_str, color=res['color'], fontweight='bold', fontsize=9)
+                    ax.set_xticks([])
+                    ax.set_yticks([])
+                else:
+                    axes[i].axis('off')
+            ## END for i in range(len(axes))...
+            plt.tight_layout()
+            plt.show()
+
+        scoring_results = pd.DataFrame.from_records(scoring_results).rename(columns={'t': 't_bin_idx'})
+        scoring_results['is_position_like_1d'] = (scoring_results['score'] >= float(position_like_score_cutoff_1d))
+        scoring_results['is_position_like'] = scoring_results['is_position_like_1d']  # alias for callers of the 2D stack API after auto-dispatch
+        return scoring_results
+
+
+    @function_attributes(short_name=None, tags=['1D', 'position-like', 'score', 'posterior', 'HDF5', 'batch'], input_requires=[], output_provides=[], uses=['cls.compute_and_plot_posterior_stack_1d'], used_by=['cls.calibrate_1d_pli_cutoffs_from_h5_files'], creation_date='2026-11-04 00:00', related_items=['PosteriorExporting.load_decoded_posteriors_from_HDF5'])
+    @classmethod
+    def score_h5_loaded_decoder_epochs_1d(cls, h5_out_dict, decoder_name: str, epochs_name: str, x_edges, position_like_score_cutoff_1d: Optional[float] = None, should_plot_results: bool = False, h5_path=None, session_key_parts: Optional[List] = None, custom_replay_parts: Optional[List] = None, **pli_score_kwargs) -> Tuple[pd.DataFrame, List[pd.DataFrame]]:
+        """
+        Score all epochs for one decoder / epoch-type from ``PosteriorExporting.load_decoded_posteriors_from_HDF5`` output.
+
+        ``h5_out_dict[decoder_name][epochs_name]['p_x_given_n']`` is a list of ``(n_pos, n_t)`` arrays.
+
+        Optional ``h5_path`` / ``session_key_parts`` / ``custom_replay_parts`` (from the loader tuple) add session
+        identity columns and H5 ``t_bin_centers`` / ``time_bin_edges`` when shapes match each epoch.
+
+        Returns:
+            (concatenated_df with ``epoch_idx``, list of per-epoch DataFrames)
+        """
+        if decoder_name not in h5_out_dict:
+            raise KeyError(f'decoder_name={decoder_name!r} not in h5_out_dict keys={list(h5_out_dict.keys())}')
+        if epochs_name not in h5_out_dict[decoder_name]:
+            raise KeyError(f'epochs_name={epochs_name!r} not in h5_out_dict[{decoder_name!r}] keys={list(h5_out_dict[decoder_name].keys())}')
+        epoch_bucket = h5_out_dict[decoder_name][epochs_name]
+        p_x_list = epoch_bucket['p_x_given_n']
+        attach_session_identity = h5_path is not None and session_key_parts is not None
+        per_epoch_dfs: List[pd.DataFrame] = []
+        for epoch_idx, p_x in enumerate(p_x_list):
+            epoch_df = cls.compute_and_plot_posterior_stack_1d(p_x, x_edges=x_edges, should_plot_results=should_plot_results, position_like_score_cutoff_1d=position_like_score_cutoff_1d, **pli_score_kwargs)
+            epoch_df = epoch_df.copy()
+            epoch_df['epoch_idx'] = epoch_idx
+            epoch_df['decoder_name'] = decoder_name
+            epoch_df['epochs_name'] = epochs_name
+            n_rows = len(epoch_df)
+            if 't_bin_centers' in epoch_bucket and epoch_idx < len(epoch_bucket['t_bin_centers']):
+                t_centers = np.asarray(epoch_bucket['t_bin_centers'][epoch_idx], dtype=float).ravel()
+                if t_centers.size == n_rows:
+                    epoch_df['t_bin_center_s'] = t_centers
+            if 'time_bin_edges' in epoch_bucket and epoch_idx < len(epoch_bucket['time_bin_edges']):
+                t_edges = np.asarray(epoch_bucket['time_bin_edges'][epoch_idx], dtype=float)
+                if t_edges.ndim == 2 and t_edges.shape[0] == 2 and t_edges.shape[1] == n_rows:
+                    epoch_df['time_bin_start_s'] = t_edges[0, :]
+                    epoch_df['time_bin_stop_s'] = t_edges[1, :]
+                elif t_edges.ndim == 1 and t_edges.size == (n_rows + 1):
+                    epoch_df['time_bin_start_s'] = t_edges[:-1]
+                    epoch_df['time_bin_stop_s'] = t_edges[1:]
+            if attach_session_identity:
+                epoch_df['h5_path'] = str(h5_path)
+                epoch_df['session_key'] = '/' + '/'.join(session_key_parts)
+                epoch_df['session_key_str'] = '-'.join(session_key_parts)
+                if custom_replay_parts:
+                    epoch_df['custom_replay_key'] = '/'.join(custom_replay_parts)
+            per_epoch_dfs.append(epoch_df)
+        ## END for epoch_idx, p_x in enumerate(p_x_list)...
+
+        if len(per_epoch_dfs) == 0:
+            return pd.DataFrame(), per_epoch_dfs
+        return pd.concat(per_epoch_dfs, ignore_index=True), per_epoch_dfs
+
+
+    @function_attributes(short_name=None, tags=['1D', 'position-like', 'calibration', 'HDF5', 'batch'], input_requires=[], output_provides=[], uses=['cls.score_h5_loaded_decoder_epochs_1d'], used_by=[], creation_date='2026-11-04 00:00', related_items=[])
+    @classmethod
+    def calibrate_1d_pli_cutoffs_from_h5_files(cls, h5_paths, x_edges, decoder_name: str = 'long_LR', laps_epochs_name: str = 'laps', ripple_epochs_name: str = 'ripple', max_files: Optional[int] = None, debug_print: bool = True, **pli_score_kwargs) -> Tuple[Dict[str, Any], pd.DataFrame, pd.DataFrame]:
+        """
+        Empirically suggest 1D cutoffs from BATCH ``decoded_posteriors`` H5 files.
+
+        Loads each file via ``PosteriorExporting.load_decoded_posteriors_from_HDF5``, scores all time bins for
+        ``laps`` and ``ripple`` (single ``decoder_name`` unless you pre-max across decoders externally), then proposes:
+          - ``high_quality_score_cutoff_1d`` ≈ 90th percentile of lap scores
+          - ``position_like_score_cutoff_1d`` ≈ lap median when ripples are sharper than laps (common on 1D PLI);
+            otherwise ``max(lap_q25, ripple_median)`` so the floor sits above ambiguous ripple mass
+
+        Does not mutate class attributes.
+
+        Returns:
+            (summary_dict, laps_detail_df, ripples_detail_df)
+
+        Detail DataFrames come from ``score_h5_loaded_decoder_epochs_1d`` with ``h5_path`` / loader session metadata
+        (same columns as ``compute_and_plot_posterior_stack_1d``, plus ``epoch_idx``, timing fields when stored in H5).
+        """
+        from pyphoplacecellanalysis.Pho2D.data_exporting import PosteriorExporting
+
+        h5_paths = [Path(p) for p in h5_paths]
+        if max_files is not None:
+            h5_paths = h5_paths[:int(max_files)]
+
+        lap_df_parts: List[pd.DataFrame] = []
+        ripple_df_parts: List[pd.DataFrame] = []
+        used_files: List[str] = []
+
+        for load_path in h5_paths:
+            if not Path(load_path).exists():
+                if debug_print:
+                    print(f'Skipping missing file: {load_path}')
+                continue
+            out_dict, (session_key_parts, custom_replay_parts) = PosteriorExporting.load_decoded_posteriors_from_HDF5(load_path=Path(load_path), debug_print=False)
+            if decoder_name not in out_dict:
+                if debug_print:
+                    print(f'Skipping {load_path}: decoder {decoder_name!r} missing')
+                continue
+            used_files.append(str(load_path))
+            for epochs_name, parts_list in ((laps_epochs_name, lap_df_parts), (ripple_epochs_name, ripple_df_parts)):
+                if epochs_name not in out_dict[decoder_name]:
+                    continue
+                epoch_df, _per_epoch = cls.score_h5_loaded_decoder_epochs_1d(out_dict, decoder_name=decoder_name, epochs_name=epochs_name, x_edges=x_edges, should_plot_results=False, h5_path=load_path, session_key_parts=session_key_parts, custom_replay_parts=custom_replay_parts, **pli_score_kwargs)
+                if epoch_df.empty:
+                    continue
+                parts_list.append(epoch_df)
+            ## END for epochs_name, parts_list in ...
+        ## END for load_path in h5_paths...
+
+        laps_detail_df = pd.concat(lap_df_parts, ignore_index=True) if len(lap_df_parts) > 0 else pd.DataFrame()
+        ripples_detail_df = pd.concat(ripple_df_parts, ignore_index=True) if len(ripple_df_parts) > 0 else pd.DataFrame()
+        lap_arr = laps_detail_df['score'].to_numpy(dtype=float) if 'score' in laps_detail_df.columns else np.asarray([], dtype=float)
+        rip_arr = ripples_detail_df['score'].to_numpy(dtype=float) if 'score' in ripples_detail_df.columns else np.asarray([], dtype=float)
+        summary: Dict[str, Any] = {
+            'n_files': len(used_files),
+            'files': used_files,
+            'n_lap_bins': int(lap_arr.size),
+            'n_ripple_bins': int(rip_arr.size),
+            'lap_score_percentiles': {},
+            'ripple_score_percentiles': {},
+            'suggested_position_like_score_cutoff_1d': None,
+            'suggested_high_quality_score_cutoff_1d': None,
+            'note': None,
+        }
+        if lap_arr.size > 0:
+            summary['lap_score_percentiles'] = {p: float(np.nanpercentile(lap_arr, p)) for p in (10, 25, 50, 75, 90, 95)}
+            lap_q25 = float(np.nanpercentile(lap_arr, 25))
+            lap_q50 = float(np.nanpercentile(lap_arr, 50))
+            summary['suggested_high_quality_score_cutoff_1d'] = float(np.nanpercentile(lap_arr, 90))
+            if rip_arr.size > 0:
+                summary['ripple_score_percentiles'] = {p: float(np.nanpercentile(rip_arr, p)) for p in (10, 25, 50, 75, 90, 95)}
+                rip_med = float(np.nanmedian(rip_arr))
+                if rip_med > lap_q50:
+                    # Ripples sharper than laps (typical for 1D PLI): use lap median as position-like floor
+                    summary['suggested_position_like_score_cutoff_1d'] = lap_q50
+                    summary['note'] = 'ripple_median > lap_median; using lap_median for position_like cutoff'
+                else:
+                    summary['suggested_position_like_score_cutoff_1d'] = float(max(lap_q25, rip_med))
+                    summary['note'] = 'using max(lap_q25, ripple_median) for position_like cutoff'
+            else:
+                summary['suggested_position_like_score_cutoff_1d'] = lap_q50
+        if debug_print:
+            print(summary)
+        return summary, laps_detail_df, ripples_detail_df
+
     
     @classmethod
-    def compute_and_plot_posterior_stack(cls, posterior_stack, x_edges, y_edges, noise_threshold_percent=0.02, should_plot_results=False, max_n_frames_to_plot: int = 20, cols: int = 5, debug_print:bool=False, **pli_score_kwargs) -> pd.DataFrame:
+    def compute_and_plot_posterior_stack(cls, posterior_stack, x_edges, y_edges=None, noise_threshold_percent=0.02, should_plot_results=False, max_n_frames_to_plot: int = 20, cols: int = 5, debug_print:bool=False, **pli_score_kwargs) -> pd.DataFrame:
         """
         Process an array of posteriors and display scores + components.
+
+        Auto-dispatches to ``compute_and_plot_posterior_stack_1d`` when the stack is 1D
+        (``y_edges`` omitted, or BATCH ``(n_pos, n_t)`` layout). Explicit ``*_1d`` remains available.
 
         BUG: if should_plot_results the returned dataframe is truncated to `max_n_frames_to_plot` items
         
         """
+        if cls._should_use_1d_pli(posterior_stack, x_edges=x_edges, y_edges=y_edges):
+            return cls.compute_and_plot_posterior_stack_1d(posterior_stack, x_edges=x_edges, noise_threshold_percent=noise_threshold_percent, should_plot_results=should_plot_results, max_n_frames_to_plot=max_n_frames_to_plot, cols=cols, debug_print=debug_print, **pli_score_kwargs)
+
         if posterior_stack.ndim == 2: posterior_stack = posterior_stack[:, :, np.newaxis]
         n_x, n_y, n_frames = posterior_stack.shape
         
@@ -1961,36 +8248,46 @@ class PositionLikePosteriorScoring:
         return scoring_results
 
 
-    @function_attributes(short_name=None, tags=['WORKING', 'filter', 'position-like', 'score', '2D', 'posterior'], input_requires=[], output_provides=[], uses=['cls.compute_and_plot_posterior_stack', 'PositionLikePosteriorScoring', 'DecodingLocalityMeasures'], used_by=['PredictiveDecodingComputationsGlobalComputationFunctions.perform_predictive_decoding_analysis'], creation_date='2026-01-08 13:02', related_items=[])
+    @function_attributes(short_name=None, tags=['WORKING', 'filter', 'position-like', 'score', '2D', '1D', 'posterior', 'MEMORY_LEAK', 'BUG'], input_requires=[], output_provides=[], uses=['cls.compute_and_plot_posterior_stack', 'PositionLikePosteriorScoring', 'DecodingLocalityMeasures'], used_by=['cls._main_run_all', 'PredictiveDecodingComputationsGlobalComputationFunctions.perform_predictive_decoding_analysis'], creation_date='2026-01-08 13:02', related_items=[])
     @classmethod
-    def filter_to_position_like_epochs_only(cls, decoded_local_epochs_result: DecodedFilterEpochsResult, xbin: NDArray, ybin: NDArray, position_like_score_cutoff: float = 0.42, num_min_position_like_t_bins: Optional[int] = None, normalization_across_epochs_epoch_names: Optional[List]=None) -> Tuple[DecodedFilterEpochsResult, pd.DataFrame]:
-        """
-        decoding_time_bin_size = 0.025
-        an_epoch_name = 'roam'
-        decoded_local_epochs_result = container.epochs_decoded_result_cache_dict[decoding_time_bin_size].get(an_epoch_name, None)
+    def filter_to_position_like_epochs_only(cls, decoded_local_epochs_result: DecodedFilterEpochsResult, xbin: NDArray, ybin: Optional[NDArray] = None, position_like_score_cutoff: float = 0.42, num_min_position_like_t_bins: Optional[int] = None, normalization_across_epochs_epoch_names: Optional[List]=None) -> Tuple[DecodedFilterEpochsResult, pd.DataFrame]:
+        """ filters the provided decoded time bins into position-like bins only based on a specific position_like_score_cutoff value and a few other filtering criteria.
 
-        xbin = np.array([-85.7562, -80.9188, -76.0813, -71.2439, -66.4065, -61.569, -56.7316, -51.8942, -47.0568, -42.2193, -37.3819, -32.5445, -27.707, -22.8696, -18.0322, -13.1948, -8.35733, -3.5199, 1.31753, 6.15495, 10.9924, 15.8298, 20.6672, 25.5047, 30.3421, 35.1795, 40.017, 44.8544, 49.6918, 54.5292, 59.3667, 64.2041, 69.0415, 73.879, 78.7164, 83.5538, 88.3912, 93.2287, 98.0661, 102.904, 107.741, 112.578])
-        ybin = np.array([-96.4477, -93.3514, -90.255, -87.1587, -84.0623, -80.966, -77.8697, -74.7733, -71.677, -68.5806, -65.4843, -62.3879, -59.2916, -56.1952, -53.0989, -50.0025, -46.9062, -43.8099, -40.7135, -37.6172, -34.5208, -31.4245, -28.3281, -25.2318, -22.1354, -19.0391, -15.9427, -12.8464, -9.75005, -6.6537, -3.55736, -0.46101, 2.63534, 5.73168, 8.82803, 11.9244, 15.0207, 18.1171, 21.2134, 24.3098, 27.4061, 30.5024, 33.5988, 36.6951, 39.7915, 42.8878, 45.9842, 49.0805, 52.1769, 55.2732, 58.3696, 61.4659, 64.5622, 67.6586, 70.7549, 73.8513, 76.9476, 80.044, 83.1403, 86.2367, 89.333, 92.4294, 95.5257, 98.6221])
+        Auto-dispatches to the 1D scoring path when ``ybin`` is omitted or posteriors are ``(n_pos, n_t)``.
+        When 1D is detected and ``position_like_score_cutoff`` is still the 2D default ``0.42``, substitutes
+        ``cls.position_like_score_cutoff_1d``; any other cutoff value is used as-is on the 1D path.
+        
+        FAULT - Memory leak on linux
+            2026-03-17 - Core problem function that exhausts memory on linux (both Lab and Supercomputer) but not on Windows.
+        
+        Usage:
+            
+            decoding_time_bin_size = 0.025
+            an_epoch_name = 'roam'
+            decoded_local_epochs_result = container.epochs_decoded_result_cache_dict[decoding_time_bin_size].get(an_epoch_name, None)
 
-        
-        
-        ## try to get the relevant entries:
-        # active_idx_to_epoch_idx_map = {i:int(a_row.label) for i, a_row in enumerate(ensure_dataframe(decoded_local_epochs_result.filter_epochs).itertuples(index=True))}
-        epoch_idx_to_active_idx_map = {int(a_row.original_epoch_idx):i for i, a_row in enumerate(ensure_dataframe(decoded_local_epochs_result.filter_epochs).itertuples(index=True))}
-        original_epoch_idxs = active_epochs_df['original_epoch_idx'].to_numpy() ## get the original index
-        original_epoch_idx_to_linear_idx_map = active_epochs_df['original_epoch_idx'].map(epoch_idx_to_active_idx_map).to_dict()
-        assert len(original_epoch_idxs) == len(original_epoch_idx_to_linear_idx_map), f"cannot adapt indicies, have to give up. len(original_epoch_idxs): {len(original_epoch_idxs)}, len(v): {len(original_epoch_idx_to_linear_idx_map)}"
-        active_linear_idxs = np.array(list(original_epoch_idx_to_linear_idx_map.values()))
-        assert len(active_epochs_df) == len(active_linear_idxs), f"cannot adapt indicies, have to give up. len(active_epochs_df): {len(active_epochs_df)}, len(active_linear_idxs): {len(active_linear_idxs)}"
-        target_key: str = f"{computed_df_col_name_prefix}{k}"
-        active_epochs_df[target_key] = v[active_linear_idxs] # ValueError: Length of values (103) does not match length of index (93)
-        
+            xbin = np.array([-85.7562, -80.9188, -76.0813, -71.2439, -66.4065, -61.569, -56.7316, -51.8942, -47.0568, -42.2193, -37.3819, -32.5445, -27.707, -22.8696, -18.0322, -13.1948, -8.35733, -3.5199, 1.31753, 6.15495, 10.9924, 15.8298, 20.6672, 25.5047, 30.3421, 35.1795, 40.017, 44.8544, 49.6918, 54.5292, 59.3667, 64.2041, 69.0415, 73.879, 78.7164, 83.5538, 88.3912, 93.2287, 98.0661, 102.904, 107.741, 112.578])
+            ybin = np.array([-96.4477, -93.3514, -90.255, -87.1587, -84.0623, -80.966, -77.8697, -74.7733, -71.677, -68.5806, -65.4843, -62.3879, -59.2916, -56.1952, -53.0989, -50.0025, -46.9062, -43.8099, -40.7135, -37.6172, -34.5208, -31.4245, -28.3281, -25.2318, -22.1354, -19.0391, -15.9427, -12.8464, -9.75005, -6.6537, -3.55736, -0.46101, 2.63534, 5.73168, 8.82803, 11.9244, 15.0207, 18.1171, 21.2134, 24.3098, 27.4061, 30.5024, 33.5988, 36.6951, 39.7915, 42.8878, 45.9842, 49.0805, 52.1769, 55.2732, 58.3696, 61.4659, 64.5622, 67.6586, 70.7549, 73.8513, 76.9476, 80.044, 83.1403, 86.2367, 89.333, 92.4294, 95.5257, 98.6221])
+
+            
+            
+            ## try to get the relevant entries:
+            # active_idx_to_epoch_idx_map = {i:int(a_row.label) for i, a_row in enumerate(ensure_dataframe(decoded_local_epochs_result.filter_epochs).itertuples(index=True))}
+            epoch_idx_to_active_idx_map = {int(a_row.original_epoch_idx):i for i, a_row in enumerate(ensure_dataframe(decoded_local_epochs_result.filter_epochs).itertuples(index=True))}
+            original_epoch_idxs = active_epochs_df['original_epoch_idx'].to_numpy() ## get the original index
+            original_epoch_idx_to_linear_idx_map = active_epochs_df['original_epoch_idx'].map(epoch_idx_to_active_idx_map).to_dict()
+            assert len(original_epoch_idxs) == len(original_epoch_idx_to_linear_idx_map), f"cannot adapt indicies, have to give up. len(original_epoch_idxs): {len(original_epoch_idxs)}, len(v): {len(original_epoch_idx_to_linear_idx_map)}"
+            active_linear_idxs = np.array(list(original_epoch_idx_to_linear_idx_map.values()))
+            assert len(active_epochs_df) == len(active_linear_idxs), f"cannot adapt indicies, have to give up. len(active_epochs_df): {len(active_epochs_df)}, len(active_linear_idxs): {len(active_linear_idxs)}"
+            target_key: str = f"{computed_df_col_name_prefix}{k}"
+            active_epochs_df[target_key] = v[active_linear_idxs] # ValueError: Length of values (103) does not match length of index (93)
+            
         
         """
         from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.PredictiveDecodingComputations import DecodingLocalityMeasures
         
 
-        a_masked_filtered_decoded_local_epochs_result: DecodedFilterEpochsResult = deepcopy(decoded_local_epochs_result)
+        a_masked_filtered_decoded_local_epochs_result: DecodedFilterEpochsResult = decoded_local_epochs_result # PROBABLY DO NOT NEED deepcopy(decoded_local_epochs_result)
         a_masked_filtered_decoded_local_epochs_result.filter_epochs = ensure_dataframe(a_masked_filtered_decoded_local_epochs_result.filter_epochs) ## convert to epoch_df
 
         ## INPUTS: container
@@ -2002,14 +8299,26 @@ class PositionLikePosteriorScoring:
         ## INPUTS: flat_p_x_given_n_list
         # decoded_local_epochs_result.filter_epochs.reset_index(drop=True, inplace=True)
         
-        p_x_given_n_list: List[NDArray] = deepcopy(a_masked_filtered_decoded_local_epochs_result.p_x_given_n_list) # a List[NDArray]
+        # p_x_given_n_list: List[NDArray] = deepcopy(a_masked_filtered_decoded_local_epochs_result.p_x_given_n_list) # a List[NDArray] -- this is the issue -- 1-element list with list[0] of shape: [(41, 63, 2, 259870)]
         # flat_p_x_given_n_list = flatten(p_x_given_n_list)
 
         # epoch_idx_list = [np.array([epoch_idx] * len(t_bin_values)) for epoch_idx, t_bin_values in enumerate(p_x_given_n_list)]
-        epoch_idx_list = [np.array([epoch_idx] * a_n_bins) for epoch_idx, a_n_bins in enumerate(a_masked_filtered_decoded_local_epochs_result.nbins)]
-        
+        # epoch_idx_list = [np.array([epoch_idx] * a_n_bins) for epoch_idx, a_n_bins in enumerate(a_masked_filtered_decoded_local_epochs_result.nbins)] ## this is where memory usage seems to ramp way up and when I pause debug execution it seems to hang here.
+            ## 2026-03-17 - Strangely the on the lab machine even when paused in here, memory continues to increase until system memory is reached (but execution wasn't forcefully teerminated during debugging at least).
+
+        first_posterior = np.asarray(a_masked_filtered_decoded_local_epochs_result.p_x_given_n_list[0])
+        use_1d_pli: bool = cls._should_use_1d_pli(first_posterior, x_edges=xbin, y_edges=ybin)
+        if use_1d_pli and (float(position_like_score_cutoff) == float(cls.position_like_score_cutoff)):
+            # Accidental reuse of the 2D default on a 1D decode — use calibrated 1D cutoff instead
+            position_like_score_cutoff = float(cls.position_like_score_cutoff_1d)
+
         ## flatten all epochs across time bins
-        flat_p_x_given_n_list = np.concatenate(p_x_given_n_list, axis=2) # (41, 63, 1508)
+        if use_1d_pli:
+            # 1D BATCH layout: each epoch is (n_pos, n_t) → concat on time axis
+            flat_p_x_given_n_list: NDArray = np.concatenate(a_masked_filtered_decoded_local_epochs_result.p_x_given_n_list, axis=1)  # (n_pos, n_t_total)
+        else:
+            flat_p_x_given_n_list: NDArray = np.concatenate(a_masked_filtered_decoded_local_epochs_result.p_x_given_n_list, axis=2) # (41, 63, 1508)
+        # flat_p_x_given_n_list: NDArray = np.concatenate(p_x_given_n_list, axis=2) # (41, 63, 1508)
 
         if (np.ndim(flat_p_x_given_n_list) > 3):
             ## split by epoch
@@ -2049,8 +8358,11 @@ class PositionLikePosteriorScoring:
             scoring_results_df = scoring_results_df[all_out_col_names]
             
         else:
-            # Choose an epoch to visualize (e.g., the first one)
-            scoring_results_df = cls.compute_and_plot_posterior_stack(flat_p_x_given_n_list, x_edges=xbin, y_edges=ybin, should_plot_results=False)
+            # 2D stack or auto-dispatched 1D BATCH stack
+            _stack_kwargs = {}
+            if use_1d_pli:
+                _stack_kwargs['position_like_score_cutoff_1d'] = position_like_score_cutoff
+            scoring_results_df = cls.compute_and_plot_posterior_stack(flat_p_x_given_n_list, x_edges=xbin, y_edges=ybin, should_plot_results=False, **_stack_kwargs)
             scoring_results_df['t'] = np.concatenate([v.centers for v in a_masked_filtered_decoded_local_epochs_result.time_bin_containers])
             scoring_results_df['epoch_idx'] = np.concatenate([np.array([epoch_idx] * a_n_bins) for epoch_idx, a_n_bins in enumerate(a_masked_filtered_decoded_local_epochs_result.nbins)]) ## these are "modern" epoch indicies
             scoring_results_df['is_position_like'] = (scoring_results_df['score'] >= position_like_score_cutoff)
@@ -2103,6 +8415,1391 @@ class PositionLikePosteriorScoring:
 
 
         return a_masked_filtered_decoded_local_epochs_result, scoring_results_df
+
+
+    # ==================================================================================================================================================================================================================================================================================== #
+    # 2026-07-09 - W-Maze Session Decoded PBEs Scoring                                                                                                                                                                                                                                     #
+    # ==================================================================================================================================================================================================================================================================================== #
+
+    @classmethod
+    def _reduce_posterior_to_spatial_3d(cls, p_x_given_n: NDArray, context_reduction: str = 'max_contexts') -> NDArray:
+        """Reduce 3D/4D posterior to spatial 3D (nx, ny, n_t). For 4D, take max or sum over context axis."""
+        p_x: NDArray = np.asarray(p_x_given_n, dtype=float)
+        if p_x.ndim == 3:
+            return p_x
+        if p_x.ndim == 4:
+            if context_reduction == 'max_contexts':
+                return np.nanmax(p_x, axis=2)
+            if context_reduction == 'sum_contexts':
+                return np.nansum(p_x, axis=2)
+            raise ValueError(f'_reduce_posterior_to_spatial_3d unsupported context_reduction={context_reduction!r}')
+        raise ValueError(f'_reduce_posterior_to_spatial_3d expected 3-4D p_x_given_n, got shape {p_x.shape}')
+
+
+    @classmethod
+    def _compute_temporal_sequentiality_from_prominence_masks(cls, alpha_epoch_masks: NDArray, epoch_promenence_tuples: list, xbin_centers: NDArray, ybin_centers: NDArray) -> Dict[str, float]:
+        """Compute epoch-level sequentiality aggregates from prominence masks and peak locations (memory-safe, no self mutation)."""
+        from scipy import ndimage
+
+        num_t_bins: int = int(alpha_epoch_masks.shape[2])
+        sequentiality_mask_overlap = np.full(num_t_bins, np.nan, dtype=np.float64)
+        peak_change_vector_magnitudes = np.full(num_t_bins, np.nan, dtype=np.float64)
+        direction_change_angles_degrees = np.full(num_t_bins, np.nan, dtype=np.float64)
+
+        if num_t_bins > 1:
+            dilation_kernel = np.ones((3, 3), dtype=bool)
+            for t_idx in range(num_t_bins - 1):
+                current_mask = alpha_epoch_masks[:, :, t_idx].astype(bool)
+                next_mask = alpha_epoch_masks[:, :, t_idx + 1].astype(bool)
+                if (not np.any(current_mask)) or (not np.any(next_mask)):
+                    sequentiality_mask_overlap[t_idx] = 0.0
+                    continue
+                dilated_current_mask = ndimage.binary_dilation(current_mask, structure=dilation_kernel)
+                overlap_count = np.sum(dilated_current_mask & next_mask)
+                union_count = np.sum(dilated_current_mask | next_mask)
+                sequentiality_mask_overlap[t_idx] = (overlap_count / union_count) if union_count > 0 else 0.0
+            ## END for t_idx in range(num_t_bins - 1)....
+
+            top_peak_locations_cm_space = np.full((num_t_bins, 2), np.nan, dtype=np.float64)
+            for t_idx, (peak_coords, prominences, peak_heights) in enumerate(epoch_promenence_tuples):
+                if peak_coords.size > 0 and peak_heights.size > 0:
+                    top_peak_idx = np.argmax(peak_heights)
+                    top_peak_bin_coords = peak_coords[top_peak_idx]
+                    x_idx = int(np.clip(top_peak_bin_coords[0], 0, len(xbin_centers) - 1))
+                    y_idx = int(np.clip(top_peak_bin_coords[1], 0, len(ybin_centers) - 1))
+                    top_peak_locations_cm_space[t_idx, 0] = xbin_centers[x_idx]
+                    top_peak_locations_cm_space[t_idx, 1] = ybin_centers[y_idx]
+            ## END for t_idx, (peak_coords, prominences, peak_heights) in enumerate(epoch_promenence_tuples)....
+
+            peak_change_vectors_cm_space = np.full((num_t_bins, 2), np.nan, dtype=np.float64)
+            for t_idx in range(num_t_bins - 1):
+                current_cm = top_peak_locations_cm_space[t_idx]
+                next_cm = top_peak_locations_cm_space[t_idx + 1]
+                if np.any(np.isnan(current_cm)) or np.any(np.isnan(next_cm)):
+                    continue
+                peak_change_vectors_cm_space[t_idx] = next_cm - current_cm
+                peak_change_vector_magnitudes[t_idx] = np.linalg.norm(peak_change_vectors_cm_space[t_idx])
+            ## END for t_idx in range(num_t_bins - 1)....
+
+            if num_t_bins > 2:
+                for t_idx in range(num_t_bins - 2):
+                    vec1 = peak_change_vectors_cm_space[t_idx]
+                    vec2 = peak_change_vectors_cm_space[t_idx + 1]
+                    if np.any(np.isnan(vec1)) or np.any(np.isnan(vec2)):
+                        continue
+                    vec1_mag = np.linalg.norm(vec1)
+                    vec2_mag = np.linalg.norm(vec2)
+                    if vec1_mag < 1e-9 or vec2_mag < 1e-9:
+                        continue
+                    cos_angle = np.clip(np.dot(vec1, vec2) / (vec1_mag * vec2_mag), -1.0, 1.0)
+                    direction_change_angles_degrees[t_idx] = np.degrees(np.arccos(cos_angle))
+                ## END for t_idx in range(num_t_bins - 2)....
+
+        return {
+            'mean_seq_mask_overlap': float(np.nanmean(sequentiality_mask_overlap)) if np.any(np.isfinite(sequentiality_mask_overlap)) else np.nan,
+            'total_path_cm': float(np.nansum(peak_change_vector_magnitudes)) if np.any(np.isfinite(peak_change_vector_magnitudes)) else np.nan,
+            'max_direction_change_deg': float(np.nanmax(direction_change_angles_degrees)) if np.any(np.isfinite(direction_change_angles_degrees)) else np.nan,
+        }
+
+
+    @function_attributes(short_name=None, tags=['WORKING', 'quality', 'filter', 'position-like', 'locality', 'sequentiality', '2D', 'posterior', 'batch'], input_requires=[], output_provides=[], uses=['cls.calculate_pli_score', 'DecodingLocalityMeasures.compute_locality_measures_for_posterior', 'cls._compute_temporal_sequentiality_from_prominence_masks'], used_by=['figures_plot_nwb_wmaze_pbe_replay_decode_posteriors_completion_function'], creation_date='2026-07-09 16:30', related_items=[])
+    @classmethod
+    def compute_decoded_epochs_quality_metrics(cls, decoded_epochs_result: DecodedFilterEpochsResult, xbin: NDArray, ybin: NDArray,
+            min_duration_sec: Optional[float] = None, position_like_score_cutoff: float = 0.42, num_min_position_like_t_bins: int = 3,
+            enable_locality_filter: bool = True, max_median_focality: float = 0.15, min_median_peakiness: float = 0.5, min_unimodal_fraction: float = 0.7,
+            enable_sequentiality_filter: bool = False, min_mean_seq_mask_overlap: float = 0.15, min_total_path_cm: float = 5.0, max_direction_change_deg: float = 120.0,
+            context_reduction: str = 'max_contexts', debug_print: bool = False) -> Tuple[pd.DataFrame, pd.DataFrame, Dict[str, Any]]:
+        """Per-epoch PLI / locality / sequentiality quality metrics (memory-safe; does not mutate decoded_epochs_result).
+
+        Returns:
+            epoch_quality_df, time_bin_quality_df, filter_config_dict
+        """
+        from neuropy.core.epoch import ensure_dataframe
+        from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.PredictiveDecodingComputations import DecodingLocalityMeasures
+
+        filter_epochs_df: pd.DataFrame = ensure_dataframe(decoded_epochs_result.filter_epochs).copy()
+        if 'original_epoch_idx' not in filter_epochs_df.columns:
+            filter_epochs_df['original_epoch_idx'] = filter_epochs_df.index.to_numpy().astype(int)
+        if 'duration' not in filter_epochs_df.columns:
+            filter_epochs_df['duration'] = (filter_epochs_df['stop'] - filter_epochs_df['start']).to_numpy()
+
+        xbin_centers: NDArray = 0.5 * (np.asarray(xbin)[:-1] + np.asarray(xbin)[1:])
+        ybin_centers: NDArray = 0.5 * (np.asarray(ybin)[:-1] + np.asarray(ybin)[1:])
+
+        filter_config_dict: Dict[str, Any] = {
+            'min_duration_sec': min_duration_sec, 'position_like_score_cutoff': position_like_score_cutoff, 'num_min_position_like_t_bins': num_min_position_like_t_bins,
+            'enable_locality_filter': enable_locality_filter, 'max_median_focality': max_median_focality, 'min_median_peakiness': min_median_peakiness, 'min_unimodal_fraction': min_unimodal_fraction,
+            'enable_sequentiality_filter': enable_sequentiality_filter, 'min_mean_seq_mask_overlap': min_mean_seq_mask_overlap, 'min_total_path_cm': min_total_path_cm, 'max_direction_change_deg': max_direction_change_deg,
+            'context_reduction': context_reduction,
+        }
+
+        epoch_records: list = []
+        time_bin_records: list = []
+        n_epochs: int = int(decoded_epochs_result.num_filter_epochs)
+
+        for epoch_idx in np.arange(n_epochs):
+            p_x_spatial: NDArray = cls._reduce_posterior_to_spatial_3d(decoded_epochs_result.p_x_given_n_list[epoch_idx], context_reduction=context_reduction)
+            n_t_bins: int = int(p_x_spatial.shape[2])
+            duration: float = float(filter_epochs_df.iloc[epoch_idx]['duration'])
+            original_epoch_idx: int = int(filter_epochs_df.iloc[epoch_idx]['original_epoch_idx'])
+            passes_duration: bool = True if min_duration_sec is None else (duration > float(min_duration_sec))
+
+            pli_scores = np.full(n_t_bins, np.nan, dtype=np.float64)
+            is_position_like = np.zeros(n_t_bins, dtype=bool)
+            for t_idx in range(n_t_bins):
+                score, _comps = cls.calculate_pli_score(p_x_spatial[:, :, t_idx], x_edges=xbin, y_edges=ybin)
+                pli_scores[t_idx] = score
+                is_position_like[t_idx] = (score >= position_like_score_cutoff)
+                time_bin_records.append({'epoch_idx': epoch_idx, 'original_epoch_idx': original_epoch_idx, 't_bin_idx': t_idx, 'pli_score': score, 'is_position_like': bool(is_position_like[t_idx])})
+            ## END for t_idx in range(n_t_bins)....
+
+            n_position_like_bins: int = int(np.nansum(is_position_like))
+            mean_pli_score: float = float(np.nanmean(pli_scores)) if n_t_bins > 0 else np.nan
+            passes_pli: bool = (n_position_like_bins >= int(num_min_position_like_t_bins))
+
+            median_focality: float = np.nan
+            median_peakiness: float = np.nan
+            unimodal_fraction: float = np.nan
+            mean_seq_mask_overlap: float = np.nan
+            total_path_cm: float = np.nan
+            max_direction_change_deg_val: float = np.nan
+            passes_locality: bool = True
+            passes_sequentiality: bool = True
+
+            pli_bin_idxs = np.where(is_position_like)[0]
+            if len(pli_bin_idxs) > 0 and (enable_locality_filter or enable_sequentiality_filter):
+                p_x_pli: NDArray = p_x_spatial[:, :, pli_bin_idxs]
+                locality_result = DecodingLocalityMeasures.compute_locality_measures_for_posterior(
+                    a_p_x_given_n=p_x_pli, xbin_centers=xbin_centers, ybin_centers=ybin_centers, gaussian_volume=None,
+                    min_val_epsilon=1e-6, alpha_list=[0.8], enable_debug_outputs=True, earthmovers_fn=None, debug_print=False,
+                )
+                focality = locality_result.get('peak_prom_Focality', np.full(len(pli_bin_idxs), np.nan))
+                peakiness = locality_result.get('peak_prom_Peakiness', np.full(len(pli_bin_idxs), np.nan))
+                num_peaks = locality_result.get('peak_prom_num_peaks', np.full(len(pli_bin_idxs), np.nan))
+                median_focality = float(np.nanmedian(focality)) if np.any(np.isfinite(focality)) else np.nan
+                median_peakiness = float(np.nanmedian(peakiness)) if np.any(np.isfinite(peakiness)) else np.nan
+                unimodal_fraction = float(np.nanmean(np.asarray(num_peaks) == 1)) if np.any(np.isfinite(num_peaks)) else np.nan
+
+                if enable_locality_filter:
+                    passes_locality = (
+                        (np.isnan(median_focality) or (median_focality < max_median_focality)) and
+                        (np.isnan(median_peakiness) or (median_peakiness > min_median_peakiness)) and
+                        (np.isnan(unimodal_fraction) or (unimodal_fraction >= min_unimodal_fraction))
+                    )
+
+                if enable_sequentiality_filter:
+                    debug_dict = locality_result.get('debug', {}) or {}
+                    epoch_masks_dict = debug_dict.get('peak_prom_masks_dict', {})
+                    epoch_promenence_tuples = debug_dict.get('peak_prom_promenence_tuples', [])
+                    alpha_epoch_masks = epoch_masks_dict.get(0.8, None)
+                    if alpha_epoch_masks is not None and len(epoch_promenence_tuples) > 0:
+                        seq_agg = cls._compute_temporal_sequentiality_from_prominence_masks(alpha_epoch_masks=alpha_epoch_masks, epoch_promenence_tuples=epoch_promenence_tuples, xbin_centers=xbin_centers, ybin_centers=ybin_centers)
+                        mean_seq_mask_overlap = seq_agg['mean_seq_mask_overlap']
+                        total_path_cm = seq_agg['total_path_cm']
+                        max_direction_change_deg_val = seq_agg['max_direction_change_deg']
+                        passes_sequentiality = (
+                            (np.isnan(mean_seq_mask_overlap) or (mean_seq_mask_overlap > min_mean_seq_mask_overlap)) and
+                            (np.isnan(total_path_cm) or (total_path_cm > min_total_path_cm)) and
+                            (np.isnan(max_direction_change_deg_val) or (max_direction_change_deg_val < max_direction_change_deg))
+                        )
+                    else:
+                        passes_sequentiality = False
+
+            passes_all: bool = bool(passes_duration and passes_pli and passes_locality and passes_sequentiality)
+            epoch_records.append({
+                'epoch_idx': epoch_idx, 'original_epoch_idx': original_epoch_idx, 'duration': duration, 'n_t_bins': n_t_bins,
+                'n_position_like_bins': n_position_like_bins, 'mean_pli_score': mean_pli_score,
+                'median_focality': median_focality, 'median_peakiness': median_peakiness, 'unimodal_fraction': unimodal_fraction,
+                'mean_seq_mask_overlap': mean_seq_mask_overlap, 'total_path_cm': total_path_cm, 'max_direction_change_deg': max_direction_change_deg_val,
+                'passes_duration': passes_duration, 'passes_pli': passes_pli, 'passes_locality': passes_locality, 'passes_sequentiality': passes_sequentiality, 'passes_all': passes_all,
+            })
+            if debug_print and ((epoch_idx % 50) == 0):
+                print(f'\tepoch_idx={epoch_idx}/{n_epochs}: passes_all={passes_all}, n_position_like_bins={n_position_like_bins}, mean_pli={mean_pli_score:.3f}')
+        ## END for epoch_idx in np.arange(n_epochs)....
+
+        epoch_quality_df: pd.DataFrame = pd.DataFrame.from_records(epoch_records)
+        time_bin_quality_df: pd.DataFrame = pd.DataFrame.from_records(time_bin_records)
+        return epoch_quality_df, time_bin_quality_df, filter_config_dict
+
+
+    @function_attributes(short_name=None, tags=['WORKING', 'quality', 'filter', '2D', 'posterior', 'batch'], input_requires=[], output_provides=[], uses=['DecodedFilterEpochsResult.filtered_by_epochs'], used_by=['figures_plot_nwb_wmaze_pbe_replay_decode_posteriors_completion_function'], creation_date='2026-07-09 16:30', related_items=[])
+    @classmethod
+    def filter_decoded_epochs_by_quality_metrics(cls, decoded_epochs_result: DecodedFilterEpochsResult, epoch_quality_df: pd.DataFrame, max_epochs: Optional[int] = None, ranking_columns: Optional[List[str]] = None) -> Tuple[DecodedFilterEpochsResult, NDArray, Dict[str, Any]]:
+        """Non-destructively filter decoded epochs by `passes_all`, optionally capping to top-N by ranking columns.
+
+        Returns:
+            filtered_deepcopy, included_original_epoch_idxs, filter_summary_dict
+        """
+        from neuropy.core.epoch import ensure_dataframe
+
+        n_epochs_before: int = int(decoded_epochs_result.num_filter_epochs)
+        if ranking_columns is None:
+            ranking_columns = ['n_position_like_bins', 'mean_pli_score', 'mean_seq_mask_overlap']
+
+        n_passes_all: int = int(epoch_quality_df['passes_all'].astype(bool).sum()) if len(epoch_quality_df) > 0 else 0
+        passing_df: pd.DataFrame = epoch_quality_df[epoch_quality_df['passes_all'].astype(bool)].copy() if len(epoch_quality_df) > 0 else pd.DataFrame()
+        if len(passing_df) == 0:
+            filter_summary_dict = {'n_epochs_before': n_epochs_before, 'n_epochs_after': 0, 'n_epochs_exported': 0, 'included_original_epoch_idxs': np.array([], dtype=int), 'included_epoch_idxs': np.array([], dtype=int)}
+            ## Avoid filtered_by_epochs([]) edge cases: return a deepcopy with zero epochs via an empty index list only when the source already has epochs to slice from a no-op path.
+            empty_result = deepcopy(decoded_epochs_result)
+            if n_epochs_before > 0:
+                ## Use a single-element slice then clear is awkward; prefer filtered_by_epochs with empty list when supported:
+                try:
+                    empty_result = empty_result.filtered_by_epochs(included_epoch_indicies=[])
+                except Exception:
+                    empty_result.num_filter_epochs = 0
+                    empty_result.p_x_given_n_list = []
+                    empty_result.nbins = np.array([], dtype=int)
+                    empty_result.filter_epochs = ensure_dataframe(empty_result.filter_epochs).iloc[0:0].copy()
+            return empty_result, np.array([], dtype=int), filter_summary_dict
+
+        available_rank_cols = [c for c in ranking_columns if c in passing_df.columns]
+        if available_rank_cols:
+            passing_df = passing_df.sort_values(available_rank_cols, ascending=False, na_position='last')
+
+        if max_epochs is not None:
+            passing_df = passing_df.head(int(max_epochs))
+
+        included_epoch_idxs: NDArray = passing_df['epoch_idx'].to_numpy().astype(int)
+        included_original_epoch_idxs: NDArray = passing_df['original_epoch_idx'].to_numpy().astype(int) if 'original_epoch_idx' in passing_df.columns else included_epoch_idxs.copy()
+        filtered_result: DecodedFilterEpochsResult = deepcopy(decoded_epochs_result).filtered_by_epochs(included_epoch_indicies=included_epoch_idxs)
+        n_epochs_exported: int = int(filtered_result.num_filter_epochs)
+        filter_summary_dict = {
+            'n_epochs_before': n_epochs_before, 'n_epochs_after': n_passes_all,
+            'n_epochs_exported': n_epochs_exported, 'included_original_epoch_idxs': included_original_epoch_idxs, 'included_epoch_idxs': included_epoch_idxs,
+        }
+        return filtered_result, included_original_epoch_idxs, filter_summary_dict
+
+
+@metadata_attributes(short_name=None, tags=['spatial', 'subsequence', 'posthoc', 'collected_outputs', 'interactive'], input_requires=[], output_provides=[], uses=['SpatialSubsequenceExtraction'], used_by=[], creation_date='2026-12-08 19:15', related_items=['SpatialSubsequenceExtraction'])
+class SpatialSubsequencePosthocExplorer:
+    """Post-hoc summaries and epoch browser for GL `(spatial_subsequences_df)` CSVs plus optional H5 posteriors.
+
+    from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import SpatialSubsequencePosthocExplorer
+    SpatialSubsequencePosthocExplorer.plot_session_summaries(all_sessions_spatial_subsequences_df)
+    SpatialSubsequencePosthocExplorer.plot_parent_pbe_with_overlays(session_name, epoch_idx, spatial_df, posterior_by_decoder, time_bin_edges, x_edges_by_decoder)
+
+    Interactive notebooks:
+        ui, state = SpatialSubsequencePosthocExplorer.build_interactive_spatial_filter_widget(all_sessions_spatial_subsequences_df)
+        ui, _ = SpatialSubsequencePosthocExplorer.build_epoch_browser_widget(state['filtered_df'], collected_outputs_directory=..., preferred_tbin=0.025)
+        ui, _ = SpatialSubsequencePosthocExplorer.build_interactive_flow_scatter_widget(all_sessions_posterior_flow_trajectories_df)
+    """
+    DEFAULT_DECODER_NAMES = ['long_LR', 'long_RL', 'short_LR', 'short_RL']
+    DECODER_COLOR_DICT = {'long_LR': '#0077BB', 'long_RL': '#33BBEE', 'short_LR': '#EE7733', 'short_RL': '#CC3311'}  # matches Figure 5 decoder legend colors
+    DECODER_DISPLAY_NAME_DICT = {'long_LR': r'Long$\blacktriangleleft$', 'long_RL': r'Long$\blacktriangleright$', 'short_LR': r'Short$\blacktriangleleft$', 'short_RL': r'Short$\blacktriangleright$'}  # Long◀ / Long▶ / Short◀ / Short▶ via mathtext (many fonts lack U+25C0/U+25B6; matches Figure 5 legend)
+    ## One-line meanings for `SpatialSubsequenceExtraction.DEFAULT_SUBSEQUENCE_PARAMS` (shown next to the controls and in the debug parameter strip):
+    SUBSEQUENCE_PARAM_DESCRIPTIONS = {
+        'w_sharpness': 'PLI weight on sharpness (1 - entropy/log(n_pos))',
+        'w_locality': 'PLI weight on locality exp(-rms_cm / sigma)',
+        'position_like_score_cutoff': 'bins with PLI score below this are gated out (pli)',
+        'sigma_tolerated_track_length_percent': 'locality length scale sigma, as a fraction of track length',
+        'noise_threshold_percent': 'posterior mass below this fraction of the column peak is zeroed before scoring',
+        'same_thresh_cm': 'similarity tolerance: |dpos| <= this is "no change"; runs with travel <= this are dropped (trv)',
+        'max_jump_distance_cm': 'adjacent MAP step larger than this splits the run (yellow dotted)',
+        'max_ignore_bins': 'max intrusion length (bins) that can be bridged inside a run (intr)',
+        'max_stationary_bins': 'longer stays within same_thresh_cm are removed (stat)',
+        'min_moving_bins': 'runs with fewer non-intrusion bins are dropped (short)',
+        'max_bridge_bins': 'max NaN hole kept inside a segment, and max gap that still joins decoders into one joint',
+    }
+    BIN_REASON_COLOR_DICT = {'pli': '#9467bd', 'stat': '#ff7f0e', 'short': '#17becf', 'trv': '#bcbd22', 'intr': 'red',
+        'blip': '#e377c2', 'spk': '#8c564b', 'mass': '#7f7f7f', 'dur': '#2ca02c', 'disp': '#1f77b4', 'fit': '#d62728'} ## last six: v2-only codes (see SpatialSubsequenceExtraction.BIN_REASON_DESCRIPTIONS)
+
+
+    @classmethod
+    def enrich_spatial_df(cls, spatial_df: pd.DataFrame, t_delta_dict: Optional[Dict[str, Any]] = None) -> pd.DataFrame:
+        """Add derived columns used by notebook filters (`is_concurrent`, duration, animal/exper when session_name is present).
+
+        When ``t_delta`` is available (column or ``t_delta_dict``), also adds ``delta_aligned_*`` times via ``add_delta_aligned_time_columns``.
+        """
+        out_df = spatial_df.copy() if spatial_df is not None else pd.DataFrame()
+        if len(out_df) < 1:
+            return out_df
+        if 'n_decoders_in_joint' in out_df.columns:
+            out_df['is_concurrent_all'] = pd.to_numeric(out_df['n_decoders_in_joint'], errors='coerce').fillna(0).to_numpy(dtype=float) > 1.0
+            out_df['is_concurrent'] = out_df['is_concurrent_all']
+        ## `algorithm='v2'` tables: concurrency without decoders that duplicate another member's MAP path (`redundant_with`):
+        if 'n_decoders_in_joint_nonredundant' in out_df.columns:
+            out_df['is_concurrent_nonredundant'] = pd.to_numeric(out_df['n_decoders_in_joint_nonredundant'], errors='coerce').fillna(0).to_numpy(dtype=float) > 1.0
+            ## Primary `is_concurrent` on v2 tables = non-redundant (LR/RL duplicates do not count); `is_concurrent_all` keeps the all-decoder diagnostic:
+            out_df['is_concurrent'] = out_df['is_concurrent_nonredundant']
+        if 'redundant_with' in out_df.columns:
+            redundant_with = out_df['redundant_with'].astype(object).where(out_df['redundant_with'].notna(), '').astype(str).str.strip()
+            out_df['is_redundant'] = redundant_with.str.len().gt(0) & (~redundant_with.str.lower().isin(('nan', 'none')))
+        if ('start_t' in out_df.columns) and ('end_t' in out_df.columns):
+            out_df['duration'] = pd.to_numeric(out_df['end_t'], errors='coerce') - pd.to_numeric(out_df['start_t'], errors='coerce')
+        if 'session_name' in out_df.columns:
+            session_parts = out_df['session_name'].astype(str).str.split('_', n=4, expand=True)
+            if session_parts.shape[1] >= 4:
+                out_df['animal'] = session_parts[1]
+                out_df['exper_name'] = session_parts[2]
+        out_df = cls.add_delta_aligned_time_columns(out_df, t_delta_dict=t_delta_dict)
+        return out_df
+
+
+    @classmethod
+    def add_delta_aligned_time_columns(cls, spatial_df: pd.DataFrame, t_delta_dict: Optional[Dict[str, Any]] = None) -> pd.DataFrame:
+        """Add ``delta_aligned_parent_start`` / ``delta_aligned_start_t`` / ``delta_aligned_end_t`` (``start - t_delta``).
+
+        Drops legacy synonym columns (``delta_rel_*`` / ``delta_t_rel_*``) and dedupes the column Index so names cannot accumulate.
+        """
+        out_df = spatial_df.copy() if spatial_df is not None else pd.DataFrame()
+        if len(out_df) < 1:
+            return out_df
+        out_df = out_df.loc[:, ~out_df.columns.duplicated(keep='last')]
+        drop_synonyms = [c for c in out_df.columns if (str(c).startswith('delta_rel_') or str(c).startswith('delta_t_rel_'))]
+        if len(drop_synonyms) > 0:
+            out_df = out_df.drop(columns=list(drop_synonyms))
+        if ('t_delta' not in out_df.columns) and (t_delta_dict is not None) and ('session_name' in out_df.columns):
+            def _lookup_t_delta(sess_name: str) -> float:
+                entry = t_delta_dict.get(str(sess_name), None)
+                if isinstance(entry, dict):
+                    raw = entry.get('t_delta', np.nan)
+                    return float(raw) if (raw is not None and np.isfinite(float(raw))) else np.nan
+                if (entry is not None) and np.isfinite(float(entry)):
+                    return float(entry)
+                return np.nan
+            out_df['t_delta'] = out_df['session_name'].astype(str).map(_lookup_t_delta)
+        if 't_delta' not in out_df.columns:
+            return out_df.loc[:, ~out_df.columns.duplicated(keep='last')]
+        t_delta_vals = pd.to_numeric(out_df['t_delta'], errors='coerce')
+        if 'parent_epoch_start' in out_df.columns:
+            out_df['delta_aligned_parent_start'] = pd.to_numeric(out_df['parent_epoch_start'], errors='coerce') - t_delta_vals
+        if 'start_t' in out_df.columns:
+            out_df['delta_aligned_start_t'] = pd.to_numeric(out_df['start_t'], errors='coerce') - t_delta_vals
+        if 'end_t' in out_df.columns:
+            out_df['delta_aligned_end_t'] = pd.to_numeric(out_df['end_t'], errors='coerce') - t_delta_vals
+        return out_df.loc[:, ~out_df.columns.duplicated(keep='last')]
+
+
+    @classmethod
+    def preview_epoch_df(cls, epoch_df: pd.DataFrame) -> pd.DataFrame:
+        """Reorder epoch preview so ``delta_aligned_*`` / identity cols appear first (figure underlabel matching)."""
+        if (epoch_df is None) or (len(epoch_df) < 1):
+            return epoch_df if epoch_df is not None else pd.DataFrame()
+        out_df = epoch_df.loc[:, ~epoch_df.columns.duplicated(keep='last')]
+        preferred = [
+            'epoch_idx', 'delta_aligned_parent_start', 'delta_aligned_start_t', 'delta_aligned_end_t',
+            'parent_epoch_start', 'parent_epoch_stop', 't_delta', 'joint_subsequence_idx', 'decoder_name', 'direction',
+            'start_t', 'end_t', 'start_bin', 'end_bin', 'n_member_bins', 'n_decoders_in_joint', 'n_decoders_in_joint_nonredundant', 'redundant_with', 'total_distance_traveled', 'track_coverage_score',
+            'displacement_cm', 'span_cm', 'duration_s', 'linear_fit_r',
+        ]
+        front = [c for c in preferred if c in out_df.columns]
+        rest = [c for c in out_df.columns if c not in front]
+        return out_df.loc[:, front + rest]
+
+
+    @classmethod
+    @function_attributes(short_name=None, tags=['plot', 'spatial', 'summary'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-12-08 19:15', related_items=[])
+    def plot_session_summaries(cls, spatial_df: pd.DataFrame, title_prefix: str = 'Spatial subsequences'):
+        """Histograms of concurrency, distance, coverage, and joint count per parent PBE. Returns ``(fig, axes)``.
+
+        ``algorithm='v2'`` tables (with ``displacement_cm``) get a 2x3 grid: the concurrency panel also outlines ``n_decoders_in_joint_nonredundant``,
+        and two extra panels show ``displacement_cm`` and ``|linear_fit_r|``. v2's ``total_distance_traveled`` is the member-bin path length.
+        """
+        import matplotlib.pyplot as plt
+
+        df = cls.enrich_spatial_df(spatial_df)
+        is_v2_table: bool = ('displacement_cm' in df.columns)
+        if is_v2_table:
+            fig, axes = plt.subplots(2, 3, figsize=(15.0, 7.0), constrained_layout=True)
+            ax_conc, ax_dist, ax_disp, ax_cov, ax_joint, ax_fit = axes.ravel()
+        else:
+            fig, axes = plt.subplots(2, 2, figsize=(10.5, 7.0), constrained_layout=True)
+            ax_conc, ax_dist, ax_cov, ax_joint = axes.ravel()
+        if len(df) < 1:
+            fig.suptitle(f'{title_prefix}: empty dataframe')
+            return fig, axes
+
+        if 'n_decoders_in_joint' in df.columns:
+            ax_conc.hist(pd.to_numeric(df['n_decoders_in_joint'], errors='coerce').dropna().to_numpy(dtype=float), bins=np.arange(0.5, 5.5, 1.0), color='C0', edgecolor='white', label='all decoders')
+        if 'n_decoders_in_joint_nonredundant' in df.columns:
+            ax_conc.hist(pd.to_numeric(df['n_decoders_in_joint_nonredundant'], errors='coerce').dropna().to_numpy(dtype=float), bins=np.arange(0.5, 5.5, 1.0), histtype='step', color='k', linewidth=1.5, label='non-redundant')
+            ax_conc.legend(fontsize=8, frameon=False)
+        ax_conc.set_title('n_decoders_in_joint')
+        ax_conc.set_xlabel('decoders in joint window (per decoder-row)')
+
+        if 'total_distance_traveled' in df.columns:
+            ax_dist.hist(pd.to_numeric(df['total_distance_traveled'], errors='coerce').dropna().to_numpy(dtype=float), bins=40, color='C1', edgecolor='white')
+        ax_dist.set_title('total_distance_traveled' + (' (path length)' if is_v2_table else ''))
+        ax_dist.set_xlabel('cm')
+
+        if is_v2_table:
+            ax_disp.hist(pd.to_numeric(df['displacement_cm'], errors='coerce').dropna().to_numpy(dtype=float), bins=40, color='C4', edgecolor='white')
+            ax_disp.set_title('displacement_cm (|last - first|)')
+            ax_disp.set_xlabel('cm')
+            if 'linear_fit_r' in df.columns:
+                ax_fit.hist(np.abs(pd.to_numeric(df['linear_fit_r'], errors='coerce').dropna().to_numpy(dtype=float)), bins=np.linspace(0.0, 1.0, 21), color='C5', edgecolor='white')
+            ax_fit.set_title('|linear_fit_r|')
+            ax_fit.set_xlabel('|r| of MAP vs time')
+
+        if 'track_coverage_score' in df.columns:
+            ax_cov.hist(pd.to_numeric(df['track_coverage_score'], errors='coerce').dropna().to_numpy(dtype=float), bins=40, color='C2', edgecolor='white')
+        ax_cov.set_title('track_coverage_score')
+
+        group_cols = [c for c in ['session_name', 'epoch_idx'] if c in df.columns]
+        if (len(group_cols) > 0) and ('joint_subsequence_idx' in df.columns):
+            joint_counts = df.groupby(group_cols, sort=False)['joint_subsequence_idx'].nunique()
+            ax_joint.hist(joint_counts.to_numpy(dtype=float), bins=np.arange(0.5, float(joint_counts.max()) + 1.5, 1.0), color='C3', edgecolor='white')
+        ax_joint.set_title('joint subsequences per parent PBE')
+        ax_joint.set_xlabel('n unique joint_subsequence_idx')
+        fig.suptitle(f'{title_prefix} ({len(df)} decoder-rows)')
+        return fig, axes
+
+
+    @classmethod
+    def epoch_rows(cls, spatial_df: pd.DataFrame, session_name: Optional[str] = None, epoch_idx: Optional[int] = None, joint_subsequence_idx: Optional[int] = None) -> pd.DataFrame:
+        """Filter spatial CSV rows to one session/epoch/joint window."""
+        df = spatial_df.copy() if spatial_df is not None else pd.DataFrame()
+        if len(df) < 1:
+            return df
+        if (session_name is not None) and ('session_name' in df.columns):
+            df = df[df['session_name'].astype(str) == str(session_name)]
+        if (epoch_idx is not None) and ('epoch_idx' in df.columns):
+            df = df[pd.to_numeric(df['epoch_idx'], errors='coerce').astype('Int64') == int(epoch_idx)]
+        if (joint_subsequence_idx is not None) and ('joint_subsequence_idx' in df.columns):
+            df = df[pd.to_numeric(df['joint_subsequence_idx'], errors='coerce').astype('Int64') == int(joint_subsequence_idx)]
+        return df.reset_index(drop=True)
+
+
+    @classmethod
+    def resolve_target_start_t_from_epoch_df(cls, epoch_df: pd.DataFrame, t_delta: Optional[float] = None) -> Optional[float]:
+        """Absolute wall-clock start for H5 matching: ``parent_epoch_start``, else ``start_t``, else ``delta_aligned_* + t_delta``."""
+        if (epoch_df is None) or (len(epoch_df) < 1):
+            return None
+        for col in ('parent_epoch_start', 'start_t', 'start'):
+            if col not in epoch_df.columns:
+                continue
+            vals = pd.to_numeric(epoch_df[col], errors='coerce').to_numpy(dtype=float)
+            finite_vals = vals[np.isfinite(vals)]
+            if len(finite_vals) > 0:
+                return float(np.nanmin(finite_vals))
+        ## END for col in ('parent_epoch_start', 'start_t', 'start')...
+
+        has_t_delta: bool = (t_delta is not None) and np.isfinite(float(t_delta))
+        for col in ('delta_aligned_parent_start', 'delta_aligned_start_t'):
+            if (not has_t_delta) or (col not in epoch_df.columns):
+                continue
+            vals = pd.to_numeric(epoch_df[col], errors='coerce').to_numpy(dtype=float)
+            finite_vals = vals[np.isfinite(vals)]
+            if len(finite_vals) > 0:
+                return float(np.nanmin(finite_vals) + float(t_delta))
+        ## END for col in ('delta_aligned_parent_start', 'delta_aligned_start_t')...
+
+        return None
+
+
+    @classmethod
+    def resolve_h5_epoch_idx_by_start_t(cls, out_dict: Dict[str, Any], target_start_t: float, epochs_name: str = 'ripple', decoder_names: Optional[List[str]] = None, start_tol_sec: float = 0.01) -> Tuple[int, float, float]:
+        """Nearest H5 epoch by ``time_bin_edges[0]`` via ``find_nearest_time`` (Nov 9 PosteriorPlottingDatasource pattern).
+
+        Returns ``(h5_epoch_idx, matched_start, matched_time_difference)``. Asserts if ``|dt| > start_tol_sec``.
+        """
+        from neuropy.utils.indexing_helpers import find_nearest_time
+
+        if (out_dict is None) or (not np.isfinite(float(target_start_t))):
+            raise ValueError(f'resolve_h5_epoch_idx_by_start_t: invalid out_dict/target_start_t={target_start_t!r}')
+        names = list(decoder_names) if (decoder_names is not None) else list(cls.DEFAULT_DECODER_NAMES)
+        edges_list = None
+        for decoder_name in names:
+            dec_blob = out_dict.get(decoder_name, {}).get(epochs_name, None)
+            if dec_blob is None:
+                continue
+            cand = dec_blob.get('time_bin_edges', None)
+            if (cand is not None) and (len(cand) > 0):
+                edges_list = cand
+                break
+        ## END for decoder_name in names...
+
+        if edges_list is None:
+            raise ValueError(f'resolve_h5_epoch_idx_by_start_t: no time_bin_edges for epochs_name={epochs_name!r}')
+        starts = np.full((len(edges_list),), np.nan, dtype=float)
+        for ei, edges in enumerate(edges_list):
+            if edges is None:
+                continue
+            arr = np.asarray(edges, dtype=float).reshape(-1)
+            if len(arr) > 0 and np.isfinite(arr[0]):
+                starts[ei] = float(arr[0])
+        ## END for ei, edges in enumerate(edges_list)...
+
+        finite_mask = np.isfinite(starts)
+        if not np.any(finite_mask):
+            raise ValueError(f'resolve_h5_epoch_idx_by_start_t: no finite epoch starts for epochs_name={epochs_name!r}')
+        ## DF path sorts; keep orig H5 index so sorted iloc maps back correctly:
+        starts_df = pd.DataFrame({'start': starts, 'orig_idx': np.arange(len(starts), dtype=int)})
+        starts_df = starts_df.loc[finite_mask].reset_index(drop=True)
+        _sorted_df, closest_iloc, closest_time, matched_time_difference = find_nearest_time(starts_df, target_time=float(target_start_t), time_column_name='start', max_allowed_deviation=None)
+        if closest_iloc is None:
+            raise ValueError(f'resolve_h5_epoch_idx_by_start_t: find_nearest_time returned no index for start_t={target_start_t}')
+        h5_epoch_idx = int(_sorted_df['orig_idx'].iloc[int(closest_iloc)])
+        matched_start = float(closest_time)
+        matched_dt = float(matched_time_difference)
+        assert abs(matched_dt) <= float(start_tol_sec), (
+            f'resolve_h5_epoch_idx_by_start_t: matched_time_difference={matched_dt} exceeds start_tol_sec={start_tol_sec} '
+            f'(start_t={float(target_start_t)}, matched_start={matched_start}, h5_epoch_idx={h5_epoch_idx})'
+        )
+        return h5_epoch_idx, matched_start, matched_dt
+
+
+    @classmethod
+    def extract_epoch_posteriors_from_h5_dict(cls, out_dict: Dict[str, Any], epoch_idx: Optional[int] = None, epochs_name: str = 'ripple', decoder_names: Optional[List[str]] = None,
+    target_start_t: Optional[float] = None, start_tol_sec: float = 0.01) -> Tuple[Dict[str, NDArray], NDArray, Dict[str, NDArray]]:
+        """Pull ``(n_pos, n_t)`` posteriors, shared time edges, and per-decoder x-edges for one ripple/laps epoch from an H5 load dict.
+
+        When ``target_start_t`` is provided, resolve via ``find_nearest_time`` + assert ``|dt|<=start_tol_sec`` (no ordinal fallback).
+        When ``target_start_t`` is None, use ordinal ``epoch_idx`` only.
+
+        Returns:
+            (posterior_by_decoder, time_bin_edges, x_edges_by_decoder)
+        """
+        resolved_idx: Optional[int] = None
+        if (target_start_t is not None) and np.isfinite(float(target_start_t)):
+            resolved_idx, matched_start, matched_dt = cls.resolve_h5_epoch_idx_by_start_t(out_dict, float(target_start_t), epochs_name=epochs_name, decoder_names=decoder_names, start_tol_sec=float(start_tol_sec))
+            print(f'H5 epoch resolved by find_nearest_time start_t≈{float(target_start_t):.6f} -> h5_epoch_idx={int(resolved_idx)} matched_start={float(matched_start):.6f} dt={float(matched_dt):+.6f}s' + (f' (csv epoch_idx={int(epoch_idx)})' if (epoch_idx is not None) else ''))
+        elif epoch_idx is not None:
+            resolved_idx = int(epoch_idx)
+        else:
+            return {}, np.asarray([], dtype=float), {}
+
+        names = list(decoder_names) if (decoder_names is not None) else list(cls.DEFAULT_DECODER_NAMES)
+        posterior_by_decoder: Dict[str, NDArray] = {}
+        time_bin_edges: Optional[NDArray] = None
+        x_edges_by_decoder: Dict[str, NDArray] = {}
+        for decoder_name in names:
+            dec_blob = out_dict.get(decoder_name, {}).get(epochs_name, None)
+            if dec_blob is None:
+                continue
+            p_list = dec_blob.get('p_x_given_n', None)
+            if (p_list is None) or (int(resolved_idx) >= len(p_list)):
+                continue
+            mat = np.asarray(p_list[int(resolved_idx)], dtype=float)
+            if mat.ndim == 3:
+                mat = np.squeeze(mat)
+            if mat.ndim != 2:
+                continue
+            posterior_by_decoder[decoder_name] = mat
+            if time_bin_edges is None:
+                edges_list = dec_blob.get('time_bin_edges', None)
+                if (edges_list is not None) and (int(resolved_idx) < len(edges_list)) and (edges_list[int(resolved_idx)] is not None):
+                    time_bin_edges = np.asarray(edges_list[int(resolved_idx)], dtype=float).reshape(-1)
+            n_pos = int(mat.shape[0])
+            x_edges_by_decoder[decoder_name] = np.linspace(0.0, float(max(n_pos, 1)), n_pos + 1)
+        ## END for decoder_name in names...
+
+        if time_bin_edges is None:
+            n_t = int(next(iter(posterior_by_decoder.values())).shape[1]) if (len(posterior_by_decoder) > 0) else 0
+            time_bin_edges = np.arange(n_t + 1, dtype=float)
+        return posterior_by_decoder, np.asarray(time_bin_edges, dtype=float), x_edges_by_decoder
+
+
+    @classmethod
+    def extract_epoch_pseudo2d_from_h5_dict(cls, out_dict: Dict[str, Any], target_start_t: float, epochs_name: str = 'ripple', pseudo2D_decoder_key: str = 'pseudo2D', start_tol_sec: float = 0.01) -> Optional[NDArray]:
+        """Stacked ``(4*n_x, n_t)`` raw Pseudo2D posterior (long_LR band at bottom) for the epoch matching ``target_start_t``, or None when the H5 has no Pseudo2D."""
+        dec_blob = out_dict.get(pseudo2D_decoder_key, {}).get(epochs_name, None) if (out_dict is not None) else None
+        ## H5 ``p_x_given_n`` is the context-summed x-marginal ``(n_x, T)``; the true ``(n_x, 4, T)`` pseudo2D is only in ``p_x_given_n_full``:
+        p_list = dec_blob.get('p_x_given_n_full', None) if (dec_blob is not None) else None
+        if (p_list is None) or (len(p_list) < 1):
+            return None
+        resolved_idx, _matched_start, _matched_dt = cls.resolve_h5_epoch_idx_by_start_t(out_dict, float(target_start_t), epochs_name=epochs_name, decoder_names=[pseudo2D_decoder_key], start_tol_sec=float(start_tol_sec))
+        if int(resolved_idx) >= len(p_list):
+            return None
+        arr = np.asarray(p_list[int(resolved_idx)], dtype=float)
+        if arr.ndim != 3:
+            return None
+        ## Prefer (n_x, n_ctx, T); fall back to (n_x, T, n_ctx):
+        if arr.shape[1] == 4:
+            return np.concatenate([arr[:, ci, :] for ci in range(4)], axis=0)
+        if arr.shape[2] == 4:
+            return np.concatenate([arr[:, :, ci] for ci in range(4)], axis=0)
+        return None
+
+
+    @classmethod
+    @function_attributes(short_name=None, tags=['plot', 'spatial', 'overlay'], input_requires=[], output_provides=[], uses=['SpatialSubsequenceExtraction._draw_pseudo2d_context_export_rows'], used_by=[], creation_date='2026-12-08 19:15', related_items=[])
+    def plot_parent_pbe_with_overlays(cls, session_name: str, epoch_idx: int, spatial_df: pd.DataFrame, posterior_by_decoder: Dict[str, NDArray],
+    time_bin_edges: NDArray, x_edges_by_decoder: Optional[Dict[str, NDArray]] = None, decoder_names: Optional[List[str]] = None, ax=None, title: Optional[str] = None, pseudo2d_mat: Optional[NDArray] = None, axes_height_scale: float = 0.25,
+    debug_subsequence_params: bool = False, subsequence_debug: Optional[Dict[str, Any]] = None):
+        """4-row posterior imshow for one parent PBE with joint-subsequence window overlays from the CSV.
+
+        Optional ``pseudo2d_mat`` (stacked ``(4*n_x, n_t)``) adds a bottom row styled like the batch ``*_spatial_subsequences.png`` pseudo2D raw row.
+        ``debug_subsequence_params=True`` with ``subsequence_debug`` (the ``extract_spatial_subsequences(..., return_debug=True)`` dict) adds per-bin exclusion washes/codes,
+        max-jump split lines, a legend, and a parameter strip explaining why each bin is in or out.
+        """
+        import matplotlib.pyplot as plt
+        import matplotlib.transforms as mtransforms
+        from matplotlib.patches import Rectangle
+
+        epoch_df = cls.epoch_rows(spatial_df, session_name=session_name, epoch_idx=epoch_idx)
+        has_debug: bool = bool(debug_subsequence_params) and (subsequence_debug is not None) and ('reason_by_decoder' in subsequence_debug)
+        names = list(decoder_names) if (decoder_names is not None) else [n for n in cls.DEFAULT_DECODER_NAMES if n in posterior_by_decoder]
+        if len(names) < 1:
+            names = list(posterior_by_decoder.keys())
+        if len(names) < 1:
+            print(f'plot_parent_pbe_with_overlays: no posteriors for session={session_name} epoch_idx={epoch_idx}')
+            return None, None
+
+        has_pseudo2d: bool = (pseudo2d_mat is not None) and (np.ndim(pseudo2d_mat) == 2) and (int(np.shape(pseudo2d_mat)[1]) > 0)
+        n_rows: int = len(names) + (1 if has_pseudo2d else 0) + (1 if has_debug else 0)
+        ## Pseudo2D / 4-context row is 6.5x each 1D posterior row (2x the prior 3.25 ratio):
+        pseudo2d_height_ratio: float = 6.5
+        height_ratios = [1.0] * len(names) + ([pseudo2d_height_ratio] if has_pseudo2d else [])
+        base_fig_h: float = float(axes_height_scale) * (1.35 * len(names) + ((1.35 * pseudo2d_height_ratio) if has_pseudo2d else 0.0)) + 1.2
+        ## Debug legend + 7-line param strip needs a fixed ~2.4in; scale its ratio so the posterior rows keep their non-debug height:
+        debug_info_height_in: float = 2.4 if has_debug else 0.0
+        if has_debug:
+            height_ratios.append(float(sum(height_ratios)) * debug_info_height_in / max(base_fig_h - 1.0, 0.5))
+        fig, axes = plt.subplots(n_rows, 1, figsize=(11.0, base_fig_h + debug_info_height_in), sharex=(not has_debug), constrained_layout=True, gridspec_kw=dict(height_ratios=height_ratios))
+        all_axes_arr = np.atleast_1d(axes)
+        ax_debug_info = None
+        if has_debug:
+            ax_debug_info = all_axes_arr[-1]
+            all_axes_arr = all_axes_arr[:-1]
+            for _shared_ax in all_axes_arr[1:]:
+                _shared_ax.sharex(all_axes_arr[0])
+            ## END for _shared_ax in all_axes_arr[1:]...
+        axes_arr = all_axes_arr[:len(names)]
+        cmap_tab = plt.get_cmap('tab10')
+        joint_ids = sorted(pd.to_numeric(epoch_df['joint_subsequence_idx'], errors='coerce').dropna().unique().astype(int).tolist()) if ('joint_subsequence_idx' in epoch_df.columns) else []
+        joint_color = {jid: cmap_tab(i % 10) for i, jid in enumerate(joint_ids)}
+
+        ## Top→bottom reversed so 1D rows match the pseudo2D bands (origin='lower', long_LR at bottom):
+        display_names_top_to_bottom: List[str] = list(reversed(names))
+        for ax_i, decoder_name in zip(axes_arr, display_names_top_to_bottom):
+            mat = np.asarray(posterior_by_decoder.get(decoder_name, np.zeros((1, 0))), dtype=float)
+            if mat.ndim != 2:
+                mat = np.zeros((1, 0), dtype=float)
+            ax_i.imshow(mat, origin='lower', aspect='auto', interpolation='nearest', cmap='gray_r', vmin=0.0)
+            ax_i.set_ylabel(cls.DECODER_DISPLAY_NAME_DICT.get(str(decoder_name), str(decoder_name)), fontsize=8, color=cls.DECODER_COLOR_DICT.get(str(decoder_name), 'black'), fontweight='bold')
+            ax_i.tick_params(labelsize=7)
+            for edge_x in (np.arange(mat.shape[1] + 1, dtype=float) - 0.5):
+                ax_i.axvline(edge_x, color='grey', linestyle='--', linewidth=0.5, alpha=0.6, zorder=1)
+            ## END for edge_x in (np.arange(mat.shape[1] + 1, dtype=float) - 0.5)...
+
+            dec_rows = epoch_df[epoch_df['decoder_name'].astype(str) == str(decoder_name)] if ('decoder_name' in epoch_df.columns) else epoch_df.iloc[0:0]
+            for _, row in dec_rows.iterrows():
+                start_bin = int(row['start_bin']) if np.isfinite(row.get('start_bin', np.nan)) else None
+                end_bin = int(row['end_bin']) if np.isfinite(row.get('end_bin', np.nan)) else None
+                if (start_bin is None) or (end_bin is None) or (end_bin < start_bin):
+                    continue
+                jid = int(row['joint_subsequence_idx']) if np.isfinite(row.get('joint_subsequence_idx', np.nan)) else -1
+                color = joint_color.get(jid, 'white')
+                ax_i.axvspan(start_bin - 0.5, end_bin + 0.5, color=color, alpha=0.22, linewidth=0)
+                ## Solid black outline (full row height) marks the final detected subsequence apart from the debug-colored bins:
+                ax_i.add_patch(Rectangle((start_bin - 0.5, 0.0), float(end_bin - start_bin + 1), 1.0, transform=mtransforms.blended_transform_factory(ax_i.transData, ax_i.transAxes), fill=False, edgecolor='black', linewidth=1.6, zorder=26, clip_on=False))
+                direction = int(row['direction']) if np.isfinite(row.get('direction', np.nan)) else 0
+                n_joint = int(row['n_decoders_in_joint']) if np.isfinite(row.get('n_decoders_in_joint', np.nan)) else 1
+                ax_i.text(0.5 * (start_bin + end_bin), mat.shape[0] - 1, f'j{jid} d{direction:+d} n{n_joint}', color='black', fontsize=6, ha='center', va='top')
+            ## END for _, row in dec_rows.iterrows()...
+
+            if has_debug:
+                cls._draw_subsequence_debug_marks(ax_i, decoder_name=str(decoder_name), subsequence_debug=subsequence_debug, n_pos=int(mat.shape[0]))
+
+        ## END for ax_i, decoder_name in zip(axes_arr, display_names_top_to_bottom)...
+
+        if has_pseudo2d:
+            from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import SpatialSubsequenceExtraction
+            ax_raw = all_axes_arr[-1]
+            raw_mat = np.asarray(pseudo2d_mat, dtype=float)
+            n_t: int = int(raw_mat.shape[1])
+            SpatialSubsequenceExtraction._draw_pseudo2d_context_export_rows(ax_raw, None, raw_mat, None, n_t, is_first_chunk=True, is_last_chunk=True, member_mask=None, pseudo2d_mode='viridis', pseudo2d_seam_color='white', pseudo2d_label_color='white')
+            ## Export draws on [0, n_t]; shift to the 1D rows' bin-centered [-0.5, n_t - 0.5] so the shared x stays aligned:
+            for an_img in ax_raw.get_images():
+                _x0, _x1, _y0, _y1 = an_img.get_extent()
+                an_img.set_extent((-0.5, float(n_t) - 0.5, _y0, _y1))
+            ## END for an_img in ax_raw.get_images()...
+
+            ax_raw.set_xlim(-0.5, float(n_t) - 0.5)
+            ax_raw.tick_params(axis='x', which='both', bottom=True, labelbottom=True, labelsize=7)
+        all_axes_arr[-1].set_xlabel('time bin index')
+        if has_debug:
+            for _inner_ax in all_axes_arr[:-1]:
+                _inner_ax.tick_params(axis='x', which='both', labelbottom=False)
+            ## END for _inner_ax in all_axes_arr[:-1]...
+            cls._draw_subsequence_debug_info_panel(ax_debug_info, subsequence_debug=subsequence_debug)
+        fig.suptitle(title or f'{session_name} epoch_idx={int(epoch_idx)} ({len(epoch_df)} CSV rows, {len(joint_ids)} joint)')
+        return fig, all_axes_arr
+
+
+    @classmethod
+    def _contiguous_code_runs(cls, codes: NDArray) -> List[Tuple[str, int, int]]:
+        """``(code, start_bin, end_bin_inclusive)`` for each maximal run of identical codes."""
+        out: List[Tuple[str, int, int]] = []
+        n = int(len(codes))
+        i = 0
+        while i < n:
+            j = i
+            while ((j + 1) < n) and (str(codes[j + 1]) == str(codes[i])):
+                j += 1
+            out.append((str(codes[i]), int(i), int(j)))
+            i = j + 1
+        ## END while i < n...
+        return out
+
+
+    @classmethod
+    def _draw_subsequence_debug_marks(cls, ax, decoder_name: str, subsequence_debug: Dict[str, Any], n_pos: int) -> None:
+        """Per-decoder exclusion washes + one stroked reason code per contiguous excluded run, and max-jump split lines with Δcm labels.
+
+        Styles mirror ``SubsequencesPartitioningResult._debug_plot_time_bins_multiple`` (intrusion red @ alpha 0.15, yellow ':' lw=2 direction/jump lines, stroked labels).
+        """
+        import matplotlib.transforms as mtransforms
+        from neuropy.utils.matplotlib_helpers import add_text_with_stroke
+
+        reason = subsequence_debug.get('reason_by_decoder', {}).get(decoder_name, None)
+        if reason is None:
+            return
+        x_data_y_axes = mtransforms.blended_transform_factory(ax.transData, ax.transAxes)
+        ## White stroke: the colored outline from the white-background heuristic plot vanishes on gray_r
+        _label_kwargs = dict(stroke_alpha=0.8, strokewidth=1.5, stroke_foreground='w', text_foreground='black', ha='center', va='bottom', text_prop_kwargs=dict(transform=x_data_y_axes, zorder=30, clip_on=True))
+        for code, start_bin, end_bin in cls._contiguous_code_runs(np.asarray(reason, dtype=object)):
+            if code == 'kept':
+                continue
+            color = cls.BIN_REASON_COLOR_DICT.get(code, 'red')
+            ax.axvspan(float(start_bin) - 0.5, float(end_bin) + 0.5, facecolor=color, alpha=0.15, linewidth=0, zorder=0.5)
+            add_text_with_stroke(ax, text=str(code), x_pos=0.5 * float(start_bin + end_bin), y_pos=0.03, font_size=7.5, **_label_kwargs)
+        ## END for code, start_bin, end_bin in cls._contiguous_code_runs(...)...
+
+        for jump_bin, delta_cm in subsequence_debug.get('jump_splits_by_decoder', {}).get(decoder_name, []):
+            ax.axvline(float(jump_bin) - 0.5, color='yellow', linestyle=':', linewidth=2, zorder=22)
+            add_text_with_stroke(ax, text=f'Δ{float(delta_cm):+.0f}cm', x_pos=float(jump_bin) - 0.5, y_pos=0.55, font_size=6, **_label_kwargs)
+        ## END for jump_bin, delta_cm in ...
+
+
+    @classmethod
+    def _format_subsequence_params_lines(cls, params: Dict[str, Any]) -> List[str]:
+        """Human-readable parameter strip lines: live PLI formula, gate, and each constraint with its meaning."""
+        p = dict(params or {})
+        w_s, w_l = float(p.get('w_sharpness', 0.4)), float(p.get('w_locality', 0.6))
+        sigma = p.get('sigma_tolerated_track_length_percent', None)
+        sigma_str = f'{float(sigma):.2f}' if (sigma is not None) else 'default'
+        lines = [
+            f'PLI score = {w_s:.2f} × sharpness + {w_l:.2f} × locality   (sum {w_s + w_l:.2f})   gate: score ≥ {float(p.get("position_like_score_cutoff", 0.55)):.2f}   σ = {sigma_str} × track length   noise floor = {float(p.get("noise_threshold_percent", 0.02)):.2f} × peak',
+        ]
+        for k in ['same_thresh_cm', 'max_jump_distance_cm', 'max_ignore_bins', 'max_stationary_bins', 'min_moving_bins', 'max_bridge_bins']:
+            if k in p:
+                lines.append(f'{k} = {p[k]}  —  {cls.SUBSEQUENCE_PARAM_DESCRIPTIONS.get(k, "")}')
+        ## END for k in [...]...
+        v2_on = {k: v for k, v in p.items() if (k in ('max_stationary_duration_s', 'min_spikes_per_bin', 'min_active_cells_per_bin', 'min_mass_share', 'max_speed_cm_per_s', 'min_displacement_cm', 'min_duration_s', 'min_abs_linear_fit_r', 'min_joint_overlap_frac')) and (v is not None)}
+        if len(v2_on) > 0:
+            lines.append('v2 optional gates ON: ' + ', '.join(f'{k} = {v}' for k, v in v2_on.items()))
+        return lines
+
+
+    @classmethod
+    def _draw_subsequence_debug_info_panel(cls, ax, subsequence_debug: Dict[str, Any]) -> None:
+        """Proxy legend (``_draw_partition_plot_legend`` style) + parameter strip on an axis-off row."""
+        from matplotlib.lines import Line2D
+        from matplotlib.patches import Patch
+        from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import SpatialSubsequenceExtraction
+
+        ax.axis('off')
+        legend_codes = ['pli', 'stat', 'short', 'trv', 'intr']
+        if str(subsequence_debug.get('algorithm', 'v1')) == 'v2': ## v2: add the extra codes that occur in this epoch
+            present = set()
+            for reason_arr in subsequence_debug.get('reason_by_decoder', {}).values():
+                present.update(str(v) for v in np.asarray(reason_arr, dtype=object).reshape(-1))
+            legend_codes += [k for k in ['blip', 'spk', 'mass', 'dur', 'disp', 'fit'] if k in present]
+        handles = [Patch(facecolor=cls.BIN_REASON_COLOR_DICT.get(k, 'red'), alpha=0.15 * 2.0, edgecolor='none', label=f'{k}: {SpatialSubsequenceExtraction.BIN_REASON_DESCRIPTIONS.get(k, k)}') for k in legend_codes]
+        handles.append(Patch(facecolor=(0.12, 0.47, 0.71, 0.22), edgecolor='black', linewidth=1.6, label='kept run (joint j#, direction d±, n decoders)'))
+        handles.append(Line2D([0], [0], color='yellow', linestyle=':', linewidth=2, label='step > max_jump_distance_cm (Δcm)'))
+        handles.append(Line2D([0], [0], color='grey', linestyle='--', linewidth=0.5, label='Time bin edges'))
+        ax.legend(handles=handles, loc='upper left', bbox_to_anchor=(0.0, 1.0), frameon=False, fontsize=8, handlelength=2.5, borderaxespad=0.0, ncol=2)
+        params_lines = cls._format_subsequence_params_lines(subsequence_debug.get('params', {}))
+        ax.text(0.0, 0.0, '\n'.join(params_lines), transform=ax.transAxes, fontsize=7, ha='left', va='bottom', family='monospace')
+
+
+    @classmethod
+    @function_attributes(short_name=None, tags=['plot', 'spatial', 'steps'], input_requires=[], output_provides=[], uses=['SpatialSubsequenceExtraction.save_steps_png'], used_by=[], creation_date='2026-12-08 19:15', related_items=[])
+    def show_steps_for_epoch(cls, posterior_by_decoder: Dict[str, NDArray], x_edges_by_decoder: Dict[str, NDArray], time_bin_edges: NDArray,
+    parent_epoch_start: float, parent_epoch_stop: float, epoch_idx: int, out_path: Optional[Union[str, Path]] = None, display: bool = True, **extract_kwargs) -> Optional[str]:
+        """Write (and optionally display) the SpatialSubsequenceExtraction step explainer for one parent PBE."""
+        from IPython.display import display as ipy_display, Image as IpyImage
+        from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import SpatialSubsequenceExtraction
+
+        if out_path is None:
+            out_path = Path('.').resolve().joinpath(f'_spatial_subsequence_steps_epoch{int(epoch_idx)}.png')
+        out_path = Path(out_path)
+        saved = SpatialSubsequenceExtraction.save_steps_png(posterior_by_decoder=posterior_by_decoder, x_edges_by_decoder=x_edges_by_decoder, time_bin_edges=time_bin_edges, parent_epoch_start=float(parent_epoch_start), parent_epoch_stop=float(parent_epoch_stop), epoch_idx=int(epoch_idx), out_path=out_path, **extract_kwargs)
+        if (saved is not None) and bool(display):
+            try:
+                ipy_display(IpyImage(filename=str(saved)))
+            except Exception as e:
+                print(f'show_steps_for_epoch: saved {saved} but display failed: {e}')
+        return saved
+
+
+    @classmethod
+    def find_decoded_posteriors_h5_for_session(cls, collected_outputs_directory: Path, session_name: str, preferred_tbin: float = 0.025, cuttoff_date: Optional[datetime] = None) -> Optional[Path]:
+        """Most-recent `(decoded_posteriors)_tbin-*` H5 matching ``session_name`` under collected_outputs."""
+        collected_outputs_directory = Path(collected_outputs_directory).resolve()
+        if not collected_outputs_directory.exists():
+            return None
+        session_token = str(session_name).replace('-', '_')
+        candidates: List[Tuple[Path, float, datetime]] = []
+        for a_path in sorted(collected_outputs_directory.glob('*(decoded_posteriors)*.h5')):
+            stem = a_path.stem
+            if (session_name not in stem) and (session_token not in stem.replace('-', '_')):
+                continue
+            tbin_match = re.search(r'_tbin-([0-9.]+)', stem)
+            tbin_val = float(tbin_match.group(1)) if (tbin_match is not None) else np.nan
+            date_match = re.match(r'^(\d{4}-\d{2}-\d{2})', stem)
+            export_dt = datetime.strptime(str(date_match.group(1)), '%Y-%m-%d') if (date_match is not None) else None
+            if (cuttoff_date is not None) and (export_dt is not None) and (export_dt < cuttoff_date):
+                continue
+            candidates.append((a_path, tbin_val, export_dt or datetime.min))
+        ## END for a_path in sorted(...)...
+
+        if len(candidates) < 1:
+            return None
+        preferred = [c for c in candidates if np.isfinite(c[1]) and np.isclose(float(c[1]), float(preferred_tbin), atol=1e-9)]
+        pool = preferred if (len(preferred) > 0) else candidates
+        pool = sorted(pool, key=lambda row: row[2], reverse=True)
+        return Path(pool[0][0])
+
+
+    @classmethod
+    def export_epoch_example_bundle(cls, out_dir: Union[str, Path], spatial_df: pd.DataFrame, collected_outputs_directory: Union[str, Path], session_name: str, epoch_idx: int,
+            preferred_tbin: float = 0.025, cuttoff_date: Optional[datetime] = None, t_delta_dict: Optional[Dict[str, Any]] = None, xbin: Optional[NDArray] = None,
+            start_tol_sec: float = 0.01, recompute: bool = True, subsequence_params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Export one browser epoch (CSV rows + H5 posteriors ± V2 recompute) into a standalone folder. Same load path as ``build_epoch_browser_widget``.
+
+        Writes ``meta.json``, ``epoch_spatial_subsequences.csv``, ``posteriors.npz``, and when ``recompute=True`` also ``recomputed_spatial_subsequences.csv`` + ``subsequence_debug.pkl``.
+        Reload with ``load_epoch_example_bundle(out_dir)``.
+        """
+        import json
+        import pickle
+        from pyphoplacecellanalysis.Pho2D.data_exporting import PosteriorExporting
+        from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import SpatialSubsequenceExtraction
+
+        out_dir = Path(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        epoch_df = cls.epoch_rows(cls.add_delta_aligned_time_columns(spatial_df.copy(), t_delta_dict=t_delta_dict), session_name=session_name, epoch_idx=int(epoch_idx))
+        if len(epoch_df) < 1:
+            raise ValueError(f'export_epoch_example_bundle: no CSV rows for session={session_name!r} epoch_idx={int(epoch_idx)}')
+        h5_path = cls.find_decoded_posteriors_h5_for_session(collected_outputs_directory, session_name=session_name, preferred_tbin=preferred_tbin, cuttoff_date=cuttoff_date)
+        if h5_path is None:
+            raise FileNotFoundError(f'export_epoch_example_bundle: no (decoded_posteriors) H5 for session={session_name!r} tbin={preferred_tbin}')
+        out_dict, _meta = PosteriorExporting.load_decoded_posteriors_from_HDF5(load_path=h5_path, debug_print=False)
+        _sess_t_delta = cls._resolve_sess_t_delta(epoch_df, session_name=session_name, t_delta_dict=t_delta_dict)
+        target_start_t = cls.resolve_target_start_t_from_epoch_df(epoch_df, t_delta=_sess_t_delta)
+        if (target_start_t is None) or (not np.isfinite(float(target_start_t))):
+            raise ValueError(f'export_epoch_example_bundle: no resolvable wall-clock start_t for session={session_name!r} epoch_idx={int(epoch_idx)}')
+        posterior_by_decoder, time_bin_edges, x_edges_by_decoder = cls.extract_epoch_posteriors_from_h5_dict(out_dict, epoch_idx=int(epoch_idx), epochs_name='ripple', target_start_t=float(target_start_t), start_tol_sec=float(start_tol_sec))
+        if len(posterior_by_decoder) < 1:
+            raise ValueError(f'export_epoch_example_bundle: H5 had no ripple posteriors for epoch_idx={int(epoch_idx)} start_t={float(target_start_t):.6f}')
+        if xbin is not None:
+            x_edges_by_decoder = {k: np.asarray(xbin, dtype=float) for k in posterior_by_decoder.keys()}
+            xbin_arr = np.asarray(xbin, dtype=float)
+        else:
+            xbin_arr = np.asarray(next(iter(x_edges_by_decoder.values())), dtype=float)
+        try:
+            pseudo2d_mat = cls.extract_epoch_pseudo2d_from_h5_dict(out_dict, target_start_t=float(target_start_t), epochs_name='ripple', start_tol_sec=float(start_tol_sec))
+        except Exception:
+            pseudo2d_mat = None
+        parent_start = float(pd.to_numeric(epoch_df['parent_epoch_start'], errors='coerce').iloc[0]) if ('parent_epoch_start' in epoch_df.columns) else float(time_bin_edges[0])
+        parent_stop = float(pd.to_numeric(epoch_df['parent_epoch_stop'], errors='coerce').iloc[0]) if ('parent_epoch_stop' in epoch_df.columns) else float(time_bin_edges[-1])
+        active_params: Dict[str, Any] = dict(SpatialSubsequenceExtraction.DEFAULT_SUBSEQUENCE_PARAMS) | dict(subsequence_params or {})
+        if ('algorithm' not in active_params) and ('algorithm' in epoch_df.columns) and (epoch_df['algorithm'].astype(str) == 'v2').all():
+            active_params['algorithm'] = 'v2'
+        recomputed_df = None
+        subsequence_debug = None
+        if bool(recompute):
+            recomputed_df, subsequence_debug = SpatialSubsequenceExtraction.extract_spatial_subsequences(posterior_by_decoder, x_edges_by_decoder, time_bin_edges, parent_epoch_start=parent_start, parent_epoch_stop=parent_stop, epoch_idx=int(epoch_idx), return_debug=True, **active_params)
+            recomputed_df = recomputed_df.copy()
+            recomputed_df['session_name'] = str(session_name)
+
+        csv_path = out_dir / 'epoch_spatial_subsequences.csv'
+        epoch_df.to_csv(csv_path, index=False)
+        npz_kwargs: Dict[str, Any] = {'time_bin_edges': np.asarray(time_bin_edges, dtype=float), 'xbin': xbin_arr}
+        for decoder_name, mat in posterior_by_decoder.items():
+            npz_kwargs[f'posterior__{decoder_name}'] = np.asarray(mat, dtype=float)
+        ## END for decoder_name, mat in posterior_by_decoder.items()...
+        if pseudo2d_mat is not None:
+            npz_kwargs['pseudo2d_mat'] = np.asarray(pseudo2d_mat, dtype=float)
+        npz_path = out_dir / 'posteriors.npz'
+        np.savez_compressed(npz_path, **npz_kwargs)
+        recomputed_csv_path = None
+        debug_pkl_path = None
+        if recomputed_df is not None:
+            recomputed_csv_path = out_dir / 'recomputed_spatial_subsequences.csv'
+            recomputed_df.to_csv(recomputed_csv_path, index=False)
+        if subsequence_debug is not None:
+            debug_pkl_path = out_dir / 'subsequence_debug.pkl'
+            with open(debug_pkl_path, 'wb') as f:
+                pickle.dump(subsequence_debug, f, protocol=pickle.HIGHEST_PROTOCOL)
+        meta = {
+            'session_name': str(session_name), 'epoch_idx': int(epoch_idx), 'preferred_tbin': float(preferred_tbin),
+            'start_tol_sec': float(start_tol_sec), 'target_start_t': float(target_start_t), 't_delta': (float(_sess_t_delta) if (_sess_t_delta is not None) else None),
+            'parent_epoch_start': float(parent_start), 'parent_epoch_stop': float(parent_stop),
+            'h5_path': str(h5_path), 'decoder_names': list(posterior_by_decoder.keys()),
+            'has_pseudo2d': bool(pseudo2d_mat is not None), 'recompute': bool(recompute), 'subsequence_params': active_params,
+            'files': {
+                'epoch_spatial_subsequences_csv': csv_path.name, 'posteriors_npz': npz_path.name,
+                'recomputed_spatial_subsequences_csv': (recomputed_csv_path.name if recomputed_csv_path is not None else None),
+                'subsequence_debug_pkl': (debug_pkl_path.name if debug_pkl_path is not None else None),
+            },
+        }
+        meta_path = out_dir / 'meta.json'
+        with open(meta_path, 'w', encoding='utf-8') as f:
+            json.dump(meta, f, indent=2, sort_keys=True, default=str)
+        return {'out_dir': out_dir, 'meta': meta, 'epoch_df': epoch_df, 'recomputed_df': recomputed_df, 'posterior_by_decoder': posterior_by_decoder, 'time_bin_edges': time_bin_edges, 'x_edges_by_decoder': x_edges_by_decoder, 'pseudo2d_mat': pseudo2d_mat, 'subsequence_debug': subsequence_debug}
+
+
+    @classmethod
+    def load_epoch_example_bundle(cls, out_dir: Union[str, Path]) -> Dict[str, Any]:
+        """Reload a folder written by ``export_epoch_example_bundle``."""
+        import json
+        import pickle
+
+        out_dir = Path(out_dir)
+        with open(out_dir / 'meta.json', 'r', encoding='utf-8') as f:
+            meta = json.load(f)
+        epoch_df = pd.read_csv(out_dir / 'epoch_spatial_subsequences.csv')
+        npz = np.load(out_dir / 'posteriors.npz', allow_pickle=False)
+        time_bin_edges = np.asarray(npz['time_bin_edges'], dtype=float)
+        xbin = np.asarray(npz['xbin'], dtype=float)
+        posterior_by_decoder = {str(k).split('posterior__', 1)[1]: np.asarray(npz[k], dtype=float) for k in npz.files if str(k).startswith('posterior__')}
+        x_edges_by_decoder = {name: xbin for name in posterior_by_decoder.keys()}
+        pseudo2d_mat = np.asarray(npz['pseudo2d_mat'], dtype=float) if ('pseudo2d_mat' in npz.files) else None
+        recomputed_df = None
+        recomputed_name = (meta.get('files') or {}).get('recomputed_spatial_subsequences_csv')
+        if recomputed_name and (out_dir / str(recomputed_name)).exists():
+            recomputed_df = pd.read_csv(out_dir / str(recomputed_name))
+        subsequence_debug = None
+        debug_name = (meta.get('files') or {}).get('subsequence_debug_pkl')
+        if debug_name and (out_dir / str(debug_name)).exists():
+            with open(out_dir / str(debug_name), 'rb') as f:
+                subsequence_debug = pickle.load(f)
+        return {'out_dir': out_dir, 'meta': meta, 'epoch_df': epoch_df, 'recomputed_df': recomputed_df, 'posterior_by_decoder': posterior_by_decoder, 'time_bin_edges': time_bin_edges, 'xbin': xbin, 'x_edges_by_decoder': x_edges_by_decoder, 'pseudo2d_mat': pseudo2d_mat, 'subsequence_debug': subsequence_debug}
+
+
+    @classmethod
+    def _resolve_sess_t_delta(cls, epoch_df: pd.DataFrame, session_name: str, t_delta_dict: Optional[Dict[str, Any]] = None) -> Optional[float]:
+        """Prefer ``epoch_df['t_delta']``; else ``t_delta_dict[session]['t_delta']`` (or scalar entry)."""
+        if (epoch_df is not None) and (len(epoch_df) > 0) and ('t_delta' in epoch_df.columns):
+            raw = pd.to_numeric(epoch_df['t_delta'], errors='coerce').iloc[0]
+            if np.isfinite(raw):
+                return float(raw)
+        if t_delta_dict is None:
+            return None
+        entry = t_delta_dict.get(str(session_name), None)
+        if isinstance(entry, dict):
+            raw = entry.get('t_delta', None)
+            if (raw is not None) and np.isfinite(float(raw)):
+                return float(raw)
+            return None
+        if (entry is not None) and np.isfinite(float(entry)):
+            return float(entry)
+        return None
+
+
+    @classmethod
+    @function_attributes(short_name=None, tags=['widget', 'spatial', 'plotly', 'interactive'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-12-09 10:30', related_items=[])
+    def build_interactive_spatial_filter_widget(cls, spatial_df: pd.DataFrame, display: bool = True, empty_message: str = 'Skip interactive spatial filter: empty all_sessions_spatial_subsequences_df'):
+        """ipywidgets + Plotly scatter filter for spatial-subsequence CSVs. Returns ``(ui, state)`` with ``state['filtered_df']`` updated on change."""
+        import ipywidgets as widgets
+        from IPython.display import display as ipy_display, clear_output
+        import plotly.express as px
+
+        state: Dict[str, Any] = {'filtered_df': (spatial_df.copy() if spatial_df is not None else pd.DataFrame())}
+        if (spatial_df is None) or (len(spatial_df) < 1):
+            print(empty_message)
+            return None, state
+
+        _spatial_plot_df = spatial_df.copy()
+        _session_options = sorted(_spatial_plot_df['session_name'].astype(str).unique().tolist()) if ('session_name' in _spatial_plot_df.columns) else []
+        session_select = widgets.SelectMultiple(options=_session_options, value=tuple(_session_options), description='sessions', layout=widgets.Layout(width='70%', height='120px'))
+        _has_nonred_conc: bool = ('is_concurrent_nonredundant' in _spatial_plot_df.columns)
+        concurrent_only = widgets.Checkbox(value=False, description=('is_concurrent_nonredundant only' if _has_nonred_conc else 'is_concurrent only (n_decoders_in_joint>1)'))
+        hide_redundant = widgets.Checkbox(value=bool('is_redundant' in _spatial_plot_df.columns), description='hide v2 redundant runs (redundant_with)', disabled=('is_redundant' not in _spatial_plot_df.columns))
+        direction_select = widgets.Dropdown(options=[('any', None), ('+1', 1), ('-1', -1)], value=None, description='direction')
+        x_col_options = [c for c in ['delta_aligned_parent_start', 'parent_epoch_start', 'start_t'] if c in _spatial_plot_df.columns]
+        y_col_options = [c for c in ['track_coverage_score', 'displacement_cm', 'span_cm', 'total_distance_traveled', 'n_member_bins', 'n_decoders_in_joint_nonredundant', 'n_decoders_in_joint', 'duration_s', 'speed_cm_per_s', 'linear_fit_r', 'max_step_cm', 'mean_pli_score', 'mean_mass_share'] if c in _spatial_plot_df.columns]
+        x_col_dd = widgets.Dropdown(options=x_col_options or ['start_t'], value=(x_col_options[0] if len(x_col_options) else 'start_t'), description='x')
+        y_col_dd = widgets.Dropdown(options=y_col_options or ['track_coverage_score'], value=(y_col_options[0] if len(y_col_options) else 'track_coverage_score'), description='y')
+        color_col_dd = widgets.Dropdown(options=[c for c in ['decoder_name', 'animal', 'session_name', 'direction', 'is_concurrent', 'is_concurrent_nonredundant', 'is_concurrent_all', 'is_redundant'] if c in _spatial_plot_df.columns] or ['decoder_name'], description='color')
+        plot_out = widgets.Output()
+
+        def _apply_spatial_filters(_change=None):
+            df = _spatial_plot_df.copy()
+            if ('session_name' in df.columns) and (len(session_select.value) > 0):
+                df = df[df['session_name'].astype(str).isin(list(session_select.value))]
+            if bool(concurrent_only.value):
+                conc_col = 'is_concurrent_nonredundant' if ('is_concurrent_nonredundant' in df.columns) else 'is_concurrent'
+                if conc_col in df.columns:
+                    df = df[df[conc_col].astype(bool)]
+            if bool(hide_redundant.value) and ('is_redundant' in df.columns):
+                df = df[~df['is_redundant'].astype(bool)]
+            if (direction_select.value is not None) and ('direction' in df.columns):
+                df = df[pd.to_numeric(df['direction'], errors='coerce') == int(direction_select.value)]
+            state['filtered_df'] = df
+            with plot_out:
+                clear_output(wait=True)
+                print(f'filtered rows: {len(df)} / {len(_spatial_plot_df)}')
+                if len(df) < 1:
+                    print('No rows after filters')
+                    return
+                fig = px.scatter(df, x=x_col_dd.value, y=y_col_dd.value, color=color_col_dd.value, hover_data=[c for c in ['session_name', 'epoch_idx', 'joint_subsequence_idx', 'decoder_name', 'n_decoders_in_joint', 'n_decoders_in_joint_nonredundant', 'redundant_with', 'start_t', 'end_t'] if c in df.columns], title='Spatial subsequences (post-hoc GL CSV)')
+                fig.update_layout(height=520)
+                ipy_display(fig)
+                ipy_display(df.head(40))
+        ## END def _apply_spatial_filters...
+
+        for w in (session_select, concurrent_only, hide_redundant, direction_select, x_col_dd, y_col_dd, color_col_dd):
+            w.observe(_apply_spatial_filters, names='value')
+        ## END for w in (session_select, concurrent_only, direction_select, x_col_dd, y_col_dd, color_col_dd)...
+
+        ui = widgets.VBox([widgets.HBox([concurrent_only, hide_redundant, direction_select, x_col_dd, y_col_dd, color_col_dd]), session_select, plot_out])
+        if bool(display):
+            ipy_display(ui)
+        _apply_spatial_filters()
+        return ui, state
+
+
+    @classmethod
+    @function_attributes(short_name=None, tags=['widget', 'spatial', 'epoch_browser', 'interactive'], input_requires=[], output_provides=[], uses=['PosteriorExporting.load_decoded_posteriors_from_HDF5'], used_by=[], creation_date='2026-12-09 10:30', related_items=[])
+    def build_epoch_browser_widget(cls, spatial_df: pd.DataFrame, collected_outputs_directory: Union[str, Path], preferred_tbin: float = 0.025, cuttoff_date: Optional[datetime] = None,
+            t_delta_dict: Optional[Dict[str, Any]] = None, xbin: Optional[NDArray] = None, start_tol_sec: float = 0.01,
+            session: Optional[str] = None, epoch_idx: Optional[int] = None, joint_subsequence_idx: Optional[int] = None,
+            display: bool = True, empty_message: str = 'Skip epoch browser: empty all_sessions_spatial_subsequences_df', axes_height_scale: float = 0.25,
+            show_subsequence_param_controls: bool = False, debug_subsequence_params: bool = True, subsequence_params: Optional[Dict[str, Any]] = None,
+        ):
+        """Session → epoch_idx → optional joint browser; overlays CSV windows on matching ``(decoded_posteriors)`` H5 when available. Returns ``(ui, state)``.
+
+        Optional ``session`` / ``epoch_idx`` / ``joint_subsequence_idx`` set the initial dropdown selection when present in ``spatial_df``.
+
+        ``show_subsequence_param_controls=True`` adds sliders for every ``SpatialSubsequenceExtraction.DEFAULT_SUBSEQUENCE_PARAMS`` knob (PLI weights, position-like gate,
+        similarity tolerance, heuristic constraints); ``state['subsequence_params']`` holds the live values. While controls or ``debug_subsequence_params`` are on,
+        windows are recomputed from the cached H5 epoch (not the GL CSV). ``debug_subsequence_params=True`` draws per-bin exclusion reasons, jump splits, and a parameter strip.
+        """
+        import ipywidgets as widgets
+        from IPython.display import display as ipy_display, clear_output
+        from pyphoplacecellanalysis.Pho2D.data_exporting import PosteriorExporting
+        from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import SpatialSubsequenceExtraction
+
+        state: Dict[str, Any] = {'browser_df': (spatial_df.copy() if spatial_df is not None else pd.DataFrame())}
+        if (spatial_df is None) or (len(spatial_df) < 1):
+            print(empty_message)
+            return None, state
+        _default_params: Dict[str, Any] = dict(SpatialSubsequenceExtraction.DEFAULT_SUBSEQUENCE_PARAMS)
+        state['subsequence_params'] = _default_params | dict(subsequence_params or {})
+        ## A v2 table (`load_spatial_subsequences_csvs(..., algorithm='v2')`) is recomputed with v2 unless `subsequence_params` names an algorithm; v2-only keys may also go in `subsequence_params`:
+        if ('algorithm' not in state['subsequence_params']) and ('algorithm' in spatial_df.columns) and (spatial_df['algorithm'].astype(str) == 'v2').all():
+            state['subsequence_params']['algorithm'] = 'v2'
+        should_recompute: bool = bool(show_subsequence_param_controls) or bool(debug_subsequence_params)
+
+        _browser_df = cls.add_delta_aligned_time_columns(spatial_df.copy(), t_delta_dict=t_delta_dict)
+        state['browser_df'] = _browser_df
+        state['h5_cache'] = {} # session_name -> (h5_path, out_dict); avoids reloading the H5 on every selection change
+        state['_suspend_render'] = True # blocks cascading observer renders until initial selection is applied
+        _sessions = sorted(_browser_df['session_name'].astype(str).unique().tolist()) if ('session_name' in _browser_df.columns) else []
+        _initial_session = (str(session) if ((session is not None) and (str(session) in _sessions)) else (_sessions[0] if (len(_sessions) > 0) else None))
+        if (session is not None) and (str(session) not in _sessions):
+            print(f'WARN: initial session={session!r} not in browser_df; using {_initial_session!r}')
+        session_dd = widgets.Dropdown(options=_sessions, value=_initial_session, description='session')
+        epoch_dd = widgets.Dropdown(options=[], description='epoch_idx')
+        joint_dd = widgets.Dropdown(options=[('all joints', None)], description='joint')
+        show_steps_cb = widgets.Checkbox(value=True, description='show steps explainer PNG')
+        browser_out = widgets.Output()
+
+        ## Subsequence parameter controls ____________________________________________________________________________________ #
+        _slider_style = {'description_width': '168px'}
+        _slider_layout = widgets.Layout(width='460px')
+        ## key -> (widget class, min, max, step, readout_format)
+        _param_slider_specs = {
+            'w_sharpness': (widgets.FloatSlider, 0.0, 1.0, 0.05, '.2f'),
+            'w_locality': (widgets.FloatSlider, 0.0, 1.0, 0.05, '.2f'),
+            'position_like_score_cutoff': (widgets.FloatSlider, 0.0, 1.0, 0.01, '.2f'),
+            'sigma_tolerated_track_length_percent': (widgets.FloatSlider, 0.02, 1.0, 0.01, '.2f'),
+            'noise_threshold_percent': (widgets.FloatSlider, 0.0, 0.2, 0.005, '.3f'),
+            'same_thresh_cm': (widgets.FloatSlider, 0.0, 50.0, 0.1, '.1f'),
+            'max_jump_distance_cm': (widgets.FloatSlider, 5.0, 250.0, 1.0, '.0f'),
+            'max_ignore_bins': (widgets.IntSlider, 0, 10, 1, 'd'),
+            'max_stationary_bins': (widgets.IntSlider, 1, 20, 1, 'd'),
+            'min_moving_bins': (widgets.IntSlider, 1, 20, 1, 'd'),
+            'max_bridge_bins': (widgets.IntSlider, 0, 10, 1, 'd'),
+        }
+        param_widgets: Dict[str, Any] = {}
+        formula_html = widgets.HTML()
+        params_panel = None
+
+        def _update_formula_readout():
+            p = state['subsequence_params']
+            w_s, w_l = float(p['w_sharpness']), float(p['w_locality'])
+            formula_html.value = (f"<b>PLI score = {w_s:.2f} × sharpness + {w_l:.2f} × locality</b> (sum {w_s + w_l:.2f}) &nbsp;|&nbsp; "
+                                  f"gate: score ≥ {float(p['position_like_score_cutoff']):.2f} &nbsp;|&nbsp; similarity tolerance: {float(p['same_thresh_cm']):.1f} cm")
+        ## END def _update_formula_readout...
+
+        if bool(show_subsequence_param_controls):
+            _rows = []
+            for k, (w_cls, w_min, w_max, w_step, w_fmt) in _param_slider_specs.items():
+                _init_val = state['subsequence_params'].get(k, _default_params[k])
+                if _init_val is None:
+                    _init_val = _default_params[k]
+                w = w_cls(value=(int(_init_val) if (w_cls is widgets.IntSlider) else float(_init_val)), min=w_min, max=w_max, step=w_step, readout_format=w_fmt, description=k, continuous_update=False, style=_slider_style, layout=_slider_layout)
+                param_widgets[k] = w
+                _rows.append(widgets.HBox([w, widgets.HTML(f"<span style='font-size:11px;color:#555'>{cls.SUBSEQUENCE_PARAM_DESCRIPTIONS.get(k, '')}</span>")]))
+            ## END for k, (w_cls, w_min, w_max, w_step, w_fmt) in _param_slider_specs.items()...
+
+            reset_btn = widgets.Button(description='Reset to defaults', button_style='warning', layout=widgets.Layout(width='180px'))
+            _update_formula_readout()
+            params_panel = widgets.Accordion(children=[widgets.VBox([formula_html] + _rows + [reset_btn])])
+            params_panel.set_title(0, 'Subsequence parameters (PLI / gate / similarity / heuristic constraints)')
+            params_panel.selected_index = 0
+        ## END if bool(show_subsequence_param_controls)...
+
+        def _refresh_epoch_options(_change=None):
+            sess = str(session_dd.value)
+            sess_df = _browser_df[_browser_df['session_name'].astype(str) == sess]
+            epoch_opts = sorted(pd.to_numeric(sess_df['epoch_idx'], errors='coerce').dropna().astype(int).unique().tolist())
+            epoch_dd.options = epoch_opts
+            if len(epoch_opts) > 0:
+                epoch_dd.value = epoch_opts[0]
+        ## END def _refresh_epoch_options...
+
+        def _refresh_joint_options(_change=None):
+            sess = str(session_dd.value)
+            if epoch_dd.value is None:
+                joint_dd.options = [('all joints', None)]
+                joint_dd.value = None
+                return
+            epoch_df = cls.epoch_rows(_browser_df, session_name=sess, epoch_idx=int(epoch_dd.value))
+            joints = sorted(pd.to_numeric(epoch_df['joint_subsequence_idx'], errors='coerce').dropna().astype(int).unique().tolist()) if ('joint_subsequence_idx' in epoch_df.columns) else []
+            joint_dd.options = [('all joints', None)] + [(f'j{j}', int(j)) for j in joints]
+            joint_dd.value = None
+        ## END def _refresh_joint_options...
+
+        def _render_epoch(_change=None):
+            if bool(state.get('_suspend_render', False)):
+                return
+            with browser_out:
+                clear_output(wait=True)
+                sess = str(session_dd.value)
+                if epoch_dd.value is None:
+                    print('No epoch_idx available for this session')
+                    return
+                epoch_idx = int(epoch_dd.value)
+                epoch_df = cls.epoch_rows(_browser_df, session_name=sess, epoch_idx=epoch_idx, joint_subsequence_idx=joint_dd.value)
+                ipy_display(cls.preview_epoch_df(epoch_df))
+                _cached = state['h5_cache'].get(sess, None)
+                if _cached is not None:
+                    h5_path, out_dict = _cached
+                else:
+                    h5_path = cls.find_decoded_posteriors_h5_for_session(collected_outputs_directory, session_name=sess, preferred_tbin=preferred_tbin, cuttoff_date=cuttoff_date)
+                    out_dict = None
+                if h5_path is None:
+                    print(f'No matching (decoded_posteriors) H5 for session={sess}; table-only view.')
+                    return
+                try:
+                    if out_dict is None:
+                        print(f'loading H5: {h5_path}')
+                        out_dict, _meta = PosteriorExporting.load_decoded_posteriors_from_HDF5(load_path=h5_path, debug_print=False)
+                        state['h5_cache'][sess] = (h5_path, out_dict)
+                    else:
+                        print(f'using cached H5: {h5_path}')
+                    ## Match H5 ripple by wall-clock start via find_nearest_time (Nov 9 pattern); never ordinal CSV epoch_idx:
+                    _sess_t_delta = cls._resolve_sess_t_delta(epoch_df, session_name=sess, t_delta_dict=t_delta_dict)
+                    target_start_t = cls.resolve_target_start_t_from_epoch_df(epoch_df, t_delta=_sess_t_delta)
+                    if (target_start_t is None) or (not np.isfinite(float(target_start_t))):
+                        print(f'WARN: no resolvable wall-clock start_t for session={sess} csv epoch_idx={epoch_idx}; table-only view (refusing ordinal H5 fallback).')
+                        return
+                    posterior_by_decoder, time_bin_edges, x_edges_by_decoder = cls.extract_epoch_posteriors_from_h5_dict(out_dict, epoch_idx=epoch_idx, epochs_name='ripple', target_start_t=float(target_start_t), start_tol_sec=float(start_tol_sec))
+                    if len(posterior_by_decoder) < 1:
+                        print(f'H5 loaded but no ripple posteriors for csv epoch_idx={epoch_idx} (target_start_t={float(target_start_t):.6f})')
+                        return
+                    if (time_bin_edges is not None) and (len(time_bin_edges) > 0):
+                        print(f'H5 edges [{float(time_bin_edges[0]):.6f}, {float(time_bin_edges[-1]):.6f}] vs CSV start={float(target_start_t):.6f} (dt={float(time_bin_edges[0]) - float(target_start_t):+.6f}s)')
+                    ## Prefer real track edges from first posterior width when xbin is provided
+                    if xbin is not None:
+                        x_edges_by_decoder = {k: np.asarray(xbin, dtype=float) for k in posterior_by_decoder.keys()}
+                    overlay_df = epoch_df if (joint_dd.value is not None) else cls.epoch_rows(_browser_df, session_name=sess, epoch_idx=epoch_idx)
+                    parent_start = float(pd.to_numeric(epoch_df['parent_epoch_start'], errors='coerce').iloc[0]) if ('parent_epoch_start' in epoch_df.columns and len(epoch_df) > 0) else float(time_bin_edges[0])
+                    parent_stop = float(pd.to_numeric(epoch_df['parent_epoch_stop'], errors='coerce').iloc[0]) if ('parent_epoch_stop' in epoch_df.columns and len(epoch_df) > 0) else float(time_bin_edges[-1])
+                    active_params: Dict[str, Any] = dict(state['subsequence_params'])
+                    subsequence_debug = None
+                    if should_recompute:
+                        if xbin is None:
+                            print('WARN: xbin=None so x-edges are in bin units; cm-valued params (same_thresh_cm, max_jump_distance_cm) will not mean cm.')
+                        recomputed_df, subsequence_debug = SpatialSubsequenceExtraction.extract_spatial_subsequences(posterior_by_decoder, x_edges_by_decoder, time_bin_edges, parent_epoch_start=parent_start, parent_epoch_stop=parent_stop, epoch_idx=epoch_idx, return_debug=True, **active_params)
+                        recomputed_df = recomputed_df.copy()
+                        recomputed_df['session_name'] = sess
+                        state['last_recomputed_df'] = recomputed_df
+                        state['last_subsequence_debug'] = subsequence_debug
+                        n_csv_rows: int = int(len(cls.epoch_rows(_browser_df, session_name=sess, epoch_idx=epoch_idx)))
+                        print(f'CSV rows: {n_csv_rows} vs recomputed rows: {len(recomputed_df)} (recomputed from H5 with live subsequence params)')
+                        ipy_display(cls.preview_epoch_df(recomputed_df))
+                        overlay_df = cls.epoch_rows(recomputed_df, session_name=sess, epoch_idx=epoch_idx, joint_subsequence_idx=joint_dd.value)
+                    try:
+                        pseudo2d_mat = cls.extract_epoch_pseudo2d_from_h5_dict(out_dict, target_start_t=float(target_start_t), epochs_name='ripple', start_tol_sec=float(start_tol_sec))
+                    except Exception as p2_err:
+                        print(f'WARN: pseudo2D extraction failed ({p2_err}); plotting 1D rows only.')
+                        pseudo2d_mat = None
+                    if pseudo2d_mat is None:
+                        print('No pseudo2D `p_x_given_n_full` in this H5 for this epoch (needs save_full_object=True export); plotting 1D rows only.')
+                    state['last_pseudo2d_mat'] = pseudo2d_mat
+                    import io
+                    import matplotlib.pyplot as plt
+                    from IPython.display import Image as IpyImage
+                    ## Keep pyplot non-interactive for the whole build→PNG path so Jupyter cannot auto-echo the Figure alongside the Image.
+                    _was_interactive = bool(plt.isinteractive())
+                    plt.ioff()
+                    try:
+                        fig, axes = cls.plot_parent_pbe_with_overlays(sess, epoch_idx, overlay_df, posterior_by_decoder, time_bin_edges, x_edges_by_decoder, pseudo2d_mat=pseudo2d_mat, axes_height_scale=float(axes_height_scale),
+                            debug_subsequence_params=bool(debug_subsequence_params), subsequence_debug=subsequence_debug)
+                        if fig is not None:
+                            _buf = io.BytesIO()
+                            fig.savefig(_buf, format='png', dpi=110, facecolor='white', bbox_inches='tight')
+                            _png_bytes = _buf.getvalue()
+                            plt.close(fig)
+                            ipy_display(IpyImage(data=_png_bytes, format='png'))
+                            state['last_fig'] = fig
+                            state['last_fig_png'] = _png_bytes
+                    finally:
+                        if _was_interactive:
+                            plt.ion()
+                        ## END if _was_interactive...
+                    ## END try/finally plt.ioff around overlay plot display...
+                    if bool(show_steps_cb.value):
+                        cls.show_steps_for_epoch(posterior_by_decoder, x_edges_by_decoder, time_bin_edges, parent_epoch_start=parent_start, parent_epoch_stop=parent_stop, epoch_idx=epoch_idx, out_path=Path('.').resolve().joinpath(f'_tmp_spatial_steps_{sess}_epoch{epoch_idx}.png'), display=True, **active_params)
+                except Exception as e:
+                    print(f'WARN: epoch browser H5/plot failed: {e}')
+        ## END def _render_epoch...
+
+        def _on_session_change(_change=None):
+            if bool(state.get('_suspend_render', False)):
+                return
+            state['_suspend_render'] = True
+            try:
+                _refresh_epoch_options()
+                _refresh_joint_options()
+            finally:
+                state['_suspend_render'] = False
+            _render_epoch()
+        ## END def _on_session_change...
+
+        def _on_epoch_change(_change=None):
+            if bool(state.get('_suspend_render', False)):
+                return
+            state['_suspend_render'] = True
+            try:
+                _refresh_joint_options()
+            finally:
+                state['_suspend_render'] = False
+            _render_epoch()
+        ## END def _on_epoch_change...
+
+        session_dd.observe(_on_session_change, names='value')
+        epoch_dd.observe(_on_epoch_change, names='value')
+        for w in (joint_dd, show_steps_cb):
+            w.observe(_render_epoch, names='value')
+        ## END for w in (joint_dd, show_steps_cb)...
+
+        def _on_param_change(_change=None):
+            for k, w in param_widgets.items():
+                state['subsequence_params'][k] = (int(w.value) if isinstance(w, widgets.IntSlider) else float(w.value))
+            ## END for k, w in param_widgets.items()...
+            _update_formula_readout()
+            if bool(state.get('_suspend_render', False)):
+                return
+            _render_epoch()
+        ## END def _on_param_change...
+
+        def _on_reset_params(_btn=None):
+            state['_suspend_render'] = True
+            try:
+                for k, w in param_widgets.items():
+                    w.value = (int(_default_params[k]) if isinstance(w, widgets.IntSlider) else float(_default_params[k]))
+                ## END for k, w in param_widgets.items()...
+            finally:
+                state['_suspend_render'] = False
+            _on_param_change()
+        ## END def _on_reset_params...
+
+        for w in param_widgets.values():
+            w.observe(_on_param_change, names='value')
+        ## END for w in param_widgets.values()...
+
+        if params_panel is not None:
+            reset_btn.on_click(_on_reset_params)
+        state['param_widgets'] = param_widgets
+
+        ui = widgets.VBox([widgets.HBox([session_dd, epoch_dd, joint_dd, show_steps_cb])] + ([params_panel] if (params_panel is not None) else []) + [browser_out])
+        if bool(display):
+            ipy_display(ui)
+        _refresh_epoch_options()
+        if epoch_idx is not None:
+            _ep = int(epoch_idx)
+            _epoch_opts = list(epoch_dd.options) if (epoch_dd.options is not None) else []
+            if _ep in _epoch_opts:
+                epoch_dd.value = _ep
+            else:
+                print(f'WARN: initial epoch_idx={_ep} not in options for session={session_dd.value!r}; using {epoch_dd.value!r}')
+        ## END if epoch_idx is not None...
+        _refresh_joint_options()
+        if joint_subsequence_idx is not None:
+            _j = int(joint_subsequence_idx)
+            _joint_vals = [v for (_label, v) in list(joint_dd.options)] if (joint_dd.options is not None) else []
+            if _j in _joint_vals:
+                joint_dd.value = _j
+            else:
+                print(f'WARN: initial joint_subsequence_idx={_j} not in options for session={session_dd.value!r} epoch_idx={epoch_dd.value!r}; using {joint_dd.value!r}')
+        ## END if joint_subsequence_idx is not None...
+        state['_suspend_render'] = False
+        _render_epoch()
+        return ui, state
+
+
+    @classmethod
+    @function_attributes(short_name=None, tags=['widget', 'flow', 'plotly', 'interactive'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-12-09 10:30', related_items=[])
+    def build_interactive_flow_scatter_widget(cls, flow_df: pd.DataFrame, display: bool = True, empty_message: str = 'No posterior_flow_trajectories_df CSVs found under collected_outputs (or all filtered by cuttoff_date). Soft-fail: skip flow summaries / scatter until GL batch exports land.'):
+        """ipywidgets + Plotly scatter for posterior-flow trajectory CSVs (no joint dropdown). Returns ``(ui, state)`` with ``state['filtered_df']``."""
+        import ipywidgets as widgets
+        from IPython.display import display as ipy_display, clear_output
+        import plotly.express as px
+
+        state: Dict[str, Any] = {'filtered_df': (flow_df.copy() if flow_df is not None else pd.DataFrame())}
+        if (flow_df is None) or (len(flow_df) < 1):
+            print(empty_message)
+            return None, state
+
+        _flow_plot_df = flow_df.copy()
+        session_opts = sorted(_flow_plot_df['session_name'].astype(str).unique().tolist()) if ('session_name' in _flow_plot_df.columns) else []
+        session_w = widgets.SelectMultiple(options=session_opts, value=tuple(session_opts), description='sessions', layout=widgets.Layout(width='420px', height='120px'))
+        dir_opts = ['all'] + (sorted(_flow_plot_df['direction'].dropna().unique().tolist()) if ('direction' in _flow_plot_df.columns) else [])
+        direction_w = widgets.Dropdown(options=dir_opts, value='all', description='direction')
+        x_opts = [c for c in ['travel_cm', 'n_bins', 'smoothness', 'detail', 'mean_coherence', 'score', 'delta_aligned_parent_start', 'start_t'] if c in _flow_plot_df.columns]
+        y_opts = [c for c in ['score', 'travel_cm', 'smoothness', 'detail', 'mean_coherence', 'n_bins'] if c in _flow_plot_df.columns]
+        color_opts = [c for c in ['decoder_name', 'session_name', 'direction', 'animal'] if c in _flow_plot_df.columns]
+        x_w = widgets.Dropdown(options=x_opts, value=(x_opts[0] if len(x_opts) else None), description='x')
+        y_w = widgets.Dropdown(options=y_opts, value=(y_opts[0] if len(y_opts) else None), description='y')
+        color_w = widgets.Dropdown(options=color_opts, value=(color_opts[0] if len(color_opts) else None), description='color')
+        out = widgets.Output()
+
+        def _refresh_flow(_change=None):
+            with out:
+                clear_output(wait=True)
+                df = _flow_plot_df.copy()
+                if ('session_name' in df.columns) and (len(session_w.value) > 0):
+                    df = df[df['session_name'].astype(str).isin(list(session_w.value))]
+                if (direction_w.value != 'all') and ('direction' in df.columns):
+                    df = df[df['direction'] == direction_w.value]
+                state['filtered_df'] = df
+                print(f'filtered flow rows: {len(df)}')
+                if (len(df) < 1) or (x_w.value is None) or (y_w.value is None):
+                    print('Nothing to plot.')
+                    return
+                fig = px.scatter(df, x=x_w.value, y=y_w.value, color=color_w.value, hover_data=[c for c in ['session_name', 'epoch_idx', 'decoder_name', 'n_bins', 'score'] if c in df.columns], title='Posterior flow trajectories')
+                fig.show()
+        ## END def _refresh_flow...
+
+        for w in (session_w, direction_w, x_w, y_w, color_w):
+            w.observe(_refresh_flow, names='value')
+        ## END for w in (session_w, direction_w, x_w, y_w, color_w)...
+
+        ui = widgets.VBox([widgets.HBox([session_w, widgets.VBox([direction_w, x_w, y_w, color_w])]), out])
+        if bool(display):
+            ipy_display(ui)
+        _refresh_flow()
+        return ui, state
 
 
 # ==================================================================================================================================================================================================================================================================================== #
@@ -2849,8 +10546,8 @@ def build_paired_time_synchronized_Bapun_decoder_with_lead_lag_window(curr_activ
         continuously_decoded_result_cache_dict = directional_decoders_decode_result.continuously_decoded_result_cache_dict
         continuously_decoded_pseudo2D_decoder_dict = directional_decoders_decode_result.continuously_decoded_pseudo2D_decoder_dict
         ## Unpacking a result:
-        a_time_bin_size: float = list(continuously_decoded_pseudo2D_decoder_dict.keys())[-1] ## ALWAYS GET THE MOST RECENT
-        all_context_filter_epochs_decoder_result: SingleEpochDecodedResult = continuously_decoded_pseudo2D_decoder_dict[a_time_bin_size] ## ALWAYS GET THE MOST RECENT
+        a_continuous_cache_key = list(continuously_decoded_pseudo2D_decoder_dict.keys())[-1]
+        all_context_filter_epochs_decoder_result: SingleEpochDecodedResult = continuously_decoded_pseudo2D_decoder_dict[a_continuous_cache_key]
 
         ## HACK post-hoc: build correct 2D results from 3D only:
         one_step_decoder_dummy_dict = {}
@@ -2952,9 +10649,9 @@ from pyphoplacecellanalysis.General.Model.Datasources.IntervalDatasource import 
 from neuropy.utils.mixins.time_slicing import TimeColumnAliasesProtocol
 from pyphoplacecellanalysis.GUI.PyQtPlot.Widgets.GraphicsObjects.IntervalRectsItem import IntervalRectsItem
 
-@function_attributes(short_name=None, tags=['private', 'epochs', 'paradigm'], input_requires=[], output_provides=[], uses=[], used_by=['build_bapun_proper_epoch_intervals'], creation_date='2025-12-09 00:01', related_items=[])
+@function_attributes(short_name=None, tags=['BAPUN', 'private', 'epochs', 'paradigm'], input_requires=[], output_provides=[], uses=[], used_by=['build_proper_epoch_intervals'], creation_date='2025-12-09 00:01', related_items=[])
 def build_bapun_all_epochs_df(curr_active_pipeline):
-    """ builds all epochs
+    """ builds all epochs for Bapun sessions
     """
     import matplotlib.pyplot as plt
     from pyphocorehelpers.gui.Qt.color_helpers import ColormapHelpers, ColorFormatConverter
@@ -2989,17 +10686,155 @@ def build_bapun_all_epochs_df(curr_active_pipeline):
     curr_paradigm_df['lap_accent_color'] = '#FFFFFF'
     return curr_paradigm_df
 
+@function_attributes(tags=['NWB', 'private', 'epochs', 'paradigm'], input_requires=[], output_provides=[], uses=[], used_by=['build_proper_epoch_intervals'], creation_date='2026-06-29 17:37', related_items=['build_bapun_all_epochs_df'])
+def build_NWB_all_epochs_df(curr_active_pipeline):
+    """ builds all epochs for W-maze NWB experiment
 
-@function_attributes(short_name=None, tags=['intervals', 'epochs', 'SpikeRaster2D', 'rendering', 'bapun'], uses=['build_bapun_all_epochs_df'], used_by=[], creation_date='2025-12-10 09:43', related_items=[])
-def build_bapun_proper_epoch_intervals(curr_active_pipeline, active_2d_plot, y_location: float=-1.0, height: float = 0.9):
+    Usage:
+
+        curr_paradigm_df: pd.DataFrame = build_NWB_all_epochs_df(curr_active_pipeline=curr_active_pipeline)
+        curr_paradigm_df
+
+    """
+    import matplotlib.pyplot as plt
+    from pyphocorehelpers.gui.Qt.color_helpers import ColormapHelpers, ColorFormatConverter
+    from neuropy.core.epoch import Epoch, EpochsAccessor, ensure_dataframe, ensure_Epoch
+
+    def tab10_hex_colors(n_colors: int) -> List[str]:
+        if n_colors <= 0:
+            return []
+        # times = [1.0] if n_colors == 1 else [float(i) / float(n_colors - 1) for i in range(n_colors)]
+        # return [plt.matplotlib.colors.rgb2hex(ColormapHelpers.make_saturating_red_cmap(t, min_alpha=1.0, max_alpha=1.0)(1.0)[:3]) for t in times]
+        cmap = plt.get_cmap('tab10')
+        return [plt.matplotlib.colors.rgb2hex(cmap(i)[:3]) for i in range(n_colors)]
+
+    def ascending_dark_purple_hex_colors(n_colors: int, vmin: float = 0.45, vmax: float = 0.95) -> List[str]:
+        if n_colors <= 0:
+            return []
+        cmap = plt.get_cmap('Purples')
+        positions = [vmax] if n_colors == 1 else np.linspace(vmin, vmax, n_colors).tolist()
+        return [plt.matplotlib.colors.rgb2hex(cmap(p)[:3]) for p in positions]
+
+    def assign_ascending_group_colors(df: pd.DataFrame, prefix: str, color_fn) -> None:
+        mask = df['label'].astype(str).str.startswith(prefix)
+        group_df = df.loc[mask].copy()
+        group_df['_sort_key'] = group_df['label'].astype(str).str.extract(r'(\d+)$', expand=False).astype(float).fillna(0)
+        sorted_indices = group_df.sort_values('_sort_key').index
+        df.loc[sorted_indices, 'lap_color'] = color_fn(len(sorted_indices))
+
+
+    sess = curr_active_pipeline.sess # global_session
+
+    # pos_df = sess.compute_position_laps() # ensures the laps are computed if they need to be:
+    position_obj = deepcopy(sess.position)
+    position_obj.compute_higher_order_derivatives()
+    pos_df = position_obj.compute_smoothed_position_info(N=20) ## Smooth the velocity curve to apply meaningful logic to it
+    pos_df = position_obj.to_dataframe()
+    # Drop rows with missing data in columns: 't', 'velocity_x_smooth' and 2 other columns. This occurs from smoothing
+    pos_df = pos_df.dropna(subset=['t', 'x_smooth', 'velocity_x_smooth', 'acceleration_x_smooth']).reset_index(drop=True)
+    # curr_laps_df = sess.laps.to_dataframe()
+
+    curr_paradigm_df = ensure_dataframe(sess.paradigm)
+    global_epoch_name='maze_GLOBAL'
+    curr_paradigm_df = curr_paradigm_df.epochs.adding_global_epoch_row(global_epoch_name=global_epoch_name) # global_epoch_name='maze_GLOBAL', included_epoch_names=['maze']
+    # curr_paradigm_df = curr_paradigm_df[np.logical_not(np.isin(curr_paradigm_df['label'], ['maze_GLOBAL', 'maze']))] ## exclude the global epoch
+    curr_paradigm_df = curr_paradigm_df[np.logical_not(np.isin(curr_paradigm_df['label'], [global_epoch_name]))] ## exclude the global epoch
+
+    n_epochs: int = len(curr_paradigm_df)
+    curr_paradigm_df['lap_color'] = '#808080'  # fallback for unexpected labels
+    # assign_ascending_group_colors(curr_paradigm_df, 'maze', ascending_red_hex_colors)
+    assign_ascending_group_colors(curr_paradigm_df, 'maze', tab10_hex_colors)
+    assign_ascending_group_colors(curr_paradigm_df, 'sleep', ascending_dark_purple_hex_colors)
+    curr_paradigm_df['lap_accent_color'] = '#FFFFFF'
+    maze_mask = curr_paradigm_df['label'].astype(str).str.startswith('maze')
+    curr_paradigm_df.loc[maze_mask, 'lap_accent_color'] = '#FF0000'  # bright red stroke marks maze epochs; fill remains tab10
+    return curr_paradigm_df
+
+
+@function_attributes(tags=['NWB', 'DANDI', '001754', 'epochs', 'paradigm'], input_requires=[], output_provides=[], uses=[], used_by=['build_proper_epoch_intervals'], creation_date='2026-07-09 08:00', related_items=['build_NWB_all_epochs_df'])
+def build_DANDI001754_all_epochs_df(curr_active_pipeline):
+    """Builds all epochs for DANDI 001754 Neurolab ThreeDimSpatial sessions (ES, MC, BL)."""
+    import matplotlib.pyplot as plt
+    from neuropy.core.epoch import ensure_dataframe
+
+    def ascending_color_hexes(n_colors: int, cmap_name: str, vmin: float = 0.35, vmax: float = 0.95) -> List[str]:
+        if n_colors <= 0:
+            return []
+        cmap = plt.get_cmap(cmap_name)
+        positions = [vmax] if n_colors == 1 else np.linspace(vmin, vmax, n_colors).tolist()
+        return [plt.matplotlib.colors.rgb2hex(cmap(p)[:3]) for p in positions]
+
+    def assign_ascending_group_colors(df: pd.DataFrame, prefix: str, color_fn) -> None:
+        mask = df['label'].astype(str).str.startswith(prefix)
+        group_df = df.loc[mask].copy()
+        group_df['_sort_key'] = group_df['label'].astype(str).str.extract(r'(\d+)$', expand=False).astype(float).fillna(0)
+        sorted_indices = group_df.sort_values('_sort_key').index
+        df.loc[sorted_indices, 'lap_color'] = color_fn(len(sorted_indices))
+
+    sess = curr_active_pipeline.sess
+    curr_paradigm_df = ensure_dataframe(sess.paradigm)
+    curr_paradigm_df = curr_paradigm_df[np.logical_not(np.isin(curr_paradigm_df['label'], ['task_GLOBAL']))]
+    curr_paradigm_df['lap_color'] = '#808080'
+    assign_ascending_group_colors(curr_paradigm_df, 'ES', lambda n: ascending_color_hexes(n, 'Reds'))
+    assign_ascending_group_colors(curr_paradigm_df, 'MC', lambda n: ascending_color_hexes(n, 'Blues'))
+    assign_ascending_group_colors(curr_paradigm_df, 'BL', lambda n: ascending_color_hexes(n, 'Greys', vmin=0.25, vmax=0.75))
+    curr_paradigm_df['lap_accent_color'] = '#FFFFFF'
+    return curr_paradigm_df
+
+
+@function_attributes(tags=['NWB', 'DANDI', '001695', 'epochs', 'paradigm', 'sleep_states'], input_requires=[], output_provides=[], uses=[], used_by=['build_proper_epoch_intervals'], creation_date='2026-07-09 09:30', related_items=['build_DANDI001754_all_epochs_df'])
+def build_DANDI001695_all_epochs_df(curr_active_pipeline):
+    """Builds all epochs for DANDI 001695 HighDensityCrossBrain sessions (WAKE, NREM, REM, Ripple)."""
+    import matplotlib.pyplot as plt
+    from neuropy.core.epoch import ensure_dataframe
+
+    def ascending_color_hexes(n_colors: int, cmap_name: str, vmin: float = 0.35, vmax: float = 0.95) -> List[str]:
+        if n_colors <= 0:
+            return []
+        cmap = plt.get_cmap(cmap_name)
+        positions = [vmax] if n_colors == 1 else np.linspace(vmin, vmax, n_colors).tolist()
+        return [plt.matplotlib.colors.rgb2hex(cmap(p)[:3]) for p in positions]
+
+    def assign_ascending_group_colors(df: pd.DataFrame, prefix: str, color_fn) -> None:
+        mask = df['label'].astype(str).str.startswith(prefix)
+        group_df = df.loc[mask].copy()
+        group_df['_sort_key'] = group_df['label'].astype(str).str.extract(r'(\d+)$', expand=False).astype(float).fillna(0)
+        sorted_indices = group_df.sort_values('_sort_key').index
+        df.loc[sorted_indices, 'lap_color'] = color_fn(len(sorted_indices))
+
+    sess = curr_active_pipeline.sess
+    curr_paradigm_df = ensure_dataframe(sess.paradigm)
+    curr_paradigm_df = curr_paradigm_df[np.logical_not(np.isin(curr_paradigm_df['label'], ['activity_GLOBAL']))]
+    curr_paradigm_df['lap_color'] = '#808080'
+    assign_ascending_group_colors(curr_paradigm_df, 'WAKE', lambda n: ascending_color_hexes(n, 'Greens'))
+    assign_ascending_group_colors(curr_paradigm_df, 'NREM', lambda n: ascending_color_hexes(n, 'Blues'))
+    assign_ascending_group_colors(curr_paradigm_df, 'REM', lambda n: ascending_color_hexes(n, 'Purples'))
+    assign_ascending_group_colors(curr_paradigm_df, 'Ripple', lambda n: ascending_color_hexes(n, 'Oranges'))
+    curr_paradigm_df['lap_accent_color'] = '#FFFFFF'
+    return curr_paradigm_df
+
+
+@function_attributes(short_name=None, tags=['intervals', 'epochs', 'SpikeRaster2D', 'rendering', 'bapun'], uses=['build_bapun_all_epochs_df', 'build_NWB_all_epochs_df', 'build_DANDI001754_all_epochs_df', 'build_DANDI001695_all_epochs_df'], used_by=[], creation_date='2025-12-10 09:43', related_items=[])
+def build_proper_epoch_intervals(curr_active_pipeline, active_2d_plot, y_location: float=-1.0, height: float = 0.9):
     """ adds the proper session epochs to the timeline
     
+    History:
+        #2026-06-29 17:44: - renamed from `build_bapun_proper_epoch_intervals` to `build_proper_epoch_intervals`
+
     Usage:
-        from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import build_bapun_proper_epoch_intervals, build_bapun_all_epochs_df
-        a_rect_item, an_interval_ds = build_bapun_proper_epoch_intervals(curr_active_pipeline=curr_active_pipeline, active_2d_plot=active_2d_plot)
+        from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import build_proper_epoch_intervals
+        a_rect_item, an_interval_ds = build_proper_epoch_intervals(curr_active_pipeline=curr_active_pipeline, active_2d_plot=active_2d_plot)
     
     """
-    curr_paradigm_df = build_bapun_all_epochs_df(curr_active_pipeline=curr_active_pipeline)
+    session_format_name = str(getattr(curr_active_pipeline.active_sess_config, 'format_name', getattr(getattr(curr_active_pipeline.sess, 'config', None), 'format_name', ''))).lower()
+    if session_format_name == 'dandi_nwb':
+        curr_paradigm_df = build_NWB_all_epochs_df(curr_active_pipeline=curr_active_pipeline)
+    elif session_format_name == 'dandi_nwb_001754':
+        curr_paradigm_df = build_DANDI001754_all_epochs_df(curr_active_pipeline=curr_active_pipeline)
+    elif session_format_name == 'dandi_nwb_001695':
+        curr_paradigm_df = build_DANDI001695_all_epochs_df(curr_active_pipeline=curr_active_pipeline)
+    else:
+        curr_paradigm_df = build_bapun_all_epochs_df(curr_active_pipeline=curr_active_pipeline)
 
     ## INPUTS: curr_paradigm_df
 
@@ -3008,6 +10843,8 @@ def build_bapun_proper_epoch_intervals(curr_active_pipeline, active_2d_plot, y_l
     curr_paradigm_df['brush_color'] = [inline_mkColor(c, 0.5) for c in curr_paradigm_df['lap_color'].tolist()]
     curr_paradigm_df['y_location'] = y_location
     curr_paradigm_df['height'] = height
+
+    #TODO 2026-06-22 08:15: - [ ] `curr_paradigm_df` is correct here
 
     ## INPUTS: curr_paradigm_df
     # active_2d_plot.get_added_rect_item_required_y_value()
@@ -3038,8 +10875,6 @@ def build_bapun_proper_epoch_intervals(curr_active_pipeline, active_2d_plot, y_l
     a_rect_item: IntervalRectsItem = _added_items_dict['RootPlot']['rect_item']
 
     return a_rect_item, an_interval_ds
-
-
 
 
 # ==================================================================================================================================================================================================================================================================================== #
@@ -3196,6 +11031,683 @@ def bapun_proper_linearize_tracks(curr_active_pipeline):
     return pos_df_dict, maze_track_line_dict
 
 
+# Moved to PhoDiba2023Paper (2026-10-27) to break circular import with FigureS8
+from pyphoplacecellanalysis.SpecificResults.PhoDiba2023Paper import PrePostDeltaDistributionComparison
+
+# ==================================================================================================================================================================================================================================================================================== #
+# 2025-11-05 - Factor out by-animal code                                                                                                                                                                                                                                               #
+# ==================================================================================================================================================================================================================================================================================== #
+
+from pyphocorehelpers.plotting.figure_management import PhoActiveFigureManager2D, capture_new_figures_decorator, CaptureNewFiguresContextManager
+from pyphocorehelpers.DataStructure.RenderPlots.MatplotLibRenderPlots import FigureCollector
+from neuropy.utils.matplotlib_helpers import FormattedFigureText
+from pyphoplacecellanalysis.SpecificResults.PhoDiba2023Paper import PhoPublicationFigureHelper
+from pyphocorehelpers.plotting.figure_management import PhoActiveFigureManager2D
+from pyphocorehelpers.plotting.media_output_helpers import figure_to_pil_image, image_grid
+import matplotlib
+import matplotlib.pyplot as plt
+# from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import SeriesLetter, AnimalName
+from pyphoplacecellanalysis.SpecificResults.PhoDiba2023Paper import _perform_dual_hist_plot, _perform_matplotlib_pre_post_scatter, _perform_matplotlib_SINGLE_SERIES_pre_post_scatter
+from pyphocorehelpers.plotting.media_output_helpers import figure_to_pil_image, vertical_image_stack, horizontal_image_stack, image_grid
+
+@function_attributes(short_name=None, tags=['session', 'matplotlib'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2025-11-06 08:09', related_items=[])
+def plot_by_session_split_histogram_figure(active_all_sessions_laps_time_bin_df: pd.DataFrame, active_all_sessions_ripple_time_bin_df: pd.DataFrame,
+                                           hist_animal_split_samples_df_dict, a_time_bin_size: float = 0.075):
+  """ 
+  
+  Temporarily produces a separate figure for each animal (laps/PBEs) and then merges them to a single figure and closes the temporaries.
+  
+  
+  from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import plot_by_animal_split_histogram_figure
+  """
+  matplotlib.use('Qt5Agg')
+
+  display_context = IdentifyingContext(name=f'fig4_hist_validations')
+  constrained_layout = True
+  ## Debug plot separate for each animals
+  new_figs_dict = {}
+  collector = None
+  with mpl.rc_context(PhoPublicationFigureHelper.rc_context_kwargs({'figure.constrained_layout.use': (constrained_layout or False), 'figure.frameon': False, })): # 'figure.dpi': str(dpi), 'figure.figsize': (12.4, 4.8), , 'figure.figsize': size
+    # Create a FigureCollector instance
+    with FigureCollector(name='fig4_by_animal_sess_validation', base_context=display_context) as collector:
+          
+      with CaptureNewFiguresContextManager() as fig_capturer:
+          # code that generates figures
+          _laps_histogram_out_by_animal = {}
+          _ripple_histogram_out_by_animal = {}
+
+          # _common_kwargs = dict(time_column='t_bin_center', legend_groups_to_solo=[0.025], legend_groups_to_hide=None,)
+          _common_kwargs = dict(
+                  # time_column='t_bin_center',
+                  time_column='delta_aligned_start_t',
+                  legend_groups_to_solo=[a_time_bin_size], legend_groups_to_hide=None,
+                              #   subplot_by_column='session_name', 
+          )
+
+
+          for an_animal_name, a_hist_samples_df_dict in hist_animal_split_samples_df_dict.items():
+              hist_counts_dict, hist_count_extremas_only_dict, hist_count_extrema_ratios, hist_densities_dict, (bin_edges, bin_values) = compute_hist_variables(hist_samples_df_dict=a_hist_samples_df_dict)
+              # animal_bags[an_animal_name] = deepcopy(hist_count_extremas_only_dict)
+              _laps_histogram_out_by_animal[an_animal_name] = _perform_matplotlib_SINGLE_SERIES_pre_post_scatter(grainularity_desc='by-time-bin',
+                                            epochs_df=deepcopy(active_all_sessions_laps_time_bin_df).pho.constrain_df_cols(trained_compute_epochs="laps", decoder_identifier="pseudo2D", masked_time_bin_fill_type='dropped', custom_replay_name="withNormalComputedReplays-qclu_[1, 2, 4, 6, 7, 8, 9]-frateThresh_2.0", animal=an_animal_name), # , time_bin_size=a_time_bin_size
+                                                                              **_common_kwargs, context_prefix = f'{an_animal_name} - ',
+                                                                              )
+              plt.suptitle(f'Session: {an_animal_name}')    
+              collector.post_hoc_append_container(a_container=_laps_histogram_out_by_animal[an_animal_name])
+              
+              _ripple_histogram_out_by_animal[an_animal_name] = _perform_matplotlib_SINGLE_SERIES_pre_post_scatter(grainularity_desc='by-time-bin',
+                                                                                  epochs_df=deepcopy(active_all_sessions_ripple_time_bin_df).pho.constrain_df_cols(trained_compute_epochs="laps", decoder_identifier="pseudo2D", masked_time_bin_fill_type='dropped', custom_replay_name="withNormalComputedReplays-qclu_[1, 2, 4, 6, 7, 8, 9]-frateThresh_2.0", animal=an_animal_name), # , time_bin_size=a_time_bin_size
+                                                                                  **_common_kwargs, context_prefix = f'{an_animal_name} - ',
+                                                                                  )
+              plt.suptitle(f'Session: {an_animal_name}')
+              # collector.post_hoc_append(figs=[a_container.fig], axes=(a_container.ax_dict or a_container.axes), contexts=[(a_container.plots.context or None)])
+              collector.post_hoc_append_container(a_container=_ripple_histogram_out_by_animal[an_animal_name]) # new_figs_dict
+              
+      ## END with CaptureNewFiguresContextManager() as fig_capturer.....
+
+      new_figs_dict = fig_capturer.new_fig_dict
+      # new_figs_dict
+      # collector.post_hoc_append(figs=new_figs_dict.values()) # new_figs_dict
+      
+
+  new_figs_dict
+  # collector
+  # join to single figure: new_figs_dict _______________________________________________________________________________________________________________________________________________________________________________________________________________________________________________ #
+
+  # 1) Collect open figures
+  figs = new_figs_dict # PhoActiveFigureManager2D().figures_dict  # {fignum: Figure}
+
+  # 2) Convert to images (pick order you want)
+  pil_images = [figure_to_pil_image(a_fig=f) for _, f in sorted(figs.items())]
+
+  # 3) Compose into a grid (or use horizontal_image_stack/vertical_image_stack)
+  combined_img = vertical_image_stack(pil_images)  # one row; or arrange into rows
+
+  # 4) Show in a new Matplotlib figure
+  new_fig = plt.figure(constrained_layout=True, num='AcrossSessionFigures')
+  ax = new_fig.add_subplot(111)
+  ax.imshow(combined_img)
+  ax.axis('off')
+  plt.show()
+
+  ## Close old open images
+  for k, a_fig in figs.items():
+      plt.close(a_fig)
+      
+  return combined_img, collector
+
+
+
+
+# fig_man = PhoActiveFigureManager2D(name=f'fig_man') # Initialize a new figure manager
+def plot_by_animal_split_histogram_figure(active_all_sessions_laps_time_bin_df: pd.DataFrame, active_all_sessions_ripple_time_bin_df: pd.DataFrame,
+                                           hist_animal_split_samples_df_dict, a_time_bin_size: float = 0.075):
+  """ 
+  
+  Temporarily produces a separate figure for each animal (laps/PBEs) and then merges them to a single figure and closes the temporaries.
+  
+  
+  from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import plot_by_animal_split_histogram_figure
+  """
+  matplotlib.use('Qt5Agg')
+
+  display_context = IdentifyingContext(name=f'fig4_hist_validations')
+  constrained_layout = True
+  ## Debug plot separate for each animals
+  new_figs_dict = {}
+  collector = None
+  with mpl.rc_context(PhoPublicationFigureHelper.rc_context_kwargs({'figure.constrained_layout.use': (constrained_layout or False), 'figure.frameon': False, })): # 'figure.dpi': str(dpi), 'figure.figsize': (12.4, 4.8), , 'figure.figsize': size
+    # Create a FigureCollector instance
+    with FigureCollector(name='fig4_by_animal_sess_validation', base_context=display_context) as collector:
+          
+      with CaptureNewFiguresContextManager() as fig_capturer:
+          # code that generates figures
+          _laps_histogram_out_by_animal = {}
+          _ripple_histogram_out_by_animal = {}
+
+          # _common_kwargs = dict(time_column='t_bin_center', legend_groups_to_solo=[0.025], legend_groups_to_hide=None,)
+          _common_kwargs = dict(
+                  # time_column='t_bin_center',
+                  time_column='delta_aligned_start_t',
+                  legend_groups_to_solo=[0.075], legend_groups_to_hide=None,
+                              #   subplot_by_column='session_name',
+          )
+
+
+          for an_animal_name, a_hist_samples_df_dict in hist_animal_split_samples_df_dict.items():
+              hist_counts_dict, hist_count_extremas_only_dict, hist_count_extrema_ratios, hist_densities_dict, (bin_edges, bin_values) = compute_hist_variables(hist_samples_df_dict=a_hist_samples_df_dict)
+              # animal_bags[an_animal_name] = deepcopy(hist_count_extremas_only_dict)
+              _laps_histogram_out_by_animal[an_animal_name] = _perform_matplotlib_SINGLE_SERIES_pre_post_scatter(grainularity_desc='by-time-bin',
+                                            epochs_df=deepcopy(active_all_sessions_laps_time_bin_df).pho.constrain_df_cols(trained_compute_epochs="laps", decoder_identifier="pseudo2D", masked_time_bin_fill_type='dropped', custom_replay_name="withNormalComputedReplays-qclu_[1, 2, 4, 6, 7, 8, 9]-frateThresh_2.0", animal=an_animal_name), # , time_bin_size=a_time_bin_size
+                                                                              **_common_kwargs, context_prefix = f'{an_animal_name} - ',
+                                                                              )
+              plt.suptitle(f'Animal: {an_animal_name}')    
+              collector.post_hoc_append_container(a_container=_laps_histogram_out_by_animal[an_animal_name])
+              
+              _ripple_histogram_out_by_animal[an_animal_name] = _perform_matplotlib_SINGLE_SERIES_pre_post_scatter(grainularity_desc='by-time-bin',
+                                                                                  epochs_df=deepcopy(active_all_sessions_ripple_time_bin_df).pho.constrain_df_cols(trained_compute_epochs="laps", decoder_identifier="pseudo2D", masked_time_bin_fill_type='dropped', custom_replay_name="withNormalComputedReplays-qclu_[1, 2, 4, 6, 7, 8, 9]-frateThresh_2.0", animal=an_animal_name), # , time_bin_size=a_time_bin_size
+                                                                                  **_common_kwargs, context_prefix = f'{an_animal_name} - ',
+                                                                                  )
+              plt.suptitle(f'Animal: {an_animal_name}')
+              # collector.post_hoc_append(figs=[a_container.fig], axes=(a_container.ax_dict or a_container.axes), contexts=[(a_container.plots.context or None)])
+              collector.post_hoc_append_container(a_container=_ripple_histogram_out_by_animal[an_animal_name]) # new_figs_dict
+              
+      ## END with CaptureNewFiguresContextManager() as fig_capturer.....
+
+      new_figs_dict = fig_capturer.new_fig_dict
+      # new_figs_dict
+      # collector.post_hoc_append(figs=new_figs_dict.values()) # new_figs_dict
+      
+
+  new_figs_dict
+  # collector
+  # join to single figure: new_figs_dict _______________________________________________________________________________________________________________________________________________________________________________________________________________________________________________ #
+
+  # 1) Collect open figures
+  figs = new_figs_dict # PhoActiveFigureManager2D().figures_dict  # {fignum: Figure}
+
+  # 2) Convert to images (pick order you want)
+  pil_images = [figure_to_pil_image(a_fig=f) for _, f in sorted(figs.items())]
+
+  # 3) Compose into a grid (or use horizontal_image_stack/vertical_image_stack)
+  combined_img = vertical_image_stack(pil_images)  # one row; or arrange into rows
+
+  # 4) Show in a new Matplotlib figure
+  new_fig = plt.figure(constrained_layout=True, num='AcrossAnimalsFigures')
+  ax = new_fig.add_subplot(111)
+  ax.imshow(combined_img)
+  ax.axis('off')
+  plt.show()
+
+  ## Close old open images
+  for k, a_fig in figs.items():
+      plt.close(a_fig)
+      
+  return combined_img, collector
+
+
+
+# ==================================================================================================================================================================================================================================================================================== #
+# 2025-10-31 Find all potentially good KDIBA SESSIONS:                                                                                                                                                                                                                                 #
+# ==================================================================================================================================================================================================================================================================================== #
+import pandas as pd 
+from pathlib import Path
+from neuropy.utils.result_context import IdentifyingContext
+
+
+# @function_attributes(short_name=None, tags=['kdiba', 'fixup', 'sessions'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2025-10-31 18:33', related_items=[])
+def process_good_bad_sess_table(a_csv_path: Path, a_sess_good_bad_name: str ='good'):
+    """ processing MATLAB's output files to determine good/bad sessions
+
+    Usage:
+
+        sessions_table_paths_dict = {'bad': Path("C:/Users/pho/repos/matlab-to-neuropy-exporter/output/2025-10-31_bad_sessions_table.csv"),
+                'good': Path("C:/Users/pho/repos/matlab-to-neuropy-exporter/output/2025-10-31_good_sessions_table.csv"),
+        }
+
+
+        should_print: bool = True
+        for a_sess_good_bad_name, a_path in sessions_table_paths_dict.items():
+
+            sess_table, out_init_str = process_good_bad_sess_table(a_csv_path=a_path, a_sess_good_bad_name=a_sess_good_bad_name)
+            if should_print:
+                print(f'========================== {a_sess_good_bad_name} =======================')
+                print(f'{out_init_str}')    
+
+
+
+    """
+    sess_table: pd.DataFrame = pd.read_csv(a_csv_path)
+
+    
+    session_path_col_name: str = {'good': 'session_export_path', 'bad': 'session_folder'}[a_sess_good_bad_name]
+
+    loc_0 = sess_table.columns.get_loc(session_path_col_name)
+    sess_table_split = sess_table[session_path_col_name].str.split(pat='\\', expand=True).add_prefix('session_export_path_')
+    sess_table = pd.concat([sess_table.iloc[:, :loc_0], sess_table_split, sess_table.iloc[:, loc_0:]], axis=1)
+    sess_table = sess_table.drop(columns=[session_path_col_name])
+
+    # Drop columns: 'session_export_path_0', 'session_export_path_1'
+    sess_table = sess_table.drop(columns=['session_export_path_0', 'session_export_path_1'])
+
+    # Rename column 'session_export_path_3' to 'animal'
+    sess_table = sess_table.rename(columns={'session_export_path_3': 'animal'})
+
+    # Rename column 'session_export_path_5' to 'session_name'
+    if 'session_name' not in sess_table.columns:
+        sess_table = sess_table.rename(columns={'session_export_path_5': 'session_name'})
+    else:
+        sess_table = sess_table.drop(columns=['session_export_path_5'])
+        pass ## we already have this column
+    
+
+    # Rename column 'session_export_path_4' to 'exper_name'
+    sess_table = sess_table.rename(columns={'session_export_path_4': 'exper_name'})
+
+    # Rename column 'session_export_path_2' to 'format_name'
+    sess_table = sess_table.rename(columns={'session_export_path_2': 'format_name'})
+
+    # Convert text to lowercase in columns: 'format_name', 'animal', 'exper_name'
+    sess_table['format_name'] = sess_table['format_name'].str.lower()
+    sess_table['animal'] = sess_table['animal'].str.lower()
+    sess_table['exper_name'] = sess_table['exper_name'].str.lower()
+
+
+    # Select columns: 'format_name', 'animal' and 2 other columns
+    sess_table = sess_table.loc[:, ['format_name', 'animal', 'exper_name', 'session_name']].drop_duplicates(subset=['session_name'], ignore_index=True, inplace=False)
+    # Sort by columns: 'format_name' (ascending), 'animal' (ascending) and 2 other columns
+    sess_table = sess_table.sort_values(['format_name', 'animal', 'session_name', 'exper_name'])
+
+    out_contexts = []
+    for a_row in sess_table.itertuples(index=False, name='ContextRow'):
+        out_contexts.append(IdentifyingContext(**a_row._asdict()))
+        
+    out_init_str: str = ',\n'.join([ctx.get_initialization_code_string() for ctx in out_contexts])
+
+    return sess_table, out_init_str
+
+
+
+
+
+# ==================================================================================================================================================================================================================================================================================== #
+# 2025-10-25 - Previous stuff regarding bootstrapping                                                                                                                                                                                                                                  #
+# ==================================================================================================================================================================================================================================================================================== #
+
+import random
+import numpy as np
+import pandas as pd
+from scipy.special import rel_entr
+from scipy import stats
+from scipy.stats import chisquare, chi2_contingency
+
+from typing import NewType
+
+SeriesLetter = NewType('SeriesLetter', str) # a letter in ['a', 'b', 'c', 'd'] coresponding to one of the four configurations
+AnimalName = NewType('AnimalName', str) # an animal name in ['gor01', 'vvp01', ''] coresponding to one of the three animals
+SessionName = NewType('SessionName', str) # an animal name in ['gor01', 'vvp01', ''] coresponding to one of the three animals
+
+def plot_fisher_z(sim_diffs, num_bootstrap_samples, curr_num_draws, extra_title: str='', ax=None):
+    fig_title: str = f'{extra_title}fisherZ (from Teams) bootstrap: num_bootstrap_samples: {num_bootstrap_samples}, num_draws: {curr_num_draws}'
+    if ax is None:
+        fig, ax = plt.subplots(num=fig_title, clear=True)
+    else:
+        plt.sca(ax)
+        fig = ax.get_figure()
+        
+    ax.hist(sim_diffs, bins=25)
+    plt.title(fig_title)
+    plt.xlabel('fisherZ(post) - fisherZ(pre)')
+    plt.ylabel('counts')
+    plt.axvline(0.0, color='red', alpha=0.7)
+    return fig, ax
+
+def plot_earthmovers(sim_diffs, num_bootstrap_samples, extra_title: str='', ax=None):
+    fig_title: str = f'{extra_title}EarthMovers bootstrap: num_bootstrap_samples: {num_bootstrap_samples}, num_draws: realistic'
+    if ax is None:
+        fig, ax = plt.subplots(num=fig_title, clear=True)
+    else:
+        plt.sca(ax)
+        fig = ax.get_figure()
+        
+    ax.hist(sim_diffs, bins=25)
+    plt.title(fig_title)
+    plt.xlabel('EarthMovers(post) - EarthMovers(pre)')
+    plt.ylabel('counts')
+    plt.axvline(0.0, color='red', alpha=0.7)
+    return fig, ax
+
+def plot_kldivergence(sim_diffs, num_bootstrap_samples, extra_title: str='', ax=None):
+    fig_title: str = f'{extra_title}KLDiv bootstrap: num_bootstrap_samples: {num_bootstrap_samples}, num_draws: realistic'
+    if ax is None:
+        fig, ax = plt.subplots(num=fig_title, clear=True)
+    else:
+        plt.sca(ax)
+        fig = ax.get_figure()
+
+    ax.hist(sim_diffs, bins=25)
+    plt.title(fig_title)
+    plt.xlabel('KLDiv(post) - KLDiv(pre)')
+    plt.ylabel('counts')
+    plt.axvline(0.0, color='red', alpha=0.7)
+    return fig, ax
+
+
+# @function_attributes(short_name=None, tags=['PENDING', 'count', 'extrema'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2025-10-16 13:04', related_items=[])
+# def compute_hist_variables(df: pd.DataFrame, column_name: str = 'P_Short', n_bins: int = 11, hist_range_min_max = (0.0, 1.0), use_density: bool = False, **kwargs):
+#     """ computes the counts, extrema counts, ratios, densities, etc for the dataframe passed. """
+#     bin_values: NDArray = np.linspace(*hist_range_min_max, n_bins)
+#     ## ensure only a single time_bin_size is in here so we're not multi-counting
+#     # df_tbs: pd.DataFrame = pre_delta_df[pre_delta_df['time_bin_size']==time_bin_size]
+#     unique_time_bin_sizes = np.unique(df['time_bin_size'].to_numpy())
+#     assert len(unique_time_bin_sizes) == 1, f"unique_time_bin_sizes: {unique_time_bin_sizes} should only contain one time_bin_size to get accurate counts!"
+
+#     ## clean up NaNs before plotting
+#     df = df.dropna(subset=[column_name], how='any', inplace=False)
+#     # _fig_container.plots.hist['epochs_pre_delta'][time_bin_size] = df_tbs[column_name].hist(ax=ax_dict['epochs_pre_delta'], alpha=0.5, label=str(time_bin_size), **histogram_kwargs)     
+#     data = df[column_name].dropna()
+
+#     # Compute histogram bins and counts using numpy to match pandas .hist() behavior
+#     counts, bin_edges = np.histogram(data, bins=n_bins, range=hist_range_min_max, density=use_density)
+
+#     # hist_count_extremas_only_dict = {k:np.array([v[0], v[-1]]) for k, v in hist_counts_dict.items()}
+#     # hist_count_extrema_ratios = {k:(float(v[0])/float(v[-1])) for k, v in hist_counts_dict.items()}
+#     # hist_densities_dict = {k:(v.astype(float)/np.sum(v)) for k, v in hist_counts_dict.items()}
+    
+#     count_extremas_only = np.array([counts[0], counts[-1]])
+#     count_extrema_ratios = (float(counts[0])/float(counts[-1]))
+#     densities = (counts.astype(float)/np.sum(counts))
+    
+#     ## OUTPUTS: hist_counts_dict, hist_densities_dict, hist_count_extremas_only_dict, hist_count_extrema_ratios
+#     return counts, bin_edges, bin_values, count_extremas_only, count_extrema_ratios, densities
+
+
+
+@function_attributes(short_name=None, tags=['PENDING', 'count', 'extrema'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2025-10-16 13:04', related_items=[])
+def compute_hist_variables(hist_samples_df_dict: Dict[SeriesLetter, pd.DataFrame], column_name: str = 'P_Short', n_bins: int = 11, hist_range_min_max = (0.0, 1.0), use_density: bool = False, enable_safety_checks:bool=True, *kwargs):
+    """ computes the counts, extrema counts, ratios, densities, etc for the dataframe passed. """
+    bin_values: NDArray = np.linspace(*hist_range_min_max, n_bins)
+    
+    if enable_safety_checks:
+        hist_counts_dict = {}
+        
+        for k, df in hist_samples_df_dict.items():
+            ## ensure only a single time_bin_size is in here so we're not multi-counting
+            # df_tbs: pd.DataFrame = pre_delta_df[pre_delta_df['time_bin_size']==time_bin_size]
+            unique_time_bin_sizes = np.unique(df['time_bin_size'].to_numpy())
+            assert len(unique_time_bin_sizes) == 1, f"unique_time_bin_sizes: {unique_time_bin_sizes} should only contain one time_bin_size to get accurate counts!"
+
+            ## clean up NaNs before plotting
+            df = df.dropna(subset=[column_name], how='any', inplace=False)
+            # _fig_container.plots.hist['epochs_pre_delta'][time_bin_size] = df_tbs[column_name].hist(ax=ax_dict['epochs_pre_delta'], alpha=0.5, label=str(time_bin_size), **histogram_kwargs)     
+            data = df[column_name].dropna()
+
+            # Compute histogram bins and counts using numpy to match pandas .hist() behavior
+            counts, bin_edges = np.histogram(data, bins=n_bins, range=hist_range_min_max, density=use_density)
+            hist_counts_dict[k] = counts ## add the counts to the dict
+
+    else:
+        ## compute all inline, assumes only one time_bin_size, etc
+        bin_edges = None
+        hist_counts_dict = {k:np.histogram(df.dropna(subset=[column_name], how='any', inplace=False)[column_name].dropna(), bins=n_bins, range=hist_range_min_max, density=use_density)[0] for k, df in hist_samples_df_dict.items()}
+
+    hist_count_extremas_only_dict = {k:np.array([v[0], v[-1]]) for k, v in hist_counts_dict.items()}
+    hist_count_extrema_ratios = {k:(float(v[0])/float(v[-1])) for k, v in hist_counts_dict.items()}
+    hist_densities_dict = {k:(v.astype(float)/np.sum(v)) for k, v in hist_counts_dict.items()}
+    
+    # count_extremas_only = np.array([counts[0], counts[-1]])
+    # count_extrema_ratios = (float(counts[0])/float(counts[-1]))
+    # densities = (counts.astype(float)/np.sum(counts))
+    
+    ## OUTPUTS: hist_counts_dict, hist_densities_dict, hist_count_extremas_only_dict, hist_count_extrema_ratios
+    return hist_counts_dict, hist_count_extremas_only_dict, hist_count_extrema_ratios, hist_densities_dict, (bin_edges, bin_values)
+
+
+
+
+
+
+@function_attributes(short_name=None, tags=['fig4', 'stats', 'hist', 'final'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2025-10-10 14:13', related_items=[])
+def fig4_hist_stats_pho(bags: Dict, num_bootstrap_samples: int = 10000, confidence_level: float = 0.95):
+    """ fig4_hist_stats_pho to compare the histograms
+    
+    ### 2025-10-10 - Fresh start with binomial resampling
+    
+    'a': PreLaps, 'b': PostLabs, 'c': PrePBEs, 'd': PostPBEs
+    metrics_to_compute = ['EARTHMOVERS', 'KLDIV']
+    
+    bags = {
+        'a': np.array([9558, 312], dtype=int),
+        'b': np.array([1514, 3767], dtype=int),
+        'c': np.array([1616, 282], dtype=int),
+        'd': np.array([906, 721], dtype=int)
+    }
+    
+    """
+
+    def _subfn_simulate_draws(num_red: int, num_blue: int, num_draws: int):
+        """Simulates drawing balls with replacement from a bag, returns a boolean NDArayy with n_draws items.
+        red: 1, blue: 0
+        
+        """
+        # bag = ['red'] * num_red + ['blue'] * num_blue
+        # draws = random.choices(bag, k=num_draws)
+        # # Convert simulation results to a numerical format (e.g., 1 for red, 0 for blue)
+        # draw_binary_outcome_vector = np.array([1 if draw == 'red' else 0 for draw in draws])
+        # return draw_binary_outcome_vector
+        p_red = num_red / (num_red + num_blue)
+        return np.random.binomial(1, p_red, size=num_draws)
+
+
+    def _subfn_bootstrap_mean_ci(num_red: int, num_blue: int, num_bootstrap_samples: int, confidence_level: float=0.95):
+        """Calculates bootstrap confidence intervals for the mean."""
+        # num_draws: int = num_bootstrap_samples
+        num_draws: int = num_red + num_blue
+
+        samples = []
+        means = []
+        # n = len(data)
+        for _ in range(num_bootstrap_samples):
+            # sample = np.random.choice(data, size=n, replace=True)
+            # sample = [1 if draw == 'red' else 0 for draw in random.choices((['red'] * num_red + ['blue'] * num_blue), k=num_draws)]
+            sample = _subfn_simulate_draws(num_red=num_red, num_blue=num_blue, num_draws=num_draws)
+            samples.append(sample)
+            means.append(np.mean(sample))
+
+        alpha = 1.0 - confidence_level
+        lower_bound = np.percentile(means, alpha / 2 * 100)
+        upper_bound = np.percentile(means, (1 - alpha / 2) * 100)
+
+        return np.mean(means), np.std(means), lower_bound, upper_bound, samples
+
+
+    def _subfn_compute_fisher_z(total_n_per_bag: Dict, an_observed_n_red_sample: Dict, a_simulated_prob_by_bag: Dict, k1: str, k2: str):
+        """ captures: nothing 
+        k1, k2: bag_name strings to be compared
+        """
+        n1 = total_n_per_bag[k1]
+        n2 = total_n_per_bag[k2]
+        an_X1 = an_observed_n_red_sample[k1]
+        an_X2 = an_observed_n_red_sample[k2]
+        p1 = a_simulated_prob_by_bag[k1]
+        p2 = a_simulated_prob_by_bag[k2]
+        
+        a_pooled_prob: bool = (an_X1 + an_X2) / (n1 + n2) # booled over the Laps/PBEs for a given result
+        a_z: float = (p1 - p2) / np.sqrt( a_pooled_prob * (1.0 - a_pooled_prob) * ((1.0/n1) + (1.0/n2)) )
+        return a_z, a_pooled_prob, (n1, n2), (an_X1, an_X2), (p1, p2)
+
+
+
+    # ==================================================================================================================================================================================================================================================================================== #
+    # BEGIN FUNCTION BODY                                                                                                                                                                                                                                                                  #
+    # ==================================================================================================================================================================================================================================================================================== #
+
+    
+    metrics_to_compute = ['EARTHMOVERS', 'KLDIV']
+    
+    # num_draws: int = 1024
+    # num_draws: int = 10000
+
+    ## INPUTS: bags, confidence_level, num_simulations
+    alpha: float = 1.0 - confidence_level
+    simulated_samples_by_bag = {}
+    simulated_counts_by_bag = {}
+    # simulation_results_by_bag = {}
+    simulation_results: List[Dict] = []
+    total_n_per_bag: Dict = {bag_name:np.sum(ball_counts) for bag_name, ball_counts in bags.items()}
+
+    # Main Bootstrap loop ________________________________________________________________________________________________________________________________________________________________________________________________________________________________________________________________ #
+    for _ in range(num_bootstrap_samples):
+        
+        an_observed_n_red_sample = {}
+
+        for bag_name, ball_counts in bags.items():
+            if bag_name not in simulated_samples_by_bag:
+                simulated_samples_by_bag[bag_name] = []
+                simulated_counts_by_bag[bag_name] = []
+                
+            num_red, num_blue = ball_counts
+            
+            # ## override curr_num_draws
+            # curr_num_draws = 1024
+            # total_n_per_bag[bag_name] = curr_num_draws
+            
+            ## typical (non-overriden) curr_num_draws:
+            curr_num_draws = num_red + num_blue
+            
+            sample = _subfn_simulate_draws(num_red=num_red, num_blue=num_blue, num_draws=curr_num_draws)
+            # sample = simulate_draws(num_red=num_red, num_blue=num_blue, num_draws=num_draws)
+            simulated_samples_by_bag[bag_name].append(sample)
+            ## Get the counts from the sample:
+            obs_num_red: int = np.sum(sample)
+            obs_num_blue: int = curr_num_draws - obs_num_red
+            
+            an_observed_n_red_sample[bag_name] = obs_num_red
+            simulated_counts_by_bag[bag_name].append((obs_num_red, obs_num_blue))
+            
+        ## END for bag_name, ball...
+        
+        ## Get most recent sample of pre-delta: ('a', 'c') and do the test
+        a_simulation_result = {}
+
+        # a_simulated_prob_by_bag = {k:(v[-1][0] / np.sum(v[-1])) for k, v in simulated_counts_by_bag.items()}  ## -1 refers to only the last sample, [0] refers to the top extrema
+        # a_simulated_prob_dist_by_bag = {k:(v[-1] / np.sum(v[-1])) for k, v in simulated_counts_by_bag.items()}  ## -1 refers to only the last sample, [0] refers to the top extrema
+
+        a_simulated_prob_by_bag = {k:(np.asarray(v[-1], dtype=float)[0] / np.sum(np.asarray(v[-1], dtype=float))) for k, v in simulated_counts_by_bag.items()}  ## -1 refers to only the last sample, [0] refers to the top extrema
+        a_simulated_prob_dist_by_bag = {k:(np.asarray(v[-1], dtype=float) / np.sum(np.asarray(v[-1], dtype=float))) for k, v in simulated_counts_by_bag.items()}  ## -1 refers to only the last sample, [0] refers to the top extrema
+
+        ## INPUTS: total_n_per_bag, an_observed_n_red_sample, a_simulated_prob_by_bag, k1, k2
+        a_simulation_result.update(**a_simulated_prob_by_bag)
+        # a_simulation_result['p_pooled'] = # a_z, a_pooled_prob, (n1, n2), (an_X1, an_X2), (p1, p2)
+        # a_simulation_result['pre_delta'] = compute_fisher_z(total_n_per_bag=total_n_per_bag, an_observed_n_red_sample=an_observed_n_red_sample, a_simulated_prob_by_bag=a_simulated_prob_by_bag, k1='a', k2='c')
+        # a_simulation_result['post_delta'] = compute_fisher_z(total_n_per_bag=total_n_per_bag, an_observed_n_red_sample=an_observed_n_red_sample, a_simulated_prob_by_bag=a_simulated_prob_by_bag, k1='b', k2='d')
+        # a_simulation_result['diff'] = np.abs(a_simulation_result['post_delta'][0]) - np.abs(a_simulation_result['pre_delta'][0]) ## [0] is inexing into the tuple (a_z, a_pooled_prob, (n1, n2), (an_X1, an_X2), (p1, p2))
+
+        metrics_to_compute = ['EARTHMOVERS', 'KLDIV']
+        
+        def _subfn_KL_DIV(p, q, epsilon: float = 1e-10):
+            """ stabilized KLDivergence by adding a small epsilon.
+            """
+            p, q = p + epsilon, q + epsilon
+            p /= p.sum(); q /= q.sum()
+            return np.sum(rel_entr(p, q))
+
+
+        ## EARTHMOVERS
+        a_simulation_result['KLDIV_pre_delta'] = _subfn_KL_DIV(a_simulated_prob_dist_by_bag['a'], a_simulated_prob_dist_by_bag['c'])
+        a_simulation_result['KLDIV_post_delta'] = _subfn_KL_DIV(a_simulated_prob_dist_by_bag['b'], a_simulated_prob_dist_by_bag['d'])
+        
+        ## KL Divergence
+        a_simulation_result['EARTHMOVERS_pre_delta'] = stats.wasserstein_distance(a_simulated_prob_dist_by_bag['a'], a_simulated_prob_dist_by_bag['c'])
+        a_simulation_result['EARTHMOVERS_post_delta'] = stats.wasserstein_distance(a_simulated_prob_dist_by_bag['b'], a_simulated_prob_dist_by_bag['d'])
+        
+        ## Broken EARTHMOVERS: ValueError: Value and weight array-likes for the same empirical distribution must be of the same size.
+        # a_simulation_result['pre_delta'] = stats.wasserstein_distance(simulated_samples_by_bag['a'][-1], simulated_samples_by_bag['c'][-1], a_simulated_prob_dist_by_bag['a'], a_simulated_prob_dist_by_bag['c']) # compute_fisher_z(total_n_per_bag=total_n_per_bag, an_observed_n_red_sample=an_observed_n_red_sample, a_simulated_prob_by_bag=a_simulated_prob_by_bag, k1='a', k2='c')
+        # a_simulation_result['post_delta'] = stats.wasserstein_distance(simulated_samples_by_bag['b'][-1], simulated_samples_by_bag['d'][-1], a_simulated_prob_dist_by_bag['b'], a_simulated_prob_dist_by_bag['d'])
+        
+        # simulated_samples_by_bag[bag_name]
+        
+        # a_simulation_result['diff'] = np.abs(a_simulation_result['post_delta']) - np.abs(a_simulation_result['pre_delta']) ## [0] is inexing into the tuple (a_z, a_pooled_prob, (n1, n2), (an_X1, an_X2), (p1, p2))
+        a_simulation_result['EARTHMOVERS_diff'] = a_simulation_result['EARTHMOVERS_post_delta'] - a_simulation_result['EARTHMOVERS_pre_delta'] ## [0] is inexing into the tuple (a_z, a_pooled_prob, (n1, n2), (an_X1, an_X2), (p1, p2))
+        a_simulation_result['KLDIV_diff'] = a_simulation_result['KLDIV_post_delta'] - a_simulation_result['KLDIV_pre_delta'] ## [0] is inexing into the tuple (a_z, a_pooled_prob, (n1, n2), (an_X1, an_X2), (p1, p2))
+        
+        simulation_results.append(a_simulation_result)
+
+    # metric_diff_names = [f'{k}_diff' for k in metrics_to_compute]
+    sim_diffs_dict = {k:np.array([a_sim[f'{k}_diff'] for a_sim in simulation_results]) for k in metrics_to_compute}
+    # sim_diffs = np.array([a_sim['diff'] for a_sim in simulation_results])
+    ## OUTPUTS: simulation_results, sim_diffs
+    # np.shape(sim_diffs)
+    # sim_diffs
+
+    simulation_results_df: pd.DataFrame = pd.DataFrame(simulation_results)
+    return sim_diffs_dict, simulation_results_df
+
+
+
+# ==================================================================================================================================================================================================================================================================================== #
+# 2025-10-09 - PhoDibaPaper2025 Figure Finalization                                                                                                                                                                                                                                    #
+# ==================================================================================================================================================================================================================================================================================== #
+
+from pyphocorehelpers.DataStructure.RenderPlots.MatplotLibRenderPlots import FigureCollector
+from pyphoplacecellanalysis.SpecificResults.PhoDiba2023Paper import PhoPublicationFigureHelper
+from pyphoplacecellanalysis.GUI.PyQtPlot.Widgets.ContainerBased.PhoContainerTool import GenericMatplotlibContainer
+
+
+
+class HistDistributionPlotterTest:
+    """ 
+        from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import HistDistributionPlotterTest
+
+        ## INPUTS: bin_values
+        # hist_data_array_dict = deepcopy(hist_counts_dict)
+        hist_data_array_dict = deepcopy(hist_densities_dict)
+        bin_values = _laps_histogram_out.plots_data.hist['epochs_pre_delta'][a_time_bin_size]['bin_values']
+        bin_edges = _laps_histogram_out.plots_data.hist['epochs_pre_delta'][a_time_bin_size]['bin_edges']
+        # hist_range_min_max = _laps_histogram_out.plots_data.hist['epochs_pre_delta'][a_time_bin_size]['hist_range_min_max']
+        # n_bins: int = _laps_histogram_out.plots_data.hist['epochs_pre_delta'][a_time_bin_size]['n_bins']
+        hist_range_min_max = (bin_values[0], bin_values[-1])
+        n_bins: int = len(bin_values)
+
+        use_density: bool = False
+        plotter = HistDistributionPlotterTest()
+
+        collector = plotter.plot_hists(hist_data_array_dict, bin_values)
+        collector
+    """
+    def plot_hists(self, hist_data_array_dict: Dict, bin_values: NDArray, bin_edges: NDArray, **kwargs):
+        """ 
+        
+        , n_bins: int
+        
+        """
+        
+        n_bins: int = kwargs.pop('n_bins', (len(bin_edges)-1))
+        hist_range_min_max = kwargs.pop('hist_range_min_max', (bin_values[0], bin_values[-1]))
+
+
+        with mpl.rc_context(PhoPublicationFigureHelper.rc_context_kwargs(prepare_for_publication=True, **{'figure.figsize': (6.5, 2), 'figure.dpi': '220',})):
+        # with mpl.rc_context(PhoPublicationFigureHelper.rc_context_kwargs(prepare_for_publication=False, **{})):
+
+            # Create a FigureCollector instance
+            with FigureCollector(name='test_Fig4_stats', base_context=IdentifyingContext()) as collector:
+
+                fig = collector.build_or_reuse_figure(fignum='test_Fig4_stats', clear=True) 
+                _fig_container: GenericMatplotlibContainer = GenericMatplotlibContainer(name='plot_pre_scatter_post_matplotlib')
+                _fig_container.fig = fig
+                fig, ax_dict = collector.subplot_mosaic(
+                    [
+                        ["a", 'b'],
+                        ['c','d'],        
+                    ],
+                    # set the height ratios between the rows
+                    sharex=True, sharey=True,
+                    width_ratios = [1, 1],
+                    gridspec_kw=dict(wspace=0, hspace=0.15), # `wspace=0`` is responsible for sticking the pf and the activity axes together with no spacing
+                    extant_fig=fig,
+                ) 
+                _fig_container.ax_dict = ax_dict
+                fig.suptitle('test_Fig4_stats')
+
+                # histogram_kwargs = dict(orientation="horizontal", bins=11)
+                histogram_kwargs = dict(orientation="vertical", bins=n_bins, range=hist_range_min_max)
+                histogram_kwargs.update(dict(color='blue', ))
+                # val = np.linspace(0, 1.0, 11)
+                
+                for k, v in hist_data_array_dict.items():
+                    # ax_dict[k].hist(v, bins=histogram_kwargs['bins'], range=hist_range_min_max, density=use_density, alpha=0.5, label=f"{k}", **{k: v for k, v in histogram_kwargs.items() if k not in ['bins', 'range', 'density']})
+                    # ax_dict[k].hist(bin_values, weights=v, alpha=0.5, label=f"{k}", **{k: v for k, v in histogram_kwargs.items() if k not in ['bins', 'range', 'density']})
+                    ax_dict[k].stairs(v, bin_edges, alpha=0.5, fill=True, hatch='//', label=f"{k}", **{k: v for k, v in histogram_kwargs.items() if k not in ['bins', 'range', 'density']})
+                    ax_dict[k].stairs(v, bin_edges, alpha=0.9, fill=False, label=f"{k}", **{k: v for k, v in histogram_kwargs.items() if k not in ['bins', 'range', 'density']}) ## for edges
+
+                    # ax_dict[k].set_ylabel(k)
+                    ax_dict[k].set_title(k)
+                    # val, weight = zip(*[(k, v) for k,v in counted_data.items()])
+
+                    # plt.hist(val, weights=weight)
+                    # ax_dict[k]
+
+        return collector
 
 
 
@@ -3269,36 +11781,47 @@ class GridBinBoundsHelpers:
 
 
 
-def final_process_bapun_all_comps(curr_active_pipeline, posthoc_save: bool=True, override_parameters_flat_keypaths_dict=None, active_data_mode_name = 'bapun', time_bin_size=0.5):
-    """ Main non-kdiba processing/computation function (for Bapun/Rachel/etc sessions)
+def _non_kdiba_session_preprocessing_is_complete(sess, active_maze_epoch_names) -> bool:
+    if not sess.position.has_linear_pos:
+        return False
+    if sess.laps is None or len(sess.laps) == 0:
+        return False
+    laps_df = sess.laps.to_dataframe()
+    if not all(c in laps_df.columns for c in ['maze_id', 'lap_dir']):
+        return False
+    pos_df = sess.position.to_dataframe()
+    if 'approx_head_dir_degrees' not in pos_df.columns:
+        return False
+    return True
+
+
+def final_process_bapun_all_comps(curr_active_pipeline, posthoc_save: bool=True, override_parameters_flat_keypaths_dict=None, active_data_mode_name = 'bapun', time_bin_size=0.5, overwrite_extant: bool=False, **kwargs):
+    """ Main non-kdiba processing/computation function (for Bapun/Rachel/DANDI NWB/etc sessions)
     
     from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import final_process_bapun_all_comps
     curr_active_pipeline = final_process_bapun_all_comps(curr_active_pipeline=curr_active_pipeline, posthoc_save=True)
     
     """
-    from neuropy.core.session.Formats.BaseDataSessionFormats import HardcodedProcessingParameters
-    from neuropy.core.session.Formats.Specific.BapunDataSessionFormat import BapunDataSessionFormatRegisteredClass
-    from neuropy.core.epoch import Epoch, ensure_dataframe, ensure_Epoch, EpochsAccessor
-    from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import build_contextual_pf2D_decoder, decode_using_contextual_pf2D_decoder
-    from pyphoplacecellanalysis.Analysis.Decoder.context_dependent import GenericDecoderDictDecodedEpochsDictResult
-    from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.EpochComputationFunctions import EpochComputationFunctions, EpochComputationsComputationsContainer
-    from neuropy.analyses.placefields import Position
-    from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import post_process_non_kdiba
-    from neuropy.analyses.laps import estimate_session_laps
-
-    hardcoded_params: HardcodedProcessingParameters = deepcopy(BapunDataSessionFormatRegisteredClass._get_session_specific_parameters(session_context=curr_active_pipeline.get_session_context()))
-    # linearization_method: str = hardcoded_params.lap_estimation_parameters.pop('linearization_method', 'umap') # 'shapely'
-    # print(f'linearization_method: {linearization_method}')
-    # active_data_mode_name = 'rachel'
-    return final_process_non_kdiba_all_comps(curr_active_pipeline, active_data_mode_name=active_data_mode_name, posthoc_save=posthoc_save, override_parameters_flat_keypaths_dict=override_parameters_flat_keypaths_dict, time_bin_size=time_bin_size)
+    return final_process_non_kdiba_all_comps(curr_active_pipeline, active_data_mode_name=active_data_mode_name, posthoc_save=posthoc_save, override_parameters_flat_keypaths_dict=override_parameters_flat_keypaths_dict, time_bin_size=time_bin_size, overwrite_extant=overwrite_extant, **kwargs)
 
     
 @function_attributes(short_name=None, tags=['bapun'], input_requires=[], output_provides=[], uses=['post_process_non_kdiba', 'LapsAccessor.non_kdiba_laps_determine_directions'], used_by=[], creation_date='2025-09-19 17:50', related_items=[])
-def final_process_non_kdiba_all_comps(curr_active_pipeline, active_data_mode_name: str = 'bapun', posthoc_save: bool=True, override_parameters_flat_keypaths_dict=None, time_bin_size=0.5):
-    """ 
-    from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import final_process_bapun_all_comps
-    curr_active_pipeline = final_process_bapun_all_comps(curr_active_pipeline=curr_active_pipeline, posthoc_save=True)
-    
+def final_process_non_kdiba_all_comps(curr_active_pipeline, active_data_mode_name: str = 'bapun', posthoc_save: bool=True, override_parameters_flat_keypaths_dict=None, time_bin_size=0.5, overwrite_extant: bool=False, **kwargs):
+    """ Recompute or resume Bapun/Rachel (non-KDiba) session processing and placefield computations.
+
+    When ``overwrite_extant=False`` (default), skips session preprocessing steps whose outputs already exist
+    (epoch fixup, linearization, laps, lap directions, head-dir columns) and relies on pipeline validators
+    to skip already-valid PF/decoding results. When ``overwrite_extant=True``, always reruns preprocessing
+    as on a fresh session; ``perform_computations`` still uses ``overwrite_extant_results=False``.
+
+    Resume a loaded pickle (skip clobbering extant work):
+
+        curr_active_pipeline = final_process_bapun_all_comps(curr_active_pipeline, posthoc_save=True, overwrite_extant=False)
+
+    Force preprocessing refresh:
+
+        curr_active_pipeline = final_process_bapun_all_comps(curr_active_pipeline, posthoc_save=True, overwrite_extant=True)
+
     """
     from neuropy.core.session.Formats.BaseDataSessionFormats import HardcodedProcessingParameters
     from neuropy.core.session.Formats.Specific.BapunDataSessionFormat import BapunDataSessionFormatRegisteredClass
@@ -3315,10 +11838,14 @@ def final_process_non_kdiba_all_comps(curr_active_pipeline, active_data_mode_nam
     from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import post_process_non_kdiba
     from neuropy.analyses.laps import estimate_session_laps
     from neuropy.utils.mixins.indexing_helpers import get_dict_subset
+    from neuropy.utils.position_util import build_shapely_maze_collection_for_session
  
 
     ## define lienarization kwargs:
     # linearization_kwargs = dict(method=linearization_method, all_session_mazes=all_session_mazes)
+
+
+    active_computation_functions_name_includelist = kwargs.pop('active_computation_functions_name_includelist', None)
 
     active_data_mode_registered_class, active_data_mode_type_properties = curr_active_pipeline.sess.config.get_format_data_session_type_class_info()
 
@@ -3341,12 +11868,26 @@ def final_process_non_kdiba_all_comps(curr_active_pipeline, active_data_mode_nam
 
     # basedir = Path('/media/halechr/MAX/Data/Rachel/Cho_241117_Session2').resolve()
     ## INPUTS: basedir 
-    linearization_kwargs = hardcoded_params.linearization_parameters
+    linearization_kwargs = dict(hardcoded_params.linearization_parameters or {})
     linearization_method: str = linearization_kwargs.get('method', 'umap')
 
-    # session_epochs: Epoch = BapunDataSessionFormatRegisteredClass.session_fixup_epochs(sess=curr_active_pipeline.sess)
-    session_epochs: Epoch = BapunDataSessionFormatRegisteredClass.session_fixup_epochs(sess=curr_active_pipeline.sess, override_extant=True)
+    if hasattr(active_data_mode_registered_class, 'session_fixup_epochs'):
+        session_epochs: Epoch = active_data_mode_registered_class.session_fixup_epochs(sess=curr_active_pipeline.sess, override_extant=overwrite_extant)
+    else:
+        session_epochs: Epoch = deepcopy(curr_active_pipeline.sess.epochs)
     session_epochs
+    if hasattr(active_data_mode_registered_class, '_get_activity_epoch_labels'):
+        resolved_activity_epoch_labels = active_data_mode_registered_class._get_activity_epoch_labels(curr_active_pipeline.sess)
+        if len(resolved_activity_epoch_labels) > 0:
+            hardcoded_params.non_global_activity_session_names = list(resolved_activity_epoch_labels)
+            if hasattr(active_data_mode_registered_class, '_get_decoder_building_epoch_labels'):
+                hardcoded_params.decoder_building_session_names = active_data_mode_registered_class._get_decoder_building_epoch_labels(curr_active_pipeline.sess)
+
+    if linearization_kwargs.get('method') == 'shapely' and linearization_kwargs.get('all_session_mazes') is not None:
+
+        
+        linearization_kwargs['all_session_mazes'] = build_shapely_maze_collection_for_session(curr_active_pipeline, pos_df=curr_active_pipeline.sess.position.to_dataframe(), geometry_template=linearization_kwargs['all_session_mazes'], maze_epoch_keys=hardcoded_params.non_global_activity_session_names, epochs_df=curr_active_pipeline.sess.epochs.to_dataframe(),
+                                                                                                valid_epochs_override=linearization_kwargs.pop('valid_epochs_override', linearization_kwargs['all_session_mazes'].valid_epochs))
 
     curr_epoch_names: List[str] = curr_active_pipeline.sess.epochs.to_dataframe()['label'].to_list()
     print(f'curr_epoch_names: {curr_epoch_names}')
@@ -3354,32 +11895,47 @@ def final_process_non_kdiba_all_comps(curr_active_pipeline, active_data_mode_nam
     ## Build umap position so it will go to filtered
 
     active_maze_epoch_names = deepcopy(hardcoded_params.non_global_activity_session_names) # ['maze1', 'maze2'] or ['roam', 'sprinkle']
-    active_maze_epochs_df: pd.DataFrame = curr_active_pipeline.sess.paradigm.to_dataframe() # ['label']
+    active_maze_epochs_df: pd.DataFrame = curr_active_pipeline.sess.epochs.to_dataframe() # post-fixup epochs (not raw paradigm)
     active_maze_epochs_df = active_maze_epochs_df[active_maze_epochs_df['label'].isin(active_maze_epoch_names)]
-    curr_active_pipeline.sess.active_maze_epochs_df = ensure_Epoch(deepcopy(active_maze_epochs_df)) ## Set the dataframe's `curr_active_pipeline.sess.active_maze_epochs_df` property
+    if overwrite_extant or not hasattr(curr_active_pipeline.sess, 'active_maze_epochs_df'):
+        curr_active_pipeline.sess.active_maze_epochs_df = ensure_Epoch(deepcopy(active_maze_epochs_df)) ## Set the dataframe's `curr_active_pipeline.sess.active_maze_epochs_df` property
 
 
-    lap_estimation_parameters = (hardcoded_params.lap_estimation_parameters or {})
+    try:
+        lap_estimation_parameters = dict(curr_active_pipeline.sess.config.preprocessing_parameters.epoch_estimation_parameters.laps.to_dict())
+    except AttributeError:
+        lap_estimation_parameters = (hardcoded_params.lap_estimation_parameters or {})
     custom_lap_estimation_fn = lap_estimation_parameters.get('custom_lap_estimation_fn', None) ## defines a custom function to estimate the laps
 
-    if custom_lap_estimation_fn is None:
-        print(f'computing linearized position for session using method="{linearization_method}"...')
-        sess = curr_active_pipeline.sess.position.compute_linearized_position(**linearization_kwargs)    
-        print(f'estimating the laps from the linear position...')
-        sess = estimate_session_laps(curr_active_pipeline.sess, should_plot_laps_2d=False, **get_dict_subset(lap_estimation_parameters, subset_excludelist=['custom_lap_estimation_fn'])) ## unfiltered session 
+    if overwrite_extant or not _non_kdiba_session_preprocessing_is_complete(curr_active_pipeline.sess, active_maze_epoch_names):
+        if custom_lap_estimation_fn is None:
+            print(f'computing linearized position for session using method="{linearization_method}"...')
+            if linearization_method == 'track_graph' and active_data_mode_name == 'dandi_nwb':
+                from neuropy.core.session.Formats.Specific.NWBDataSessionFormat import NWBDataSessionFormatRegisteredClass
+                NWBDataSessionFormatRegisteredClass._compute_linear_position_if_possible(curr_active_pipeline.sess)
+            elif linearization_method == 'track_graph' and active_data_mode_name == 'dandi_nwb_001754':
+                raise ValueError('DANDI 001754 sessions do not support track_graph linearization; use method="umap".')
+            elif linearization_method == 'track_graph' and active_data_mode_name == 'dandi_nwb_001695':
+                raise ValueError('DANDI 001695 sessions do not support track_graph linearization; use method="umap".')
+            else:
+                sess = curr_active_pipeline.sess.position.compute_linearized_position(**linearization_kwargs)
+            print(f'estimating the laps from the linear position...')
+            sess = estimate_session_laps(curr_active_pipeline.sess, should_plot_laps_2d=kwargs.get('should_plot_laps_2d', False), **get_dict_subset(lap_estimation_parameters, subset_excludelist=['custom_lap_estimation_fn', 'reward_zones', 'use_direction_dependent_laps', 'should_backup_extant_laps_obj', 'N', 'linearization_method'])) ## unfiltered session 
+        else:
+            print(f'estimating the laps using the custom_lap_estimation_fn: {custom_lap_estimation_fn}...')
+            sess = custom_lap_estimation_fn(curr_active_pipeline.sess) ## missing 'is_LR_dir'
+
+        laps_obj = curr_active_pipeline.sess.laps # Laps
+        laps_df: pd.DataFrame = laps_obj.to_dataframe()
+        print(f'estimating the maze_id to laps...')
+        laps_df = laps_df.epochs.adding_maze_id_if_needed(active_maze_epochs_df=active_maze_epochs_df, replace_existing=overwrite_extant)
+        curr_active_pipeline.sess.laps._df = laps_df
+        lap_only_linear_pos_df, lap_only_pos_df, (lap_dir_2D_dict, lap_dir_1D_dict) = LapsAccessor.non_kdiba_laps_determine_directions(sess=curr_active_pipeline.sess)
     else:
-        print(f'estimating the laps using the custom_lap_estimation_fn: {custom_lap_estimation_fn}...')
-        sess = custom_lap_estimation_fn(curr_active_pipeline.sess) ## missing 'is_LR_dir'
+        print('INFO: skipping session preprocessing — existing linearization/laps/lap-dir data look complete.')
 
 
-    laps_obj = curr_active_pipeline.sess.laps # Laps
-    laps_df: pd.DataFrame = laps_obj.to_dataframe()
-    print(f'estimating the maze_id to laps...')
-    laps_df = laps_df.epochs.adding_maze_id_if_needed(active_maze_epochs_df=active_maze_epochs_df)
-    curr_active_pipeline.sess.laps._df = laps_df
-    lap_only_linear_pos_df, lap_only_pos_df, (lap_dir_2D_dict, lap_dir_1D_dict) = LapsAccessor.non_kdiba_laps_determine_directions(sess=curr_active_pipeline.sess)
-
-
+    print(f'filtering sessions via `curr_active_pipeline.filter_sessions(...)`...')
     # epoch_name_includelist = ['pre', 'maze1', 'post1', 'maze2', 'post2']
     # epoch_name_includelist = ['pre', 'roam', 'sprinkle', 'post']
     # epoch_name_includelist = ['roam', 'sprinkle']
@@ -3388,13 +11944,18 @@ def final_process_non_kdiba_all_comps(curr_active_pipeline, active_data_mode_nam
 
     # active_session_filter_configurations = build_custom_epochs_filters(curr_active_pipeline.sess, epoch_name_includelist=['maze1', 'maze2', 'maze_GLOBAL']) ## ALL possible epochs
     active_session_filter_configurations = build_custom_epochs_filters(curr_active_pipeline.sess, epoch_name_includelist=hardcoded_params.decoder_building_session_names) ## ALL possible epochs
-    curr_active_pipeline.filter_sessions(active_session_filter_configurations)
+    if curr_active_pipeline.is_filtered:
+        print('INFO: forcing session filters to rebuild so stale filtered sessions are not reused.')
+        curr_active_pipeline.stage.select_filters(active_session_filter_configurations, clear_filtered_results=True, progress_logger=curr_active_pipeline.logger)
+    else:
+        curr_active_pipeline.filter_sessions(active_session_filter_configurations)
 
     # ==================================================================================================================================================================================================================================================================================== #
     # COMPUTATION CONFIGS                                                                                                                                                                                                                                                                  #
     # ==================================================================================================================================================================================================================================================================================== #
     active_session_computation_configs = active_data_mode_registered_class.build_default_computation_configs(sess=curr_active_pipeline.sess, time_bin_size=time_bin_size)
 
+    #TODO 2026-03-12 15:28: - [ ] Existing overrides for grid bin bounds:
     # grid_bin_bounds=(((-83.33747881216672, 110.15967332926644), (-94.89955475226206, 97.07387994733473)))
 
     if hardcoded_params.grid_bin_bounds is not None:
@@ -3402,12 +11963,37 @@ def final_process_non_kdiba_all_comps(curr_active_pipeline, active_data_mode_nam
         # curr_active_pipeline.update_parameters(grid_bin_bounds = hardcoded_params.grid_bin_bounds)
         curr_active_pipeline.sess.config.grid_bin_bounds = hardcoded_params.grid_bin_bounds # (((-120.0, 120.0), (-120.0, 120.0)))
 
+        #TODO 2026-03-12 15:28: - [ ] Added overrides for grid bin bounds
+        grid_bin_bounds = hardcoded_params.grid_bin_bounds
+        x_min, x_max = grid_bin_bounds[0][0], grid_bin_bounds[0][1]
+        y_min, y_max = grid_bin_bounds[1][0], grid_bin_bounds[1][1]
+        # float_x_cm = (x_max - x_min) / 2.0
+        # float_y_cm = (y_max - y_min) / 2.0
+
+        ##TODO 2026-05-07 01:31: - [ ] Fixed 4cm x 4cm bins:
+        float_x_cm = 4.0
+        float_y_cm = 4.0
+
+        # Common grid for all epochs so decoders share xbin/ybin
+        common_grid_bin_bounds = (((x_min, x_max), (y_min, y_max)))  # e.g. from hardcoded_params or global position
+        common_grid_bin = (float_x_cm, float_y_cm)  # same bin size in cm for both axes
+
+        for a_config in active_session_computation_configs:
+            a_config.pf_params.grid_bin_bounds = common_grid_bin_bounds
+            a_config.pf_params.grid_bin = common_grid_bin
+
+
+    #TODO 2026-03-12 15:27: - [ ] was commented out:
     # override_parameters_flat_keypaths_dict = {'grid_bin_bounds': (((-120.0, 120.0), (-120.0, 120.0))), # 'rank_order_shuffle_analysis.minimum_inclusion_fr_Hz': minimum_inclusion_fr_Hz,
     # 										#   'sess.config.preprocessing_parameters.laps.use_direction_dependent_laps': False, # lap_estimation_parameters
     #                                         }
 
-    # curr_active_pipeline.update_parameters(override_parameters_flat_keypaths_dict=override_parameters_flat_keypaths_dict) # should already be updated, but try it again anyway.
+    # override_parameters_flat_keypaths_dict = {'grid_bin_bounds': common_grid_bin_bounds, # 'rank_order_shuffle_analysis.minimum_inclusion_fr_Hz': minimum_inclusion_fr_Hz,
+    # 										#   'sess.config.preprocessing_parameters.laps.use_direction_dependent_laps': False, # lap_estimation_parameters
+    #                                         }
 
+    # curr_active_pipeline.update_parameters(override_parameters_flat_keypaths_dict=override_parameters_flat_keypaths_dict) # should already be updated, but try it again anyway.
+    # # AttributeError: Attribute 'grid_bin_bounds' not found in '<ComputationKWargParameters ComputationKWargParameters00279>'
 
     # ==================================================================================================================================================================================================================================================================================== #
     # Update computation_epochs to be only the maze ones                                                                                                                                                                                                                                   #
@@ -3419,31 +12005,35 @@ def final_process_non_kdiba_all_comps(curr_active_pipeline, active_data_mode_nam
 
     activity_only_epochs_df: pd.DataFrame = epochs_df[epochs_df['label'].isin(hardcoded_params.non_global_activity_session_names)].epochs.get_non_overlapping_df()
     if len(activity_only_epochs_df) < len(hardcoded_params.non_global_activity_session_names):
-        print(f'issue with hardcoded_params.non_global_activity_session_names: {hardcoded_params.non_global_activity_session_names}')
-        activity_only_epochs_df: pd.DataFrame = epochs_df[epochs_df['label'].isin(hardcoded_params.non_global_activity_session_names)]
-        activity_only_epochs_df.loc[1, 'stop'] = activity_only_epochs_df.loc[2, 'start'] - 0.001
-        activity_only_epochs_df.loc[1, 'label'] = 'roam' 
-        activity_only_epochs_df['duration'] = activity_only_epochs_df['stop'] -  activity_only_epochs_df['start']
-        assert len(activity_only_epochs_df) == len(hardcoded_params.non_global_activity_session_names), f"len(activity_only_epochs_df): {len(activity_only_epochs_df)} != len(hardcoded_params.non_global_activity_session_names): {len(hardcoded_params.non_global_activity_session_names)}"
-        activity_only_epochs_df = activity_only_epochs_df.epochs.get_non_overlapping_df()
-        assert len(activity_only_epochs_df) == len(hardcoded_params.non_global_activity_session_names), f"post-activity_only_epochs_df.epochs.get_non_overlapping_df(): len(activity_only_epochs_df): {len(activity_only_epochs_df)} != len(hardcoded_params.non_global_activity_session_names): {len(hardcoded_params.non_global_activity_session_names)}"
-        ## override the bad sessions:
-        new_non_global_activity_session_names = ['roam', 'sprinkle']
-        print(f'overriding hardcoded_params.non_global_activity_session_names: {hardcoded_params.non_global_activity_session_names} -> new_non_global_activity_session_names: {new_non_global_activity_session_names}')
-        hardcoded_params.non_global_activity_session_names = new_non_global_activity_session_names
-        print('\tdone.')
-
+        print(f'WARNING: issue with hardcoded_params.non_global_activity_session_names: {hardcoded_params.non_global_activity_session_names}')
+        activity_only_epochs_df: pd.DataFrame = epochs_df[epochs_df['label'].isin(hardcoded_params.non_global_activity_session_names)].reset_index(drop=True)
+        if (active_data_mode_name == 'bapun'):
+            activity_only_epochs_df.loc[1, 'stop'] = activity_only_epochs_df.loc[2, 'start'] - 0.001
+            activity_only_epochs_df.loc[1, 'label'] = 'roam' 
+            activity_only_epochs_df['duration'] = activity_only_epochs_df['stop'] -  activity_only_epochs_df['start']
+            assert len(activity_only_epochs_df) == len(hardcoded_params.non_global_activity_session_names), f"len(activity_only_epochs_df): {len(activity_only_epochs_df)} != len(hardcoded_params.non_global_activity_session_names): {len(hardcoded_params.non_global_activity_session_names)}"
+            activity_only_epochs_df = activity_only_epochs_df.epochs.get_non_overlapping_df()
+            assert len(activity_only_epochs_df) == len(hardcoded_params.non_global_activity_session_names), f"post-activity_only_epochs_df.epochs.get_non_overlapping_df(): len(activity_only_epochs_df): {len(activity_only_epochs_df)} != len(hardcoded_params.non_global_activity_session_names): {len(hardcoded_params.non_global_activity_session_names)}"
+            ## override the bad sessions:
+            new_non_global_activity_session_names = ['roam', 'sprinkle']
+            print(f'\toverriding hardcoded_params.non_global_activity_session_names: {hardcoded_params.non_global_activity_session_names} -> new_non_global_activity_session_names: {new_non_global_activity_session_names}')
+            hardcoded_params.non_global_activity_session_names = new_non_global_activity_session_names
+            print('\tdone.')
+        else:
+            raise NotImplementedError(f'unexpected need to session of type active_data_mode_name: "{active_data_mode_name}". Can currently only fix Bapun-type sessions (e.g. active_data_mode_name == "Bapun")! Aborting.')
 
 
     activity_only_epochs: Epoch = ensure_Epoch(activity_only_epochs_df, metadata=curr_active_pipeline.sess.epochs.metadata)
-    curr_active_pipeline.sess.activity_only_epochs = deepcopy(activity_only_epochs)
+    if overwrite_extant or not hasattr(curr_active_pipeline.sess, 'activity_only_epochs'):
+        curr_active_pipeline.sess.activity_only_epochs = deepcopy(activity_only_epochs)
 
 
     ## GLobal only ('maze_GLOBAL')
     epochs_df = ensure_dataframe(deepcopy(curr_active_pipeline.sess.epochs))
     global_activity_only_epochs_df: pd.DataFrame = epochs_df[epochs_df['label'].isin([hardcoded_params.global_session_name])].epochs.get_non_overlapping_df()
     global_activity_only_epoch: Epoch = ensure_Epoch(global_activity_only_epochs_df, metadata=curr_active_pipeline.sess.epochs.metadata)
-    curr_active_pipeline.sess.global_activity_only_epoch = deepcopy(global_activity_only_epoch)
+    if overwrite_extant or not hasattr(curr_active_pipeline.sess, 'global_activity_only_epoch'):
+        curr_active_pipeline.sess.global_activity_only_epoch = deepcopy(global_activity_only_epoch)
     
     ## OUTPUTS: activity_only_epochs, global_activity_only_epoch
 
@@ -3467,9 +12057,13 @@ def final_process_non_kdiba_all_comps(curr_active_pipeline, active_data_mode_nam
 
     for an_epoch_name, a_sess in curr_active_pipeline.filtered_sessions.items():
         ## forcibly compute the linearized position so it doesn't fallback to "isomap" method which eats all the memory
-        a_pos_df: pd.DataFrame = a_sess.position.compute_linearized_position(**linearization_kwargs)
+        if overwrite_extant or not a_sess.position.has_linear_pos:
+            a_pos_df: pd.DataFrame = a_sess.position.compute_linearized_position(**linearization_kwargs)
         
-    
+
+
+
+
     # Estimate laps, is this working correctly? For Bapun OpenField 2025-12-12 it looks like the laps are only being found during 'sprinkle', the 2nd of the two epochs, and also for somee reason trailing into subsequent sleep.
     # for k, a_sess in curr_active_pipeline.filtered_sessions.items():
     #     ## #TODO 2026-02-24 08:29: - [ ] This will overwrite the correct laps unfortunately.
@@ -3480,23 +12074,27 @@ def final_process_non_kdiba_all_comps(curr_active_pipeline, active_data_mode_nam
     # ==================================================================================================================================================================================================================================================================================== #
 
     curr_active_pipeline.reload_default_computation_functions()
-        
-    active_computation_functions_name_includelist = ['pf_computation',
-                                                    'pfdt_computation',
-                                                    'position_decoding',
-                                                    #  'position_decoding_two_step',
-                                                    #  'extended_pf_peak_information',
-                                                    ] # 'ratemap_peaks_prominence2d'
+
+    if (active_computation_functions_name_includelist is None) or (len(active_computation_functions_name_includelist) == 0):
+        active_computation_functions_name_includelist = ['pf_computation',
+                                                        'pfdt_computation',
+                                                        'position_decoding',
+                                                        # 'position_decoding_clusterless',
+                                                        # 'position_decoding_spyglass_clusterless',
+                                                        #  'position_decoding_two_step',
+                                                        #  'extended_pf_peak_information',
+                                                        ] # 'ratemap_peaks_prominence2d'
 
 
-
+    print(f'beginning compute...')
     for i, a_config in enumerate(active_session_computation_configs):
         active_epoch_names: List[str] = a_config.pf_params.computation_epochs.labels.tolist() ## should be same as config
         print(f'i: {i}, active_epoch_names: {active_epoch_names}') # (activity_only_epoch_names)
 
+        #BUG 2026-06-23 08:35: - [ ] IMPORTANT: `overwrite_extant_results` should never be True in the following call, or else each run overwrites all previous ones so you only end up with the last filtered session:
         # curr_active_pipeline.perform_computations(active_session_computation_configs[0], computation_functions_name_excludelist=['_perform_spike_burst_detection_computation', '_perform_velocity_vs_pf_density_computation', '_perform_velocity_vs_pf_simplified_count_density_computation']) # SpikeAnalysisComputations._perform_spike_burst_detection_computation
         # curr_active_pipeline.perform_computations(active_session_computation_configs[0], computation_functions_name_includelist=active_computation_functions_name_includelist, enabled_filter_names=activity_only_epoch_names, overwrite_extant_results=True, fail_on_exception=False, debug_print=True) # SpikeAnalysisComputations._perform_spike_burst_detection_computation
-        curr_active_pipeline.perform_computations(a_config, computation_functions_name_includelist=active_computation_functions_name_includelist, enabled_filter_names=active_epoch_names, overwrite_extant_results=False, fail_on_exception=False, debug_print=True) # SpikeAnalysisComputations._perform_spike_burst_detection_computation
+        curr_active_pipeline.perform_computations(a_config, computation_functions_name_includelist=active_computation_functions_name_includelist, enabled_filter_names=active_epoch_names, overwrite_extant_results=False, fail_on_exception=kwargs.get('fail_on_exception', False), debug_print=True) # SpikeAnalysisComputations._perform_spike_burst_detection_computation
         # curr_active_pipeline.perform_computations(a_config, computation_functions_name_includelist=active_computation_functions_name_includelist, enabled_filter_names=active_epoch_names, overwrite_extant_results=False, fail_on_exception=False, debug_print=True)
 
     # ==================================================================================================================================================================================================================================================================================== #
@@ -3505,7 +12103,10 @@ def final_process_non_kdiba_all_comps(curr_active_pipeline, active_data_mode_nam
     print(f'\tcompute done!')
     
     # curr_active_pipeline.computation_results['maze'].accumulated_errors
-    curr_active_pipeline.clear_all_failed_computations()
+    try:
+        curr_active_pipeline.clear_all_failed_computations()
+    except Exception as e:
+        print(f'failed to clear the computations with error {e}')
 
     curr_active_pipeline.prepare_for_display(root_output_dir=r'Output', should_smooth_maze=True) # TODO: pass a display config
     # curr_active_pipeline.prepare_for_display(root_output_dir=r'W:\Data\Output', should_smooth_maze=True) # TODO: pass a display config
@@ -3517,7 +12118,7 @@ def final_process_non_kdiba_all_comps(curr_active_pipeline, active_data_mode_nam
     # ==================================================================================================================================================================================================================================================================================== #
 
 
-    post_process_non_kdiba(curr_active_pipeline)
+    post_process_non_kdiba(curr_active_pipeline, overwrite_extant=overwrite_extant)
         
     ## Add global epoch
     maze_epochs_obj = ensure_Epoch(deepcopy(curr_active_pipeline.sess.epochs).to_dataframe())
@@ -3715,14 +12316,79 @@ def build_non_kdiba_directional_decoders(curr_active_pipeline, epochs_decoding_t
     # contextual_pf1D_Decoder, contextual_pf1D_dict = build_merged(pfND_Decoder_dict=pf1D_Decoder_dict)
     ## Use `contextual_pf2D` to decode specific epochs:
     all_context_filter_epochs_decoder_result, global_only_epoch = decode_using_contextual_pf2D_decoder(curr_active_pipeline, contextual_pf2D_Decoder=contextual_pf2D_Decoder, active_laps_decoding_time_bin_size=epochs_decoding_time_bin_size)
-    continuous_specific_decoded_results_dict[IdentifyingContext(decoder_name='pseudo3D', epoch_name=global_epoch_name, ndim=3)] = all_context_filter_epochs_decoder_result
+    continuous_specific_decoded_results_dict[IdentifyingContext(decoder_name='pseudo3D', epoch_name=global_epoch_name, ndim=3)] = all_context_filter_epochs_decoder_result ## this line might be extremely slow?
 
     # curr_active_pipeline.computation_results[an_epoch_name].computation_config.pf_params.computation_epochs = deepcopy(curr_active_pipeline.computation_results[an_epoch_name].computation_config.pf_params.computation_epochs.time_slice(long_epoch_obj.t_start, long_epoch_obj.t_stop)) ## #TODO 2025-07-15 13:07: - [ ] Why not laps for the pf_params?
     return new_decoder_dict, continuous_specific_decoded_results_dict, (contextual_pf2D_Decoder, contextual_pf2D_dict)
 
 
+@function_attributes(short_name=None, tags=['dandi_nwb', 'wmaze', 'pbe', 'replay', 'epochs'], input_requires=[], output_provides=[], uses=['NWBDataSessionFormatRegisteredClass.POSTLOAD_estimate_laps_and_replays'], used_by=['recompute_nwb_wmaze_pipeline_computations_completion_function'], creation_date='2026-07-08 12:00', related_items=['POSTLOAD_estimate_laps_and_replays'])
+def ensure_nwb_wmaze_pbe_and_replay_epochs(curr_active_pipeline, overwrite_extant: bool = False) -> dict:
+    """Ensure PBE and replay epochs exist on a DANDI W-Maze session (compute if missing).
+
+    from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import ensure_nwb_wmaze_pbe_and_replay_epochs
+
+    summary = ensure_nwb_wmaze_pbe_and_replay_epochs(curr_active_pipeline=curr_active_pipeline)
+    """
+    from neuropy.core.epoch import Epoch, ensure_dataframe
+    from neuropy.core.session.Formats.Specific.NWBDataSessionFormat import NWBDataSessionFormatRegisteredClass
+
+    def _epoch_count(epoch_obj) -> int:
+        if epoch_obj is None:
+            return 0
+        try:
+            return len(epoch_obj)
+        except TypeError:
+            return len(ensure_dataframe(epoch_obj))
+
+    def _subfn_estimate_pbe_replay_from_existing_laps(sess) -> None:
+        """PBE/replay/non_pbe only — mirrors POSTLOAD_estimate_laps_and_replays after laps exist."""
+        from neuropy.core.session.dataSession import DataSession
+        NWBDataSessionFormatRegisteredClass.ensure_preprocessing_epoch_estimation_parameters(sess)
+        if getattr(sess, 'mua', None) is None:
+            sess.mua = DataSession.compute_neurons_mua(sess, save_on_compute=False)
+        non_running_periods = Epoch.from_PortionInterval(sess.laps.as_epoch_obj().to_PortionInterval().complement())
+        PBE_estimation_parameters = sess.config.preprocessing_parameters.epoch_estimation_parameters.PBEs
+        assert PBE_estimation_parameters is not None
+        PBE_estimation_parameters.require_intersecting_epoch = non_running_periods
+        sess.pbe = sess.compute_pbe_epochs(sess, active_parameters=PBE_estimation_parameters)
+        sess.compute_spikes_PBEs()
+        replay_estimation_parameters = sess.config.preprocessing_parameters.epoch_estimation_parameters.replays
+        assert replay_estimation_parameters is not None
+        replay_estimation_parameters.require_intersecting_epoch = non_running_periods
+        replay_estimation_parameters.min_inclusion_fr_active_thresh = 1.0
+        replay_estimation_parameters.min_num_unique_aclu_inclusions = 5
+        sess.replace_session_replays_with_estimates(**replay_estimation_parameters)
+        sess.non_pbe = sess.compute_non_PBE_epochs(sess, active_parameters=PBE_estimation_parameters, save_on_compute=True)
+
+    session_format_name: str = str(getattr(curr_active_pipeline.get_session_context(), 'format_name', '') or getattr(getattr(curr_active_pipeline.sess, 'config', None), 'format_name', ''))
+    if session_format_name != 'dandi_nwb':
+        raise ValueError(f'ensure_nwb_wmaze_pbe_and_replay_epochs requires format_name="dandi_nwb", got {session_format_name!r}')
+
+    sess = curr_active_pipeline.sess
+    n_pbe_before: int = _epoch_count(getattr(sess, 'pbe', None))
+    n_replay_before: int = _epoch_count(getattr(sess, 'replay', None))
+    n_laps: int = _epoch_count(getattr(sess, 'laps', None))
+    needs_recompute: bool = overwrite_extant or (n_pbe_before == 0) or (n_replay_before == 0)
+    if not needs_recompute:
+        n_non_pbe: int = _epoch_count(getattr(sess, 'non_pbe', None))
+        print(f'INFO: ensure_nwb_wmaze_pbe_and_replay_epochs skipped recompute (n_pbe={n_pbe_before}, n_replay={n_replay_before}, n_non_pbe={n_non_pbe})')
+        return {'did_recompute_epochs': False, 'n_pbe': n_pbe_before, 'n_replay': n_replay_before, 'n_non_pbe': n_non_pbe}
+
+    print(f'INFO: ensure_nwb_wmaze_pbe_and_replay_epochs recomputing epochs (overwrite_extant={overwrite_extant}, n_pbe_before={n_pbe_before}, n_replay_before={n_replay_before}, n_laps={n_laps})...')
+    if n_laps > 0:
+        _subfn_estimate_pbe_replay_from_existing_laps(sess)
+    else:
+        NWBDataSessionFormatRegisteredClass.POSTLOAD_estimate_laps_and_replays(sess)
+    n_pbe: int = _epoch_count(sess.pbe)
+    n_replay: int = _epoch_count(sess.replay)
+    n_non_pbe: int = _epoch_count(getattr(sess, 'non_pbe', None))
+    print(f'INFO: ensure_nwb_wmaze_pbe_and_replay_epochs done (n_pbe={n_pbe}, n_replay={n_replay}, n_non_pbe={n_non_pbe})')
+    return {'did_recompute_epochs': True, 'n_pbe': n_pbe, 'n_replay': n_replay, 'n_non_pbe': n_non_pbe}
+
+
 @function_attributes(short_name=None, tags=['rachel', 'bapun'], input_requires=[], output_provides=[], uses=[], used_by=['final_process_non_kdiba_all_comps'], creation_date='2025-09-10 07:01', related_items=[])
-def post_process_non_kdiba(curr_active_pipeline):
+def post_process_non_kdiba(curr_active_pipeline, overwrite_extant: bool=False):
     """ processes either Bapun or Rachel sessions
 
     Usage:
@@ -3740,6 +12406,8 @@ def post_process_non_kdiba(curr_active_pipeline):
         # INPUTS: a_session 
         # global_pos_obj: Position = deepcopy(a_session.position)
         global_pos_obj: Position = a_session.position # do NOT do a deepcopy, edit in place
+        if (not overwrite_extant) and ('approx_head_dir_degrees' in global_pos_obj.to_dataframe().columns):
+            return global_pos_obj.to_dataframe()
         # global_pos_df: pd.DataFrame = global_pos_obj.compute_higher_order_derivatives().position.compute_smoothed_position_info(N=15)
         global_pos_df: pd.DataFrame = global_pos_obj.adding_approx_head_dir_columns(N=15, n_dir_angular_bins=8) # ().position.compute_smoothed_position_info(N=15)
         return global_pos_df
@@ -3890,7 +12558,7 @@ class DecodeSpecificEpochsResultWithDecodingInfo(ComputedResult):
 
 
 @function_attributes(short_name=None, tags=['IMPORTANT', 'pseduo3D', 'pseudoND', 'context-decoding', 'bapun', 'WORKING'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2025-09-09 10:50', related_items=[])
-def build_contextual_pf2D_decoder(curr_active_pipeline, epochs_to_create_global_from_names = ['roam', 'sprinkle']):
+def build_contextual_pf2D_decoder(curr_active_pipeline, epochs_to_create_global_from_names = ['roam', 'sprinkle'], use_clusterless_decoders: Optional[bool] = None):
     """ The generalized context decoder for Bapun session, which is created out of the specified `epochs_to_create_global_from_names` and then used to decode the 'maze_any' epoch at the specified time bin size.
     
     Usage:
@@ -3898,7 +12566,7 @@ def build_contextual_pf2D_decoder(curr_active_pipeline, epochs_to_create_global_
         
         contextual_pf2D_dict, contextual_pf2D, contextual_pf2D_Decoder = build_contextual_pf2D_decoder(curr_active_pipeline, epochs_to_create_global_from_names = ['roam', 'sprinkle'])
     """
-    pf2D_Decoder_dict = {k:deepcopy(curr_active_pipeline.computation_results[k].computed_data.pf2D_Decoder) for k in epochs_to_create_global_from_names}
+    pf2D_Decoder_dict = {k: deepcopy(_resolve_bapun_position_decoder(curr_active_pipeline.computation_results[k].computed_data, decoder_dim='2D', use_clusterless_decoders=use_clusterless_decoders, context_name=k)) for k in epochs_to_create_global_from_names}
     
     # epochs_to_decode_names = ['maze_any']
     # epochs_df = ensure_dataframe(curr_active_pipeline.sess.epochs)
@@ -3920,7 +12588,8 @@ def build_contextual_pf2D_decoder(curr_active_pipeline, epochs_to_create_global_
             print(f'k: {k}: did_update_bins: {did_update_bins}')
 
     contextual_pf2D: PfND = PfND.build_merged_directional_placefields(contextual_pf2D_dict, debug_print=False)
-    contextual_pf2D_Decoder: BasePositionDecoder = BasePositionDecoder(contextual_pf2D, setup_on_init=True, post_load_on_init=True, debug_print=False)
+    has_units = (contextual_pf2D.ratemap.n_neurons > 0)
+    contextual_pf2D_Decoder: BasePositionDecoder = BasePositionDecoder(contextual_pf2D, setup_on_init=has_units, post_load_on_init=has_units, debug_print=False)
     # return (contextual_pf2D_dict, contextual_pf2D, contextual_pf2D_Decoder)
     ## OUTPUTS: contextual_pf2D_dict, contextual_pf2D, contextual_pf2D_Decoder
 
@@ -3931,7 +12600,7 @@ def build_contextual_pf2D_decoder(curr_active_pipeline, epochs_to_create_global_
 
 
 @function_attributes(short_name=None, tags=['IMPORTANT', 'pseduo3D', 'pseudoND', 'context-decoding', 'bapun', 'WORKING'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2025-09-09 10:50', related_items=[])
-def decode_using_contextual_pf2D_decoder(curr_active_pipeline, contextual_pf2D_Decoder: BasePositionDecoder, desired_global_created_epoch_name: str = 'maze_GLOBAL', active_laps_decoding_time_bin_size: float = 0.75, epochs_to_merge_as_global_epoch_names=None):
+def decode_using_contextual_pf2D_decoder(curr_active_pipeline, contextual_pf2D_Decoder: BasePositionDecoder, desired_global_created_epoch_name: str = 'maze_GLOBAL', active_laps_decoding_time_bin_size: float = 0.75, slideby: Optional[float] = None, epochs_to_merge_as_global_epoch_names=None):
     """ The generalized context decoder for Bapun session, which is created out of the specified `epochs_to_create_global_from_names` and then used to decode the 'maze_any' epoch at the specified time bin size.
     
     Usage:
@@ -3945,7 +12614,8 @@ def decode_using_contextual_pf2D_decoder(curr_active_pipeline, contextual_pf2D_D
 
         ## Build global result object
         global_spikes_df: pd.DataFrame = deepcopy(curr_active_pipeline.sess.spikes_df)
-        directional_decoders_decode_result: DirectionalDecodersContinuouslyDecodedResult = DirectionalDecodersContinuouslyDecodedResult(pf1D_Decoder_dict=contextual_pf2D_dict, pseudo2D_decoder=contextual_pf2D_Decoder, spikes_df=global_spikes_df, continuously_decoded_result_cache_dict={active_laps_decoding_time_bin_size:{'pseudo2D': all_context_filter_epochs_decoder_result}})
+        from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions import decoding_continuous_cache_key
+        directional_decoders_decode_result: DirectionalDecodersContinuouslyDecodedResult = DirectionalDecodersContinuouslyDecodedResult(pf1D_Decoder_dict=contextual_pf2D_dict, pseudo2D_decoder=contextual_pf2D_Decoder, spikes_df=global_spikes_df, continuously_decoded_result_cache_dict={decoding_continuous_cache_key(active_laps_decoding_time_bin_size, slideby): {'pseudo2D': all_context_filter_epochs_decoder_result}})
         curr_active_pipeline.global_computation_results.computed_data['DirectionalDecodersDecoded'] = directional_decoders_decode_result
 
     """
@@ -3969,7 +12639,7 @@ def decode_using_contextual_pf2D_decoder(curr_active_pipeline, contextual_pf2D_D
     global_spikes_df: pd.DataFrame = deepcopy(curr_active_pipeline.sess.spikes_df)
     # get_proper_global_spikes_df(owning_pipeline_reference, minimum_inclusion_fr_Hz=minimum_inclusion_fr_Hz, included_qclu_values=included_qclu_values)
     # global_measured_position_df: pd.DataFrame = deepcopy(curr_active_pipeline.sess.position.to_dataframe()).dropna(subset=['x', 'y']) # computation_result.sess.position.to_dataframe()
-    all_context_filter_epochs_decoder_result: DecodedFilterEpochsResult = contextual_pf2D_Decoder.decode_specific_epochs(spikes_df=global_spikes_df.copy(), filter_epochs=ensure_dataframe(epochs_to_decode_dict[desired_global_created_epoch_name]), decoding_time_bin_size=active_laps_decoding_time_bin_size, debug_print=False)
+    all_context_filter_epochs_decoder_result: DecodedFilterEpochsResult = contextual_pf2D_Decoder.decode_specific_epochs(spikes_df=global_spikes_df.copy(), filter_epochs=ensure_dataframe(epochs_to_decode_dict[desired_global_created_epoch_name]), decoding_time_bin_size=active_laps_decoding_time_bin_size, slideby=slideby, debug_print=False)
 
     all_context_filter_epochs_decoder_result.marginal_z_list = [DynamicContainer(p_x_given_n=None, most_likely_positions_2D=None) for i in np.arange(all_context_filter_epochs_decoder_result.num_filter_epochs)]
     # for a_p_x_given_n in all_context_filter_epochs_decoder_result.p_x_given_n_list:
@@ -4059,6 +12729,14 @@ def _add_context_decoded_epoch_marginals_to_timeline(active_2d_plot, decoded_epo
         slices_posteriors = [np.nansum(a_p_x_given_x, axis=(0, 1)) for a_p_x_given_x in [decoded_epochs_result.p_x_given_n]]
         slices_posteriors = [(marginal_z / np.sum(marginal_z, axis=0, keepdims=True)) for marginal_z in slices_posteriors]
         slices_time_window_centers = [deepcopy(decoded_epochs_result.time_bin_container.centers)]
+    if isinstance(decoded_epochs_result, DecodedFilterEpochsResult):
+        slices_posteriors = [np.nansum(a_p_x_given_x, axis=(0, 1)) for a_p_x_given_x in decoded_epochs_result.p_x_given_n_list]
+        slices_posteriors = [(marginal_z / np.sum(marginal_z, axis=0, keepdims=True)) for marginal_z in slices_posteriors]
+        slices_time_window_centers = decoded_epochs_result.time_window_centers
+    else:
+        slices_posteriors = [np.nansum(a_p_x_given_x, axis=(0, 1)) for a_p_x_given_x in [decoded_epochs_result.p_x_given_n]]
+        slices_posteriors = [(marginal_z / np.sum(marginal_z, axis=0, keepdims=True)) for marginal_z in slices_posteriors]
+        slices_time_window_centers = [deepcopy(decoded_epochs_result.time_bin_container.centers)]
 
     _out_epochs_tracks = active_2d_plot.add_docked_decoded_posterior_slices_track(name=name, slices_time_window_centers=slices_time_window_centers, slices_posteriors=slices_posteriors, measured_position_df=None, posterior_heatmap_imshow_kwargs=dict())
     return _out_epochs_tracks
@@ -4096,7 +12774,8 @@ def add_static_occupancy_maze_backgrounds(curr_active_pipeline, sync_plotters):
 
 
 @function_attributes(short_name=None, tags=['GUI', 'dual-conteext', 'context-decoding', 'bapun', 'WORKING'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2025-09-01 08:00', related_items=[])
-def build_combined_time_synchronized_Bapun_decoders_window(curr_active_pipeline, included_filter_names: List[str]=None, fixed_window_duration = 15.0, controlling_widget=None, context=None, create_new_controlling_widget=True, show_posteriors: bool=True, directional_decoders_decode_result: Optional[DirectionalDecodersContinuouslyDecodedResult]=None) -> GenericPyQtGraphContainer:
+def build_combined_time_synchronized_Bapun_decoders_window(curr_active_pipeline, included_filter_names: List[str]=None, fixed_window_duration = 15.0, controlling_widget=None, context=None, create_new_controlling_widget=True, show_posteriors: bool=True, directional_decoders_decode_result: Optional[DirectionalDecodersContinuouslyDecodedResult]=None,
+                                                            show_decoding_window_raster: bool=True, decoding_window_raster_fixed_duration: bool=True, enable_masked_bin_fill_mode: Optional[str]=None) -> GenericPyQtGraphContainer:
     """ Builds a single window with time_synchronized (time-dependent placefield) plotters controlled by an internal 2DRasterPlot widget.
     
     Usage:
@@ -4118,6 +12797,7 @@ def build_combined_time_synchronized_Bapun_decoders_window(curr_active_pipeline,
     from PyQt5.QtGui import QPainter
     from qtpy import QtWidgets, QtGui
     import pyphoplacecellanalysis.External.pyqtgraph as pg
+    import matplotlib.pyplot as plt
     from pyphoplacecellanalysis.GUI.PyQtPlot.Widgets.Mixins.RenderTimeEpochs.Specific2DRenderTimeEpochs import General2DRenderTimeEpochs
     from pyphoplacecellanalysis.External.pyqtgraph.dockarea.Dock import Dock
 
@@ -4133,11 +12813,23 @@ def build_combined_time_synchronized_Bapun_decoders_window(curr_active_pipeline,
     if included_filter_names is None:
         included_filter_names = ['sprinkle', 'roam']
         
+    ## get specific dock colors for each context (pastel gist_rainbow red→violet; cap below 1.0 so last is violet, not magenta wrap):
+    cmap = plt.get_cmap("gist_rainbow")
+    _n_mazes = max(1, len(included_filter_names))
+    _cmap_vmax = 0.82  # gist_rainbow@1.0 is magenta/pink; ~0.82 is violet
+    _pastel_mix = 0.55  # blend toward white (0=full chroma, 1=pure white)
+    def _pastel_hex_at(frac: float) -> str:
+        rgb = np.asarray(cmap(frac)[:3], dtype=float)
+        rgb = rgb + (1.0 - rgb) * _pastel_mix
+        return '#%02x%02x%02x' % tuple(int(255 * x) for x in rgb)
+    maze_hex_colors_dict = {name: _pastel_hex_at(0.0 if _n_mazes == 1 else (_cmap_vmax * j / (_n_mazes - 1))) for j, name in enumerate(included_filter_names)}
     
-    def _subfn_merge_plotters(a_controlling_widget, is_controlling_widget_external=False, debug_print=False, **_out_sync_plotters) -> GenericPyQtGraphContainer:
+    def _subfn_merge_plotters(a_controlling_widget, is_controlling_widget_external=False, window_sync_raster_widget=None, debug_print=False, **_out_sync_plotters) -> GenericPyQtGraphContainer:
         """ Merges the provided list of `_out_sync_plotters` into a single horizontally stacked widget, all controlled by `a_controlling_widget`
         
             implicitly captures title from the outer function
+            Captures: maze_hex_colors_dict,
+
         """
         if len(_out_sync_plotters) > 0:
             # out_Width_Height_Tuple = list(_out_sync_plotters.values())[0].desired_widget_size(desired_page_height = 600.0, debug_print=True)
@@ -4158,9 +12850,18 @@ def build_combined_time_synchronized_Bapun_decoders_window(curr_active_pipeline,
         _display_sync_connections = {}
         
         for a_name, a_sync_plotter in _out_sync_plotters.items():
-            _display_configs[a_name] = CustomDockDisplayConfig(showCloseButton=False)
+            a_color = maze_hex_colors_dict.get(a_name, '#44aa44')
+
+            _display_configs[a_name] = CustomDockDisplayConfig(showCloseButton=False, custom_get_colors_callback_fn=CustomDockDisplayConfig.build_custom_get_colors_fn(bg_color=a_color, border_color=a_color, fg_color='#111111'))
             _, _display_dock_items[a_name] = root_dockAreaWindow.add_display_dock(f"{a_name}", dockSize=(final_desired_width, final_desired_height), widget=a_sync_plotter, dockAddLocationOpts=['right'], display_config=_display_configs[a_name])
-        # END for a_name, a_sync_plotter in _out_sync_plotter...
+
+        ## END for a_name, a_sync_plotter in _out_sync_plotters.items()....
+
+        if window_sync_raster_widget is not None:
+            decoding_window_raster_id: str = 'decoding_window_spikes'
+            _raster_strip_width = int(final_desired_width * max(1, len(_out_sync_plotters)))
+            _display_configs[decoding_window_raster_id] = CustomDockDisplayConfig(showCloseButton=False)
+            _, _display_dock_items[decoding_window_raster_id] = root_dockAreaWindow.add_display_dock(identifier=decoding_window_raster_id, dockSize=(_raster_strip_width, 140), widget=window_sync_raster_widget, dockAddLocationOpts=['bottom'], display_config=_display_configs[decoding_window_raster_id])
         
         if a_controlling_widget is not None:
             if not is_controlling_widget_external:
@@ -4180,8 +12881,35 @@ def build_combined_time_synchronized_Bapun_decoders_window(curr_active_pipeline,
             # Wire up signals such that time-synchronized plotters are controlled by the RasterPlot2D:
             for a_name, a_sync_plotter in _out_sync_plotters.items():
                 _display_sync_connections[a_name] = root_dockAreaWindow.connection_man.connect_drivable_to_driver(drivable=a_sync_plotter, driver=a_controlling_widget,
-                                                                custom_connect_function=(lambda driver, drivable: pg.SignalProxy(driver.window_scrolled, delay=0.2, rateLimit=60, slot=drivable.on_window_changed_rate_limited)))
+                                                                custom_connect_function=(lambda driver, drivable: pg.SignalProxy(driver.window_scrolled, delay=0.2, rateLimit=60, slot=drivable.on_window_changed_rate_limited))) 
             # END for a_name, a_sync_plotter in _out_sync_plotter...
+            
+            if window_sync_raster_widget is not None:
+                _wt0, _wt1 = a_controlling_widget.spikes_window.active_time_window
+                if decoding_window_raster_fixed_duration:
+                    ## update only the window start:
+                    # update_window_start_rate_limited
+                    desired_window_duration: float = (1.2 * fixed_window_duration)
+                    _wt1 = _wt0 + desired_window_duration ## override _wt1 with the fixed duration
+                    #TODO 2026-04-01 05:24: - [ ] should we set `d.spikes_window.window_duration = desired_window_duration`?
+                    # _display_sync_connections['decoding_window_spikes'] = root_dockAreaWindow.connection_man.connect_drivable_to_driver(drivable=window_sync_raster_widget, driver=a_controlling_widget,
+                    #                                                 custom_connect_function=(lambda driver, drivable: pg.SignalProxy(driver.window_scrolled, delay=0.2, rateLimit=60,
+                    #                                                                                                                 slot=(lambda evt, d=drivable: d.update_zoomed_plot(evt[0], evt[0] + desired_window_duration)), 
+                    #                                                                                                                 # slot=(lambda evt, d=drivable: d.update_zoomed_plot(evt[0], evt[0] + d.spikes_window.window_duration)), 
+                    #                                                                                                                 )))
+
+                    _display_sync_connections['decoding_window_spikes'] = root_dockAreaWindow.connection_man.connect_drivable_to_driver(drivable=window_sync_raster_widget, driver=a_controlling_widget,
+                                                                    custom_connect_function=(lambda driver, drivable: pg.SignalProxy(driver.window_scrolled, delay=0.2, rateLimit=60, slot=drivable.update_window_start_rate_limited)))
+
+                    window_sync_raster_widget.update_zoomed_plot(_wt0, _wt1)
+                    
+                else:
+                    ## Update both window start_t and duration:
+                    _display_sync_connections['decoding_window_spikes'] = root_dockAreaWindow.connection_man.connect_drivable_to_driver(drivable=window_sync_raster_widget, driver=a_controlling_widget,
+                                                                    custom_connect_function=(lambda driver, drivable: pg.SignalProxy(driver.window_scrolled, delay=0.2, rateLimit=60, slot=drivable.update_zoomed_plot_rate_limited)))
+
+                    window_sync_raster_widget.update_zoomed_plot(_wt0, _wt1)
+
 
         _out_container: GenericPyQtGraphContainer = GenericPyQtGraphContainer(name='build_combined_time_synchronized_plotters_window')       
         _out_container.ui.root_dockAreaWindow = root_dockAreaWindow
@@ -4189,9 +12917,11 @@ def build_combined_time_synchronized_Bapun_decoders_window(curr_active_pipeline,
         _out_container.ui.display_sync_connections = _display_sync_connections
         _out_container.ui.display_dock_items = _display_dock_items
         _out_container.ui.sync_plotters = _out_sync_plotters
-        _out_container.ui.controlling_widget = controlling_widget
+        _out_container.ui.controlling_widget = a_controlling_widget
+        _out_container.ui.window_sync_raster = window_sync_raster_widget
 
         _out_container.plots_data.display_configs = _display_configs
+        # _out_container.plots_data.window_sync_raster = window_sync_raster_widget
         if context is not None:
             _out_container.plots_data.display_context = context
         if included_filter_names is not None:
@@ -4249,6 +12979,7 @@ def build_combined_time_synchronized_Bapun_decoders_window(curr_active_pipeline,
             # win.repaint()
             
 
+        ## END for a_plotter_name, a_plotter in sync_plotters.items()....
 
 
     def _subfn_add_session_epoch_intervals(active_2d_plot, curr_active_pipeline, **kwargs):
@@ -4343,9 +13074,29 @@ def build_combined_time_synchronized_Bapun_decoders_window(curr_active_pipeline,
                 if 'windowed' not in a_dock.config.dock_group_names:
                     a_dock.config.dock_group_names.append('windowed') 
 
-
         return active_2d_plot.ui.dynamic_docked_widget_container.get_dockGroup_dock_dict()
 
+
+    def _subfn_bapun_combined_update_window_t_fn(out_container: GenericPyQtGraphContainer, start_t: float, end_t: Optional[float]=None):
+        """ programmatically updates all 3 widgets (the 2 upper 2D decoders and the bottom scrolling raster) accordingly in a single function 
+        
+        Usage:
+        
+            bapun_combined_update_window_t_fn(out_container=_out_container_new, start_t=7465.5)
+        """
+        # active_2d_plot: Spike2DRaster = _out_container_new.ui.controlling_widget
+        sync_plotters: Dict[str, TimeSynchronizedPositionDecoderPlotter] = out_container.ui.sync_plotters
+        window_sync_raster_widget: Optional[Spike2DRaster] = out_container.ui.window_sync_raster
+        # win: PhoDockAreaContainingWindow = _out_container_new.ui.root_dockAreaWindow
+
+        ## update 2D plotters
+        for an_epoch_name, a_plotter in sync_plotters.items():
+            a_plotter.update(start_t, defer_render=False)
+
+        ## update raster
+        if window_sync_raster_widget is not None:
+            window_sync_raster_widget.perform_update_zoomed_plot(min_t=start_t, max_t=end_t)
+            
 
 
 
@@ -4395,11 +13146,25 @@ def build_combined_time_synchronized_Bapun_decoders_window(curr_active_pipeline,
         continuously_decoded_result_cache_dict = directional_decoders_decode_result.continuously_decoded_result_cache_dict
         continuously_decoded_pseudo2D_decoder_dict = directional_decoders_decode_result.continuously_decoded_pseudo2D_decoder_dict
         ## Unpacking a result:
-        a_time_bin_size: float = list(continuously_decoded_pseudo2D_decoder_dict.keys())[-1] ## ALWAYS GET THE MOST RECENT
-        all_context_filter_epochs_decoder_result: SingleEpochDecodedResult = continuously_decoded_pseudo2D_decoder_dict[a_time_bin_size] ## ALWAYS GET THE MOST RECENT
+        a_continuous_cache_key = list(continuously_decoded_pseudo2D_decoder_dict.keys())[-1]
+        all_context_filter_epochs_decoder_result: SingleEpochDecodedResult = continuously_decoded_pseudo2D_decoder_dict[a_continuous_cache_key]
         # if not isinstance(all_context_filter_epochs_decoder_result, SingleEpochDecodedResult):
-        if hasattr(all_context_filter_epochs_decoder_result, 'get_result_for_epoch'): # not isinstance(all_context_filter_epochs_decoder_result, SingleEpochDecodedResult):
+        if hasattr(all_context_filter_epochs_decoder_result, 'get_result_for_epoch'): # not isinstance(all_context_filter_epochs_decoder_result, SingleEpochDecodedResult):                
             all_context_filter_epochs_decoder_result = all_context_filter_epochs_decoder_result.get_result_for_epoch(0)
+            
+
+        if enable_masked_bin_fill_mode is not None:
+            ## masking:
+            print(f'enabling masking mode: {enable_masked_bin_fill_mode}')
+            global_spikes_df: pd.DataFrame = curr_active_pipeline.sess.spikes_df.copy()
+            a_masked_all_context_filter_epochs_decoder_result, mask_index_tuple = DecodedFilterEpochsResult.init_from_single_epoch_result(all_context_filter_epochs_decoder_result, 
+                                                                                                                                          decoding_time_bin_size=fixed_window_duration,
+                                                                                                                                        ).mask_computed_DecodedFilterEpochsResult_by_required_spike_counts_per_time_bin(spikes_df=global_spikes_df, #a_decoder.spikes_df,
+                                                                                                                                                                         masked_bin_fill_mode=enable_masked_bin_fill_mode)
+            if hasattr(a_masked_all_context_filter_epochs_decoder_result, 'get_result_for_epoch'): # not isinstance(all_context_filter_epochs_decoder_result, SingleEpochDecodedResult):                
+                a_masked_all_context_filter_epochs_decoder_result = a_masked_all_context_filter_epochs_decoder_result.get_result_for_epoch(0)
+            all_context_filter_epochs_decoder_result = a_masked_all_context_filter_epochs_decoder_result ## replace witht he masked version
+            
         try:
             marginal_z: NDArray = all_context_filter_epochs_decoder_result.marginal_z.p_x_given_n
 
@@ -4494,8 +13259,22 @@ def build_combined_time_synchronized_Bapun_decoders_window(curr_active_pipeline,
         _out_sync_plotters[a_filter_name] = curr_position_decoder_plotter
     # END for a_filter_name in included_filter_names...
 
+    window_sync_raster = None
+    if show_decoding_window_raster and controlling_widget is not None:
+        from pyphoplacecellanalysis.General.Model.SpikesDataframeWindow import SpikesDataframeWindow
+        _wt0, _ = controlling_widget.spikes_window.active_time_window
+        _slave_params = VisualizationParameters('BapunDecodingWindowRaster')
+        _slave_params['use_docked_pyqtgraph_plots'] = False
+        _slave_params['decoded_posterior_x_grid_one_step_decoder'] = _out_sync_plotters[included_filter_names[0]].active_one_step_decoder
+        _slave_params['decoded_posterior_x_grid_highlight_decoder_plotter'] = _out_sync_plotters[included_filter_names[0]]
+        _slave_sw = SpikesDataframeWindow(all_epochs_spikes_df, window_duration=fixed_window_duration, window_start_time=float(_wt0))
+        window_sync_raster = Spike2DRaster(params=_slave_params, spikes_window=_slave_sw, playback_controller=None, neuron_colors=None, neuron_sort_order=None, application_name='BapunDecodingWindowRaster', should_show=False, parent=None)
+        window_sync_raster.plots.background_static_scroll_window_plot.hide()
+        if getattr(window_sync_raster.ui, 'scroll_window_region', None) is not None:
+            window_sync_raster.ui.scroll_window_region.hide()
+
     # Merge the plotters here: ___________________________________________________________________________________________________________________________________________________________________________________________________________________________________________________________ #
-    _out_container = _subfn_merge_plotters(controlling_widget, is_controlling_widget_external=is_controlling_widget_external, **_out_sync_plotters)
+    _out_container = _subfn_merge_plotters(controlling_widget, is_controlling_widget_external=is_controlling_widget_external, window_sync_raster_widget=window_sync_raster, **_out_sync_plotters)
     if directional_decoders_decode_result is not None:
         _out_container.plots_data.directional_decoders_decode_result = directional_decoders_decode_result
     
@@ -4527,6 +13306,7 @@ def build_combined_time_synchronized_Bapun_decoders_window(curr_active_pipeline,
     _out_container.add_session_epoch_intervals = lambda curr_active_pipeline, **kwargs: _subfn_add_session_epoch_intervals(active_2d_plot=_out_container.ui.controlling_widget, curr_active_pipeline=curr_active_pipeline, **kwargs)
     _out_container.add_pbes_full_result_marginals = lambda pbes_full_result, **kwargs: _subfn_add_pbes_full_result_marginals(active_2d_plot=_out_container.ui.controlling_widget, pbes_full_result=pbes_full_result, **kwargs)
     _out_container.build_overview_and_windowed_dockgroups = lambda debug_print=False, **kwargs: _subfn_build_overview_and_windowed_dockgroups(active_2d_plot=_out_container.ui.controlling_widget, debug_print=debug_print, **kwargs)
+    _out_container.combined_update_window_t = lambda start_t, end_t=None, **kwargs: _subfn_bapun_combined_update_window_t_fn(out_container=_out_container, start_t=start_t, end_t=end_t, **kwargs) ## can be called to update all programmatically
 
     ## Execute those of the marginals that we can do already:
     if (not is_controlling_widget_external):
@@ -4537,6 +13317,7 @@ def build_combined_time_synchronized_Bapun_decoders_window(curr_active_pipeline,
         
         active_2d_plot: Spike2DRaster = _out_container_new.ui.controlling_widget
         sync_plotters: Dict[str, TimeSynchronizedPositionDecoderPlotter] = _out_container_new.ui.sync_plotters
+        window_sync_raster_widget: Optional[Spike2DRaster] = _out_container_new.ui.window_sync_raster
         win: PhoDockAreaContainingWindow = _out_container_new.ui.root_dockAreaWindow
         
         _out_container.add_session_epoch_intervals(curr_active_pipeline=curr_active_pipeline)
@@ -5575,16 +14356,22 @@ class CellFieldRemappingModels:
         NOTE: Independent/unrelated to `cls.main_evaluate_remapping_models`
         , L_peak_col_name: str='long_LR_pf1D_peak', L_peak_col_name: str='short_LR_pf1D_peak'
         
+        from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import CellFieldRemappingModels
+
+        ## add the correct 'has_considerable_remapping' column from ['long_LR_pf1D_peak', 'short_LR_pf1D_peak', 'long_RL_pf1D_peak', 'short_RL_pf1D_peak']:
         active_scatter_all_neuron_stats_table = CellFieldRemappingModels.fix_has_considerable_remapping_column(all_neuron_stats_table=active_scatter_all_neuron_stats_table)
         
         """
         active_scatter_all_neuron_stats_table: pd.DataFrame = deepcopy(all_neuron_stats_table).fillna(value=np.nan, inplace=False) ## fill all Pandas.NA values with np.nan so they can be correctly cast to floats
         # active_scatter_all_neuron_stats_table
 
-        if ('_BAK_has_considerable_remapping' not in active_scatter_all_neuron_stats_table):
-            active_scatter_all_neuron_stats_table['_BAK_has_considerable_remapping'] = deepcopy(active_scatter_all_neuron_stats_table['has_considerable_remapping'])
-        else:
-            print(f'WARN: active_scatter_all_neuron_stats_table already contains the "_BAK_has_considerable_remapping", a backup has already been made and will not be overwritten!')
+        if ('has_considerable_remapping' in active_scatter_all_neuron_stats_table):
+            if ('_BAK_has_considerable_remapping' not in active_scatter_all_neuron_stats_table):
+                active_scatter_all_neuron_stats_table['_BAK_has_considerable_remapping'] = deepcopy(active_scatter_all_neuron_stats_table['has_considerable_remapping'])
+            else:
+                print(f'WARN: active_scatter_all_neuron_stats_table already contains the "_BAK_has_considerable_remapping", a backup has already been made and will not be overwritten!')
+
+        required_columns = ['long_LR_pf1D_peak', 'short_LR_pf1D_peak', 'long_RL_pf1D_peak', 'short_RL_pf1D_peak']
 
         active_scatter_all_neuron_stats_table['has_considerable_remapping'] = False ## start with False
 
@@ -6234,8 +15021,6 @@ class LongShort3DPlacefieldsHelpers:
 import numpy as np
 import itertools
 from typing import List, Tuple, Dict
-# from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import analyze_epoch_dynamics
-# from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import MeasuredVsDecodedOccupancy
 from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.EpochComputationFunctions import EpochComputationFunctions, EpochComputationsComputationsContainer
 from neuropy.utils.indexing_helpers import PandasHelpers
         
@@ -6521,7 +15306,8 @@ class MeasuredVsDecodedOccupancy:
     """
     @function_attributes(short_name=None, tags=['MAIN'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2025-05-15 19:57', related_items=[])
     @classmethod
-    def analyze_and_plot_meas_vs_decoded_occupancy(cls, best_matching_context, a_result, a_decoder, a_decoded_marginal_posterior_df, track_templates, figure_title='Laps', plot_in_same_figure:bool=True, should_max_normalize: bool=False, skip_plotting_measured: bool=False, debug_print=False, **kwargs):
+    def analyze_and_plot_meas_vs_decoded_occupancy(cls, best_matching_context: IdentifyingContext, a_result: DecodedFilterEpochsResult, a_decoder: BasePositionDecoder, a_decoded_marginal_posterior_df: pd.DataFrame, track_templates: TrackTemplates, figure_title: str='Laps', plot_in_same_figure:bool=True, should_max_normalize: bool=False, skip_plotting_measured: bool=False, debug_print=False,
+        include_only_track_body_time_bins: bool = False, **kwargs):
         """ analyze and plot
 
         
@@ -6555,7 +15341,7 @@ class MeasuredVsDecodedOccupancy:
 
         """
         ## INPUTS: best_matching_context, a_result, a_decoder, a_decoded_marginal_posterior_df
-
+        decoding_time_bin_size: int = a_result.decoding_time_bin_size
         
         is_post_delta = (a_decoded_marginal_posterior_df['delta_aligned_start_t'] > 0.0)
         # a_decoded_marginal_posterior_df['is_post_delta'] = is_post_delta
@@ -6565,7 +15351,7 @@ class MeasuredVsDecodedOccupancy:
         # a_decoded_marginal_posterior_df['is_post_delta'] = a_decoded_marginal_posterior_df['is_post_delta'].astype(int)
         a_decoded_marginal_posterior_df
 
-        # pre_post_delta_result_splits_dict = a_decoded_marginal_posterior_df.pho.partition_df_dict('pre_post_delta_id')
+        pre_post_delta_result_splits_dict = a_decoded_marginal_posterior_df.pho.partition_df_dict('pre_post_delta_id')
 
         n_timebins, flat_time_bin_containers, timebins_p_x_given_n = a_result.flatten() # (59, 4, 69488)
         # timebins_p_x_given_n.shape
@@ -6578,6 +15364,7 @@ class MeasuredVsDecodedOccupancy:
         # ==================================================================================================================================================================================================================================================================================== #
         # Plotting                                                                                                                                                                                                                                                                             #
         # ==================================================================================================================================================================================================================================================================================== #
+        plot_meas_vs_decoded_kwargs = dict(time_bin_size=decoding_time_bin_size, should_max_normalize=should_max_normalize, debug_print=debug_print, skip_plotting_measured=skip_plotting_measured)
 
         # for k, a_result in pre_post_delta_result_dict.items():
         if plot_in_same_figure:
@@ -6605,8 +15392,45 @@ class MeasuredVsDecodedOccupancy:
                 # np.shape(a_timebins_p_x_given_n)
                 # ax = ax_dict[a_pre_post_delta_name]  # Get the appropriate subplot axis
                 active_ax_dict = {ax_name:v for ax_name, v in ax_dict.items() if (ax_name.split('_', maxsplit=1)[0] == a_pre_post_delta_name)}
-                cls.plot_meas_vs_decoded_occupancy(timebins_p_x_given_n=a_timebins_p_x_given_n, track_templates=track_templates, fig=fig, ax_dict=active_ax_dict, a_pre_post_delta_name=a_pre_post_delta_name, should_max_normalize=should_max_normalize, debug_print=debug_print, skip_plotting_measured=skip_plotting_measured, **kwargs)
+                cls.plot_meas_vs_decoded_occupancy(timebins_p_x_given_n=a_timebins_p_x_given_n, track_templates=track_templates, fig=fig, ax_dict=active_ax_dict, a_pre_post_delta_name=a_pre_post_delta_name, **plot_meas_vs_decoded_kwargs, **kwargs)
                 # ax.set_title(f'{figure_title} - {a_pre_post_delta_name}')  # Set subplot title
+                
+                if include_only_track_body_time_bins:
+                    active_a_decoded_marginal_posterior_df: pd.DataFrame = deepcopy(pre_post_delta_result_splits_dict[a_pre_post_delta_name])
+                    active_a_decoded_marginal_posterior_df = deepcopy(active_a_decoded_marginal_posterior_df[active_a_decoded_marginal_posterior_df['is_track_body']])
+
+                    decoded_col_name: str = 'binned_x_decoded_most_likely'
+                    meas_col_name: str = 'binned_x_meas'
+
+                    # decoded_col_name: str = 'x_decoded_most_likely'
+                    # meas_col_name: str = 'x_meas'
+                    
+                    track_body_only_kwargs = dict(alpha=0.9)
+                    legend_series_names = ['decoded', 'measured']
+                    for i, (ax_name, ax) in enumerate(ax_dict.items()):
+                        
+                        if decoded_col_name in active_a_decoded_marginal_posterior_df:
+                            # a_decoded_occupancy = active_a_decoded_marginal_posterior_df[decoded_col_name].to_numpy()
+                            xbin_bin_ids = np.arange(len(track_templates.get_decoders_dict()['long_LR'].xbin_centers)) + 1
+                            a_decoded_occupancy_dict = {a_xbin_idx:active_a_decoded_marginal_posterior_df[decoded_col_name].value_counts().to_dict().get(a_xbin_idx, 0) for a_xbin_idx in xbin_bin_ids}
+                            a_decoded_occupancy = np.array(list(a_decoded_occupancy_dict.values()))                            
+                            occupancy_fig, occupancy_ax = perform_plot_occupancy(a_decoded_occupancy, xbin_centers=None, ybin_centers=None, fig=fig, ax=ax, plot_pos_bin_axes=False, label='decoded_trackBodyOnly', should_max_normalize=should_max_normalize, **track_body_only_kwargs)
+                            legend_series_names.append('decoded_trackBodyOnly')
+                            
+                        if not skip_plotting_measured:
+                            if meas_col_name in active_a_decoded_marginal_posterior_df:
+                                a_measured_occupancy = active_a_decoded_marginal_posterior_df[meas_col_name].to_numpy()
+                                ## we have all the bin_ids in the above vector, and to get the occupancy we need to count them up:
+                                # active_a_decoded_marginal_posterior_df[meas_col_name].value_counts().to_dict()
+                                xbin_bin_ids = np.arange(len(track_templates.get_decoders_dict()['long_LR'].xbin_centers)) + 1
+                                a_measured_occupancy_dict = {a_xbin_idx:active_a_decoded_marginal_posterior_df[meas_col_name].value_counts().to_dict().get(a_xbin_idx, 0) for a_xbin_idx in xbin_bin_ids}
+                                a_measured_occupancy = np.array(list(a_measured_occupancy_dict.values()))
+                                occupancy_fig, occupancy_ax = perform_plot_occupancy(a_measured_occupancy, xbin_centers=None, ybin_centers=None, fig=fig, ax=ax, plot_pos_bin_axes=False, label='measured_trackBodyOnly', should_max_normalize=should_max_normalize, **track_body_only_kwargs)
+                                legend_series_names.append('measured_trackBodyOnly')
+                                            
+                    ## END for i, (ax_name, ax) in enumerate(ax_di...
+                    plt.legend(legend_series_names)
+            ## END for a_pre_post_delta_name, a_timebins_p_x_given_n in pre_post_delta_timebins_...
 
             plt.suptitle(f'{figure_title}')  # Set overall figure title
             return fig, ax_dict
@@ -6617,7 +15441,7 @@ class MeasuredVsDecodedOccupancy:
                 if debug_print:
                     print(f'k: {a_pre_post_delta_name}')
                 # np.shape(a_timebins_p_x_given_n)
-                fig, ax_dict = cls.plot_meas_vs_decoded_occupancy(timebins_p_x_given_n=a_timebins_p_x_given_n, track_templates=track_templates, num=f'{figure_title} - {a_pre_post_delta_name} - plot_meas_vs_decoded_occupancy', a_pre_post_delta_name=a_pre_post_delta_name, should_max_normalize=should_max_normalize, debug_print=debug_print, skip_plotting_measured=skip_plotting_measured, **kwargs)
+                fig, ax_dict = cls.plot_meas_vs_decoded_occupancy(timebins_p_x_given_n=a_timebins_p_x_given_n, track_templates=track_templates, num=f'{figure_title} - {a_pre_post_delta_name} - plot_meas_vs_decoded_occupancy', a_pre_post_delta_name=a_pre_post_delta_name, **plot_meas_vs_decoded_kwargs, **kwargs)
                 plt.suptitle(f'{figure_title} - {a_pre_post_delta_name}')
                 all_figs.append((fig, ax_dict))
             return all_figs
@@ -6625,12 +15449,14 @@ class MeasuredVsDecodedOccupancy:
 
 
     @classmethod
-    def plot_meas_vs_decoded_occupancy(cls, timebins_p_x_given_n: NDArray, track_templates, num='plot_meas_vs_decoded_occupancy', fig=None, ax_dict=None, should_max_normalize: bool=False, a_pre_post_delta_name=None, debug_print=False, skip_plotting_measured: bool=False, **kwargs):
+    def plot_meas_vs_decoded_occupancy(cls, timebins_p_x_given_n: NDArray, track_templates: TrackTemplates, num='plot_meas_vs_decoded_occupancy', fig=None, ax_dict=None, should_max_normalize: bool=False, a_pre_post_delta_name=None, debug_print=False, skip_plotting_measured: bool=False, 
+            time_bin_size: Optional[float]=0.075, **kwargs,
+        ):
         """ from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import plot_meas_vs_decoded_occupancy
         a_result: DecodedFilterEpochsResult
         
         """
-        from neuropy.plotting.placemaps import plot_placefield_occupancy, perform_plot_occupancy
+        from neuropy.plotting.placemaps import perform_plot_occupancy
         
         ## Measured
         decoders_dict: Dict[types.DecoderName, BasePositionDecoder] = track_templates.get_decoders_dict()
@@ -6639,10 +15465,46 @@ class MeasuredVsDecodedOccupancy:
 
         # n_timebins, flat_time_bin_containers, timebins_p_x_given_n = a_result.flatten()
         # timebins_p_x_given_n.shape
+        n_x_bins, n_decoders, n_t_bins = np.shape(timebins_p_x_given_n)
+        is_nan_t_bins = np.all(np.isnan(timebins_p_x_given_n), axis=(0, 1))
+        n_nan_t_bins: int = np.sum(is_nan_t_bins) # 1724
+        n_valid_t_bins: int = np.sum(~is_nan_t_bins) # 3723
+        timebins_p_x_given_n = timebins_p_x_given_n[:, :, ~is_nan_t_bins] # np.shape(...): (n_x_bins, 4, n_valid_t_bins)
+        timebins_p_x_given_n = np.nan_to_num(timebins_p_x_given_n) # np.shape(...): (n_x_bins, 4, n_valid_t_bins)
 
-        timebins_p_x_given_n = np.nan_to_num(timebins_p_x_given_n)
-        timebins_p_x_given_n_occupancy = np.nansum(timebins_p_x_given_n, axis=2) # (n_pos, n_decoders)
-        timebins_p_x_given_n_occupancy.shape
+        assert np.all(np.isclose(np.nansum(timebins_p_x_given_n, axis=(0, 1)), 1.0)), f"normalization sanity check failed! np.nansum(timebins_p_x_given_n, axis=(0, 1)): {np.nansum(timebins_p_x_given_n, axis=(0, 1))}"
+
+        most_likely_decoder_idxs = np.argmax(np.nansum(timebins_p_x_given_n, axis=0), axis=0) # (n_valid_t_bins, )
+
+        timebins_p_x_given_n_occupancy = []
+        for i in np.arange(n_decoders):
+            decoder_is_most_likely_t_bins = np.where(most_likely_decoder_idxs == i)[0]
+            n_t_bins_where_decoder_is_most_likely: int = len(decoder_is_most_likely_t_bins)
+            decoder_is_most_likely_timebins_p_x_given_n = timebins_p_x_given_n[:, i, decoder_is_most_likely_t_bins] # (n_pos, n_t_bins_where_decoder_is_most_likely)
+            ## marginalize
+            decoder_is_most_likely_timebins_p_x_given_n = decoder_is_most_likely_timebins_p_x_given_n / np.nansum(decoder_is_most_likely_timebins_p_x_given_n, axis=0, keepdims=True) ## sum over positions to normalize
+            
+            decoder_is_most_likely_timebins_p_x_given_n_occupancy = np.nansum(decoder_is_most_likely_timebins_p_x_given_n, axis=1) # (n_pos,) - note this adds up to 1.0 for each time bins, so result is arbitrary and not normalized, but can multiply by dt to get seconds
+            if time_bin_size is not None:
+                decoder_is_most_likely_timebins_p_x_given_n_occupancy_seconds = decoder_is_most_likely_timebins_p_x_given_n_occupancy * float(time_bin_size)
+                timebins_p_x_given_n_occupancy.append(decoder_is_most_likely_timebins_p_x_given_n_occupancy_seconds)   
+            else:
+                timebins_p_x_given_n_occupancy.append(decoder_is_most_likely_timebins_p_x_given_n_occupancy)
+
+            if debug_print:
+                print(f'decoder[{i}]:\n\tn_t_bins_where_decoder_is_most_likely: {n_t_bins_where_decoder_is_most_likely}\n\tnp.shape(decoder_is_most_likely_timebins_p_x_given_n_occupancy): {np.shape(decoder_is_most_likely_timebins_p_x_given_n_occupancy)}')
+
+
+        ## timebins_p_x_given_n_occupancy
+        timebins_p_x_given_n_occupancy = np.vstack(timebins_p_x_given_n_occupancy).T # (n_pos, n_decoders) - note this is in seconds for each decoder if time_bin_size is not None, otherwise in n_t_bins
+
+        # timebins_p_x_given_n_occupancy = np.nansum(timebins_p_x_given_n, axis=2) # (n_pos, n_decoders) - note this adds up to 1.0 for each time bins, so result is arbitrary and not normalized
+        # timebins_p_x_given_n_occupancy.shape
+
+        # marginalized_decoder_p_x_given_n_occupancy = [(timebins_p_x_given_n_occupancy[:, i] / np.nansum(timebins_p_x_given_n_occupancy[:, i])) for i in np.arange(n_decoders)] ## separate marginal for each decoder
+        # most_likely_decoder_only_marginalized_p_x_given_n_occupancy = np.vstack(marginalized_decoder_p_x_given_n_occupancy)  # np.vstack(marginalized_decoder_p_x_given_n_occupancy).shape: (n_decoders, n_x_bins)
+        
+        # timebins_p_x_given_n_normalized_occupancy = timebins_p_x_given_n_occupancy / np.sum(timebins_p_x_given_n_occupancy)
 
         ## sum over all positions to get the scalar per decoder
         scalar_likelihood_per_decoder = np.nansum(timebins_p_x_given_n_occupancy, axis=0) # (n_decoders,)
@@ -6704,13 +15566,268 @@ class MeasuredVsDecodedOccupancy:
             if is_measured_result_curr_period:
                 ## only plot measured for the correct measured period:
                 occupancy_fig, occupancy_ax = perform_plot_occupancy(measured_occupancy, xbin_centers=None, ybin_centers=None, fig=fig, ax=ax, plot_pos_bin_axes=False, label='measured', should_max_normalize=should_max_normalize, **measured_kwargs)
+
+
+            # if include_time_bin_only_values:
+            #     active_a_decoded_marginal_posterior_df: pd.DataFrame = deepcopy(a_decoded_marginal_posterior_df[a_decoded_marginal_posterior_df['is_track_body']])
+                
+
+
             ax.set_title(ax_title)
+        ## END for i, (ax_name, ax) in enumerate(ax_di...
 
         plt.legend(['decoded', 'measured'])
         # occupancy_fig.show()
         return fig, ax_dict
 
 
+@function_attributes(short_name=None, tags=['decoding', 'context', 'position', 'performance'], input_requires=[], output_provides=['optional_decoded_marginal_posterior_partition_csvs', 'optional_pos_by_ctxt_joint_pngs'], uses=[], used_by=[], creation_date='2026-04-08 13:51', related_items=[])
+def determine_decoded_context_uncertainty_as_fn_of_position(curr_active_pipeline, time_bin_size: float=0.060, enable_export_path: Optional[Path]=None, show_pos_by_ctxt_joint_figure: bool=True, a_target_context: Optional[IdentifyingContext]=None, output_date_str: Optional[str]=None) -> Dict[str, pd.DataFrame]:
+    """ sees if some positions consistently decode to ambiguous context/etc
+
+    If ``enable_export_path`` is set, per-partition decoded marginal posterior DataFrames are written as CSV under
+    ``enable_export_path`` using the standard batch ingest filename:
+    ``{date}-{session}__{custom_replay}-(meas_decoded_occupancy_{pre|post}_delta)_tbin-{size}.csv``.
+    ``curr_active_pipeline.register_output_file`` is called for each successful write; export failures are logged
+    without aborting the rest of the function. The same folder receives an optional matplotlib PNG: a single figure
+    with ``result_pos_by_ctxt_joint`` heatmaps side-by-side for all pre/post-delta partitions (shared colormap, one
+    colorbar), registered on success.
+
+    Returns ``pre_post_delta_a_decoded_marginal_posterior_df_dict`` (partition key to DataFrame).
+
+    from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import determine_percent_correctly_decoded_contexts
+    ## find the number of correctly decoded components:
+    
+    valid_EpochComputations_result: EpochComputationsComputationsContainer = curr_active_pipeline.global_computation_results.computed_data['EpochComputations']
+    a_new_fully_generic_result: GenericDecoderDictDecodedEpochsDictResult = valid_EpochComputations_result.a_generic_decoder_dict_decoded_epochs_dict_result
+
+
+    records_df: pd.DataFrame = determine_percent_correctly_decoded_contexts(curr_active_pipeline, time_bin_size=time_bin_size)
+    records_df
+    
+    """
+    from pyphocorehelpers.assertion_helpers import Assert
+    from pyphoplacecellanalysis.SpecificResults.AcrossSessionResults import AcrossSessionIdentityDataframeAccessor
+    from neuropy.utils.result_context import IdentifyingContext
+    from neuropy.utils.mixins.binning_helpers import build_df_discretized_binned_position_columns
+    from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions import _helper_add_interpolated_position_columns_to_decoded_result_df
+    from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions import CustomDecodeEpochsResult, MeasuredDecodedPositionComparison, DecodedFilterEpochsResult
+    from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.EpochComputationFunctions import EpochComputationFunctions, EpochComputationsComputationsContainer
+
+    valid_EpochComputations_result: EpochComputationsComputationsContainer = curr_active_pipeline.global_computation_results.computed_data['EpochComputations']
+    a_new_fully_generic_result: GenericDecoderDictDecodedEpochsDictResult = valid_EpochComputations_result.a_generic_decoder_dict_decoded_epochs_dict_result
+
+    ## INPUTS: a_new_fully_generic_result
+    if a_target_context is None:
+        # a_target_context: IdentifyingContext = IdentifyingContext(trained_compute_epochs='laps', pfND_ndim=1, decoder_identifier='pseudo2D', known_named_decoding_epochs_type='global', masked_time_bin_fill_type='nan_filled', data_grain='per_time_bin')        
+        # a_target_context: IdentifyingContext = IdentifyingContext(trained_compute_epochs='laps', pfND_ndim=1, decoder_identifier='pseudo2D', known_named_decoding_epochs_type='global', masked_time_bin_fill_type='ignore', data_grain='per_time_bin') ## global
+        a_target_context: IdentifyingContext = IdentifyingContext(trained_compute_epochs='laps', pfND_ndim=1, decoder_identifier='pseudo2D', known_named_decoding_epochs_type='laps', masked_time_bin_fill_type='ignore', data_grain='per_time_bin')
+
+    best_matching_context, a_result, a_decoder, a_decoded_marginal_posterior_df = a_new_fully_generic_result.get_results_best_matching_context(context_query=a_target_context, debug_print=False)
+    ## OUTPUTS: a_result, a_decoder, a_decoded_marginal_posterior_df
+    ## Local-only: if independently matched a_result length disagrees with posterior DF, prefer exact/best keys under best_matching_context.
+    if (best_matching_context is not None) and (a_result is not None) and (a_decoded_marginal_posterior_df is not None):
+        try:
+            n_t_probe, _flat_probe, _p_probe = a_result.flatten()
+            lengths_disagree = (int(n_t_probe) != len(a_decoded_marginal_posterior_df))
+        except Exception:
+            lengths_disagree = True
+        if lengths_disagree:
+            result_dict = a_new_fully_generic_result.filter_epochs_specific_decoded_result
+            decoder_dict = a_new_fully_generic_result.decoders
+            if best_matching_context in result_dict:
+                a_result = result_dict[best_matching_context]
+            else:
+                _ctx, _res = GenericDecoderDictDecodedEpochsDictResult._subfn_get_value_with_context_matching(result_dict, best_matching_context, "a_result", return_multiple_matches=False, debug_print=False)
+                if _res is not None:
+                    a_result = _res
+            if best_matching_context in decoder_dict:
+                a_decoder = decoder_dict[best_matching_context]
+            else:
+                _ctx, _dec = GenericDecoderDictDecodedEpochsDictResult._subfn_get_value_with_context_matching(decoder_dict, best_matching_context, "a_decoder", return_multiple_matches=False, debug_print=False)
+                if _dec is not None:
+                    a_decoder = _dec
+            print(f'WARN: determine_decoded_context_uncertainty_as_fn_of_position: aligned a_result/a_decoder to best_matching_context={best_matching_context}')
+    ## INPUTS: curr_active_pipeline, a_result, a_decoder, a_decoded_marginal_posterior_df
+    global_measured_position_df: pd.DataFrame = deepcopy(curr_active_pipeline.sess.position.to_dataframe())
+    a_decoded_marginal_posterior_df = _helper_add_interpolated_position_columns_to_decoded_result_df(a_result=a_result, a_decoder=a_decoder, a_decoded_marginal_posterior_df=a_decoded_marginal_posterior_df, global_measured_position_df=global_measured_position_df)
+
+    t_start, t_delta, t_end = curr_active_pipeline.find_LongShortDelta_times()
+    if 'delta_aligned_start_t' not in a_decoded_marginal_posterior_df.columns:
+        if 't_bin_center' in a_decoded_marginal_posterior_df.columns:
+            a_decoded_marginal_posterior_df = a_decoded_marginal_posterior_df.copy()
+            a_decoded_marginal_posterior_df['delta_aligned_start_t'] = a_decoded_marginal_posterior_df['t_bin_center'] - float(t_delta)
+        else:
+            raise KeyError('determine_decoded_context_uncertainty_as_fn_of_position: decoded marginal df missing delta_aligned_start_t and t_bin_center')
+
+    is_post_delta = (a_decoded_marginal_posterior_df['delta_aligned_start_t'] > 0.0)
+    a_decoded_marginal_posterior_df = a_decoded_marginal_posterior_df.copy()
+    a_decoded_marginal_posterior_df['pre_post_delta_category'] = np.where(is_post_delta, 'post-delta', 'pre-delta')
+
+    ## INPUTS: a_decoder, a_decoded_marginal_posterior_df
+
+    a_decoded_marginal_posterior_df = a_decoded_marginal_posterior_df.drop(columns=[k for k in ['binned_x_meas', 'binned_y_meas'] if k in a_decoded_marginal_posterior_df], inplace=False)
+
+
+    position_column_names = [k for k in ('x_meas','y_meas') if k in a_decoded_marginal_posterior_df.columns]
+    binned_column_names = [f'binned_{k}' for k in position_column_names]
+    ndim: int = len(position_column_names)
+    if ndim == 2:
+        bin_values=(a_decoder.xbin, a_decoder.ybin)
+    else:
+        bin_values=(a_decoder.xbin, )
+
+    a_decoded_marginal_posterior_df, updated_bin_values, bin_infos = build_df_discretized_binned_position_columns(a_decoded_marginal_posterior_df, 
+                                                                                                            bin_values=bin_values, position_column_names = position_column_names,  binned_column_names = binned_column_names,
+                                                                                                            force_recompute=True, debug_print=True)
+
+    # unpack updated_bin_values:
+    # if ndim == 2:
+    #     (xbin, ybin) = updated_bin_values
+    # else:
+    #     xbin = updated_bin_values        
+
+    # ['binned_x_meas', 'binned_y_meas']
+    # print(f'{list(a_decoded_marginal_posterior_df.columns)}')
+    # ['P_LR', 'P_RL', 'P_Long', 'P_Short', 'long_LR', 'long_RL', 'short_LR', 'short_RL',
+    #  'parent_epoch_df_idx', 'result_t_bin_idx', 'epoch_id', 'sub_epoch_time_bin_index', 'parent_epoch_id', 'parent_epoch_label', 'parent_epoch_start_t', 'parent_epoch_end_t', 'parent_epoch_duration',
+    #  'most_likely_positions_1D', 'label', 'start', 't_bin_center', 'stop', 'delta_aligned_start_t',
+    #  'session_name', 'time_bin_size', 'pre_post_delta_category', 'trained_compute_epochs', 'pfND_ndim', 'decoder_identifier', 'known_named_decoding_epochs_type', 'masked_time_bin_fill_type', 'data_grain', 'format_name', 'animal', 'exper_name', 'epochs_source', 'included_qclu_values', 'minimum_inclusion_fr_Hz', ## Context/Compute Params
+
+    #  'is_t_bin_center_fake', 'x_meas', 'y_meas', 'binned_x_meas', 'binned_y_meas', 'x_decoded_most_likely', 'sq_err', 'err_cm', 'binned_x_decoded_most_likely', ## Position matching
+    #  'is_decoded_pos_long_track_body', 'is_decoded_pos_short_track_body', 'is_most_likely_decoder_Long', 'is_track_body']
+
+    def _subfn_compute_pre_post_delta_pos_by_ctxt_joint(active_decoded_marginal_posterior_df, debug_print: bool=False):
+        """ captures: a_decoder, a_decoder 
+        """
+        binned_pos_columns = ['binned_x_meas'] # 'sq_err', 'err_cm', 'binned_y_meas'
+        # binned_pos_columns = ['binned_y_meas'] #, 'binned_x_decoded_most_likely'] # 'sq_err', 'err_cm', 'binned_y_meas', 
+        context_decoding_columns = ['P_Long', 'P_Short'] ## 2-context
+        # context_decoding_columns = ['long_LR', 'long_RL', 'short_LR', 'short_RL'] ## 4-context
+
+        n_contexts: int = len(context_decoding_columns)
+        n_pos_bins: int = len(a_decoder.xbin_centers) # xbin (len(xbin): 60) is correct here, len(a_decoder.ybin) # 5
+        ## INPUTS: a_decoded_marginal_posterior_df
+        n_original_t_bins: int = len(active_decoded_marginal_posterior_df)
+        if debug_print:
+            print(f'n_contexts: {n_contexts}')
+            print(f'n_pos_bins: {n_pos_bins}')
+            print(f'n_original_t_bins: {n_original_t_bins}')
+
+
+        result_pos_by_ctxt_joint = np.zeros(shape=[n_contexts, n_pos_bins])
+        # epoch_partitioned_dfs_dict = a_decoded_marginal_posterior_df.pho.partition_df_dict(partitionColumn='parent_epoch_label')
+        pos_binned_x_partitioned_dfs_dict = active_decoded_marginal_posterior_df.pho.partition_df_dict(partitionColumn=binned_pos_columns[0])
+
+        for a_pos_bin_idx, a_df in pos_binned_x_partitioned_dfs_dict.items():
+            a_ctxt_posterior_list = a_df[context_decoding_columns].to_numpy()
+            # np.shape(a_ctxt_posterior_list)
+            result_pos_by_ctxt_joint[:, (a_pos_bin_idx-1)] += np.nansum(a_ctxt_posterior_list, axis=0)
+
+        # result_pos_by_ctxt_joint ## re-normalize
+        result_pos_by_ctxt_joint = result_pos_by_ctxt_joint / np.nansum(result_pos_by_ctxt_joint, axis=0, keepdims=True)
+        ## OUTPUTS: result_pos_by_ctxt_joint
+        return result_pos_by_ctxt_joint
+    ## END def _subfn_compute_pre_post_delta_pos_by_ctxt_j....
+
+
+    pre_post_delta_a_decoded_marginal_posterior_df_dict = a_decoded_marginal_posterior_df.pho.partition_df_dict('pre_post_delta_category') # pre_post_delta_category
+    # pre_post_delta_a_decoded_marginal_posterior_df_dict['pre-delta']
+    # pre_post_delta_a_decoded_marginal_posterior_df_dict['post-delta']
+
+    ## OUTPUTS: pre_post_delta_a_decoded_marginal_posterior_df_dict
+    pre_post_delta_result_pos_by_ctxt_joint_dict: Dict[str, NDArray] = {}
+    export_parent_path: Optional[Path] = None
+    if enable_export_path is not None:
+        from pyphocorehelpers.print_helpers import get_now_rounded_time_str
+        export_parent_path = Path(enable_export_path).resolve()
+        export_parent_path.mkdir(parents=True, exist_ok=True)
+        if output_date_str is None:
+            output_date_str = get_now_rounded_time_str(rounded_minutes=10)
+    ## END if enable_export_path is not None...
+    for a_pre_post_delta, a_decoded_marginal_posterior_df in pre_post_delta_a_decoded_marginal_posterior_df_dict.items():
+        result_pos_by_ctxt_joint = _subfn_compute_pre_post_delta_pos_by_ctxt_joint(active_decoded_marginal_posterior_df=a_decoded_marginal_posterior_df)
+        pre_post_delta_result_pos_by_ctxt_joint_dict[a_pre_post_delta] = result_pos_by_ctxt_joint
+
+        if export_parent_path is not None:
+            _delta_file_part: str = str(a_pre_post_delta).replace('-', '_')
+            data_identifier_str: str = f'(meas_decoded_occupancy_{_delta_file_part})_tbin-{float(time_bin_size)}'
+            export_csv_path, _out_filename, _out_basename = curr_active_pipeline.build_complete_session_identifier_filename_string(output_date_str=output_date_str, data_identifier_str=data_identifier_str, parent_output_path=export_parent_path, out_extension='.csv')
+            try:
+                export_resolved = Path(export_csv_path).resolve()
+                a_decoded_marginal_posterior_df.to_csv(export_resolved, index=False)
+                print(f'exported decoded marginal posterior CSV: {export_resolved}')
+                curr_active_pipeline.register_output_file(output_path=export_resolved, output_metadata=dict(kind='decoded_marginal_posterior_df_csv', pre_post_delta=a_pre_post_delta, time_bin_size=time_bin_size, source_fn='determine_decoded_context_uncertainty_as_fn_of_position'))
+            except Exception as e:
+                print(f'WARN: failed to export CSV to {export_csv_path}: {e}')
+        ## END if export_parent_path is not None...
+    ## END for a_pre_post_delta, a_decoded_marginal_posterior_df in pre_post_delta_a_decoded_marginal_posterior_df_dict.items()...
+
+    ## OUTPUTS: pre_post_delta_result_pos_by_ctxt_joint_dict
+    # pre_post_delta_result_pos_by_ctxt_joint_dict
+    # list(pre_post_delta_a_decoded_marginal_posterior_df_dict.keys()) # ['post-delta', 'pre-delta']
+
+    ## OUTPUTS: a_decoded_marginal_posterior_df
+
+    if (export_parent_path is not None) or show_pos_by_ctxt_joint_figure:
+        import matplotlib.pyplot as plt
+        from pyphoplacecellanalysis.Pho2D.matplotlib.visualize_heatmap import visualize_heatmap
+        
+        _pos_by_ctxt_context_labels = ['P_Long', 'P_Short']
+        _preferred_pre_post_order = ('pre-delta', 'post-delta')
+        _ordered_pre_post_deltas = [k for k in _preferred_pre_post_order if k in pre_post_delta_result_pos_by_ctxt_joint_dict]
+        _ordered_pre_post_deltas.extend(sorted(k for k in pre_post_delta_result_pos_by_ctxt_joint_dict.keys() if k not in _preferred_pre_post_order))
+        if _ordered_pre_post_deltas:
+            _png_save_path: Optional[Path] = None
+            if export_parent_path is not None:
+                _png_data_identifier_str: str = f'(pos_by_ctxt_joint)_tbin-{float(time_bin_size)}'
+                _png_save_path, _png_filename, _png_basename = curr_active_pipeline.build_complete_session_identifier_filename_string(output_date_str=output_date_str, data_identifier_str=_png_data_identifier_str, parent_output_path=export_parent_path, out_extension='.png')
+                _png_save_path = Path(_png_save_path)
+            ## END if export_parent_path is not None...
+            try:
+                _imgs = [np.asarray(pre_post_delta_result_pos_by_ctxt_joint_dict[k], dtype=float).T for k in _ordered_pre_post_deltas]
+                _stack = np.concatenate([im.ravel() for im in _imgs])
+                if not np.any(np.isfinite(_stack)):
+                    _vmin, _vmax = 0.0, 1.0
+                else:
+                    _vmin, _vmax = float(np.nanmin(_stack)), float(np.nanmax(_stack))
+                    if _vmin == _vmax:
+                        _vmax = _vmin + 1e-12
+                n_panels = len(_ordered_pre_post_deltas)
+                fig, axes = plt.subplots(1, n_panels, num='pos_by_ctxt_joint_combined', figsize=(10.0 * float(n_panels), 4.0), dpi=220, sharey=True, clear=True)
+                if n_panels == 1:
+                    axes = np.array([axes])
+                _cmap = mpl.colormaps.get_cmap('viridis')
+                _cmap.set_bad(color='black')
+                for i, a_pre_post_delta in enumerate(_ordered_pre_post_deltas):
+                    img = _imgs[i]
+                    n_pos, n_ctx = int(img.shape[0]), int(img.shape[1])
+                    xc = np.asarray(a_decoder.xbin_centers, dtype=float)
+                    if xc.size != n_pos:
+                        xc = np.arange(n_pos, dtype=float)
+                    half_bin = (float(xc[1]) - float(xc[0])) / 2.0 if n_pos > 1 else 0.5
+                    y_bottom, y_top = float(xc[0] - half_bin), float(xc[-1] + half_bin)
+                    extent = (-0.5, float(n_ctx) - 0.5, y_bottom, y_top)
+                    imshow_kwargs = dict(origin='lower', interpolation='nearest', aspect='auto', extent=extent, cmap=_cmap, animated=False, vmin=_vmin, vmax=_vmax)
+                    ax = axes[i]
+                    fig, ax, _ = visualize_heatmap(img, ax=ax, title=a_pre_post_delta, layout='none', defer_show=True, show_colorbar=False, show_xticks=False, show_yticks=False, **imshow_kwargs)
+                    ax.set_xticks(np.arange(n_ctx))
+                    ax.set_xticklabels(_pos_by_ctxt_context_labels)
+                    ax.set_xlabel('Context')
+                    if i == 0:
+                        ax.set_ylabel('Linearized position')
+                fig.colorbar(axes[0].get_images()[0], ax=np.ravel(axes).tolist(), shrink=0.82)
+                if _png_save_path is not None:
+                    fig.savefig(_png_save_path, dpi=300, bbox_inches='tight')
+                if not show_pos_by_ctxt_joint_figure:
+                    plt.close(fig)
+                if _png_save_path is not None:
+                    export_png_resolved = _png_save_path.resolve()
+                    curr_active_pipeline.register_output_file(output_path=export_png_resolved, output_metadata=dict(kind='pos_by_ctxt_joint_png', pre_post_deltas=tuple(_ordered_pre_post_deltas), time_bin_size=time_bin_size, source_fn='determine_decoded_context_uncertainty_as_fn_of_position'))
+            except Exception as e:
+                print(f'WARN: failed to plot/save pos_by_ctxt_joint PNG to {_png_save_path}: {e}')
+
+    return pre_post_delta_a_decoded_marginal_posterior_df_dict
 
 
 # ==================================================================================================================================================================================================================================================================================== #
@@ -8201,7 +17318,7 @@ def _subfn_helper_process_epochs_result_dict(epochs_result_dict: Dict[types.Know
         an_out_result.filter_epochs = an_out_result.filter_epochs.pho_LS_epoch.adding_pre_post_delta_category_if_needed(t_delta=t_delta)
         pre_post_delta_epoch_decoded_marginal_posterior_df_dict = an_out_result.filter_epochs.pho.partition_df_dict('pre_post_delta_category') # pre_post_delta_category
         ## note that the parititoning produces the hyphen separated string values and we want the unscore-separated ones (as specified in `types.PrePostDeltaCategory`) instead, so we need to manually provide the indexes
-        time_col: str = TimeColumnAliasesProtocol.find_first_extant_suitable_columns_name(an_out_result.filter_epochs, col_connonical_name='start', required_columns_synonym_dict={"start":{'begin','start_t','ripple_start_t','lap_start_t'}}, should_raise_exception_on_fail=False)
+        time_col: str = TimeColumnAliasesProtocol.find_first_extant_suitable_columns_name(an_out_result.filter_epochs, col_connonical_name='start', required_columns_synonym_dict={"start":['begin','start_t','ripple_start_t','lap_start_t']}, should_raise_exception_on_fail=False)
         print(f'\ttime_col: "{time_col}"')
         an_out_result_dict: Dict[types.PrePostDeltaCategory, DecodedFilterEpochsResult] = {'pre_delta': an_out_result.filtered_by_epoch_times(pre_post_delta_epoch_decoded_marginal_posterior_df_dict['pre-delta'][time_col]),
                             'post_delta': an_out_result.filtered_by_epoch_times(pre_post_delta_epoch_decoded_marginal_posterior_df_dict['post-delta'][time_col]),
@@ -9818,6 +18935,45 @@ def add_unit_spike_count_visualization(active_2d_plot, neuron_ids: NDArray, time
 # 2025-02-27 - Filtering Pipeline                                                                                      #
 # ==================================================================================================================== #
 
+@function_attributes(short_name=None, tags=['pipeline', 'filter', 'aclu', 'track-body'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-08-27 16:30', related_items=['determine_good_aclus_by_track_body_prop'])
+def apply_included_aclus_filter_to_pipeline(curr_active_pipeline, included_aclus, debug_print: bool = False) -> Dict[str, Any]:
+    """Slice DirectionalLaps to included_aclus and drop all downstream global computation results so batch can recompute them.
+
+    Usage:
+
+        from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import (
+            determine_good_aclus_by_track_body_prop,
+            apply_included_aclus_filter_to_pipeline,
+        )
+
+        included_aclus = determine_good_aclus_by_track_body_prop(curr_active_pipeline)
+        filter_summary = apply_included_aclus_filter_to_pipeline(curr_active_pipeline, included_aclus, debug_print=True)
+
+    """
+    computed_data = curr_active_pipeline.global_computation_results.computed_data
+    assert 'DirectionalLaps' in computed_data, "apply_included_aclus_filter_to_pipeline requires global_computation_results.computed_data['DirectionalLaps']"
+
+    directional_laps_results = computed_data['DirectionalLaps']
+    track_templates = directional_laps_results.get_templates()
+    included_aclus = np.intersect1d(np.asarray(included_aclus, dtype=int), track_templates.any_decoder_neuron_IDs).astype(int)
+    if len(included_aclus) == 0:
+        raise ValueError("apply_included_aclus_filter_to_pipeline: no included_aclus remain after intersection with decoder neuron IDs")
+
+    filtered_directional_laps_results = directional_laps_results.filtered_by_included_aclus(included_aclus)
+    computed_data['DirectionalLaps'] = filtered_directional_laps_results
+
+    _, (downstream_global_keys, _downstream_local_keys) = curr_active_pipeline.find_downstream_dependencies(provided_global_keys=['DirectionalLaps'], debug_print=debug_print)
+    keys_to_drop = [a_key for a_key in downstream_global_keys if a_key != 'DirectionalLaps']
+    if len(keys_to_drop) > 0:
+        curr_active_pipeline.perform_drop_computed_result(computed_data_keys_to_drop=keys_to_drop, debug_print=debug_print)
+
+    if debug_print:
+        print(f"apply_included_aclus_filter_to_pipeline: n_included_aclus={len(included_aclus)}, included_aclus={included_aclus.tolist()}")
+        print(f"apply_included_aclus_filter_to_pipeline: dropped_global_keys={keys_to_drop}")
+
+    return {'included_aclus': included_aclus, 'n_included': len(included_aclus), 'dropped_global_keys': keys_to_drop}
+
+
 @function_attributes(short_name=None, tags=['pipeline', 'filter', 'qclu'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2025-02-27 14:31', related_items=[])
 def filtered_by_frate_and_qclu(curr_active_pipeline, desired_qclu_subset=[1, 2], desired_minimum_inclusion_fr_Hz: float = 4.0):
     """ Filter and return a copy of pipeline components by qclus and min_fr_Hz
@@ -10631,7 +19787,13 @@ def plot_spatial_angular_distributions(occupancy_map, subsample_factor=5):
     # Calculate angles for radar plot (in radians)
     # theta = np.linspace(0, 2*np.pi, n_angles, endpoint=False)
     # Calculate bin edges for rose plot
-    bins = np.linspace(0, 2*np.pi, n_angles+1)    
+    bins = np.linspace(0, 2*np.pi, n_angles+1)
+    widths = np.diff(bins)
+    angle_deg_centers = np.degrees(bins[:-1] + widths / 2)
+    segment_colors = mpl.colormaps['turbo'](angle_deg_centers / 360.0)
+
+    _right_cbar_margin = 0.04
+    _plot_w = 1.0 - _right_cbar_margin
 
     
     # Plot radar at each subsampled position
@@ -10646,17 +19808,20 @@ def plot_spatial_angular_distributions(occupancy_map, subsample_factor=5):
             # radar_ax.fill(theta, values, alpha=0.25)
             
             # Create small axes for this position
-            _new_radial_ax = fig.add_axes([i/n_x, j/n_y, 1/n_x, 1/n_y], projection='polar')
+            _new_radial_ax = fig.add_axes([i/n_x * _plot_w, j/n_y, 1/n_x * _plot_w, 1/n_y], projection='polar')
             
-            # Create rose plot using hist
-            _new_radial_ax.hist(bins[:-1], bins=bins, weights=values, density=False, histtype='stepfilled')
-
-            # pc = _new_radial_ax.pcolormesh(A, R, hist.T, cmap="magma_r")
-            # fig.colorbar(pc)
-            # _new_radial_ax.grid(True)
+            # Create rose plot with turbo-colored segments by heading angle
+            _new_radial_ax.bar(bins[:-1], values, width=widths, bottom=0, align='edge', color=segment_colors, edgecolor='none')
 
             _new_radial_ax.set_xticks([])
             _new_radial_ax.set_yticks([])
+    
+    _heading_norm = mpl.colors.Normalize(vmin=0, vmax=360)
+    _heading_sm = mpl.cm.ScalarMappable(cmap='turbo', norm=_heading_norm)
+    _heading_sm.set_array([])
+    _cbar_ax = fig.add_axes([1.0 - _right_cbar_margin + 0.008, 0.15, 0.012, 0.7])
+    fig.colorbar(_heading_sm, cax=_cbar_ax, label='Heading (degrees)')
+    ax.set_visible(False)
     
     return fig, ax
 
@@ -10807,7 +19972,7 @@ def draw_radial_lines(rect_width, rect_height, n_bins):
 
 
 
-@function_attributes(short_name=None, tags=['working', 'angular', 'head_dir_angle_binned'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2025-02-21 00:48', related_items=[])
+@function_attributes(short_name=None, tags=['can-remove', 'working', 'angular', 'head_dir_angle_binned'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2025-02-21 00:48', related_items=[])
 def compute_3d_occupancy_map(df, n_x_bins=50, n_y_bins=50, n_dir_bins=8):
     """Creates a 3D occupancy map with fixed dimensions regardless of observed data
     
@@ -10852,23 +20017,9 @@ def compute_3d_occupancy_map(df, n_x_bins=50, n_y_bins=50, n_dir_bins=8):
         print(f"Unique bins per dimension: {bin_counts}")
 
     """
-    # Create all possible combinations
-    x_bins = range(n_x_bins)
-    y_bins = range(n_y_bins)
-    dir_bins = range(n_dir_bins)
-    
-    # Use crosstab with specific bins to force output size
-    occupancy_map = pd.crosstab(
-        index=[df['binned_x'], df['binned_y']], 
-        columns=df['head_dir_angle_binned'],
-        dropna=False  # Keep all combinations
-    ).reindex(
-        index=pd.MultiIndex.from_product([x_bins, y_bins]),
-        columns=dir_bins,
-        fill_value=0  # Fill missing combinations with 0
-    ).values.reshape(n_x_bins, n_y_bins, n_dir_bins)
-    
-    return occupancy_map, {'x': n_x_bins, 'y': n_y_bins, 'dir': n_dir_bins}
+    from neuropy.analyses.placefields import compute_3d_angular_occupancy_map
+
+    return compute_3d_angular_occupancy_map(n_x_bins=n_x_bins, n_y_bins=n_y_bins, n_dir_bins=n_dir_bins)
 
 
 
@@ -11177,7 +20328,7 @@ def _single_compute_train_test_split_epochs_decoders(a_decoder: BasePositionDeco
 
     ## apply the lap_filtered_curr_pf1D to the decoder:
     # a_sliced_pf1D_Decoder: BasePositionDecoder = BasePositionDecoder(pf=epoch_filtered_curr_pf1D, setup_on_init=True, post_load_on_init=True, debug_print=False)    
-    a_sliced_pf1D_Decoder: BasePositionDecoder = deepcopy(a_decoder).replacing_computation_epochs(epochs=deepcopy(curr_epoch_period_epoch_obj)) # BasePositionDecoder(pf=epoch_filtered_curr_pf1D, setup_on_init=True, post_load_on_init=True, debug_print=False)
+    a_sliced_pf1D_Decoder: BasePositionDecoder = deepcopy(a_decoder).replacing_computation_epochs(epochs=deepcopy(curr_epoch_period_epoch_obj), preserve_source_neuron_IDs=True) # BasePositionDecoder(pf=epoch_filtered_curr_pf1D, setup_on_init=True, post_load_on_init=True, debug_print=False)
     epoch_filtered_curr_pf1D: PfND = a_sliced_pf1D_Decoder.pf
     
     ## ENDFOR a_modern_name in modern_names_list
@@ -11185,115 +20336,289 @@ def _single_compute_train_test_split_epochs_decoders(a_decoder: BasePositionDeco
 
 
 
-@function_attributes(short_name=None, tags=['split', 'train-test'], input_requires=[], output_provides=[], uses=['split_laps_training_and_test'], used_by=['_split_train_test_laps_data'], creation_date='2025-01-27 22:14', related_items=[])
-def compute_train_test_split_epochs_decoders(directional_laps_results: DirectionalLapsResult, track_templates: TrackTemplates, training_data_portion: float=5.0/6.0, debug_output_hdf5_file_path=None, debug_plot: bool = False, debug_print: bool = False) -> TrainTestSplitResult:
+def _resolve_bapun_train_test_split_laps_df(curr_active_pipeline, maze_name: str, a_decoder: BasePositionDecoder) -> pd.DataFrame:
+    """Resolve per-lap epochs for Bapun train/test splitting.
+
+    Prefers time-sliced session laps for the filtered maze window (not session-level pf.epochs,
+    which is typically a single context epoch without lap_id).
     """
-    
-    from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import compute_train_test_split_epochs_decoders, _single_compute_train_test_split_epochs_decoders
-    
+    from neuropy.core.epoch import ensure_dataframe
+    a_prev_computation_epochs_df: pd.DataFrame = pd.DataFrame()
+    a_sess = curr_active_pipeline.filtered_sessions[maze_name]
+    try:
+        laps_df: pd.DataFrame = ensure_dataframe(deepcopy(curr_active_pipeline.sess.laps))
+        a_prev_computation_epochs_df = laps_df.epochs.time_slice(a_sess.t_start, a_sess.t_stop)
+    except (AttributeError, KeyError, TypeError):
+        pass
+    if len(a_prev_computation_epochs_df) == 0:
+        a_prev_computation_epochs_df = ensure_dataframe(deepcopy(curr_active_pipeline.filtered_sessions[maze_name].laps))
+    if len(a_prev_computation_epochs_df) == 0:
+        comp_result = curr_active_pipeline.computation_results[maze_name]
+        if hasattr(comp_result, 'computation_config') and hasattr(comp_result.computation_config, 'pf_params'):
+            a_candidate_df: pd.DataFrame = ensure_dataframe(deepcopy(comp_result.computation_config.pf_params.computation_epochs))
+            if ('lap_id' in a_candidate_df.columns) or ('lap' in a_candidate_df.columns):
+                a_prev_computation_epochs_df = a_candidate_df
+    if len(a_prev_computation_epochs_df) == 0:
+        a_candidate_df = ensure_dataframe(deepcopy(a_decoder.pf.epochs))
+        if ('lap_id' in a_candidate_df.columns) or ('lap' in a_candidate_df.columns):
+            a_prev_computation_epochs_df = a_candidate_df
+    if len(a_prev_computation_epochs_df) == 0:
+        raise ValueError(f"Could not resolve per-lap epochs for maze '{maze_name}'; check sess.laps and filtered_sessions['{maze_name}'].laps.")
+    return a_prev_computation_epochs_df.laps_accessor.get_valid_laps_epochs_df(rebuild_lap_id_columns=True)
+
+
+def _bapun_train_test_split_group_params(laps_df: pd.DataFrame) -> Tuple[str, List[str]]:
+    """Return (group_column_name, identity_cols) for Bapun split_into_training_and_test."""
+    if 'lap_id' in laps_df.columns:
+        group_column_name: str = 'lap_id'
+    elif 'lap' in laps_df.columns:
+        group_column_name = 'lap'
+    else:
+        raise ValueError(f"Bapun laps DataFrame must contain 'lap_id' or 'lap'; got columns: {list(laps_df.columns)}")
+    identity_cols: List[str] = ['label', group_column_name] if 'label' in laps_df.columns else [group_column_name]
+    if 'lap_dir' in laps_df.columns:
+        identity_cols.append('lap_dir')
+    return group_column_name, identity_cols
+
+
+def _computed_data_get(computed_data, key: str):
+    return computed_data.get(key, None) if hasattr(computed_data, 'get') else getattr(computed_data, key, None)
+
+
+def _resolve_bapun_position_decoder(computed_data, decoder_dim: str, use_clusterless_decoders: Optional[bool], context_name: Optional[str] = None, 
+                                                    use_spyglass_clusterless_decoders: Optional[bool] = None) -> BasePositionDecoder:
+    """Resolve Bapun position decoder keys while preserving standard-decoder defaults."""
+    if use_clusterless_decoders is True and use_spyglass_clusterless_decoders is True:
+        raise ValueError("use_clusterless_decoders and use_spyglass_clusterless_decoders cannot both be True.")
+    if decoder_dim not in ('1D', '2D'):
+        raise ValueError(f"decoder_dim must be '1D' or '2D', got {decoder_dim!r}.")
+    standard_key = f'pf{decoder_dim}_Decoder'
+    clusterless_key = f'pf{decoder_dim}_ClusterlessDecoder'
+    spyglass_clusterless_key = f'pf{decoder_dim}_SpyglassClusterlessDecoder'
+    standard_decoder = _computed_data_get(computed_data, standard_key)
+    clusterless_decoder = _computed_data_get(computed_data, clusterless_key)
+    spyglass_clusterless_decoder = _computed_data_get(computed_data, spyglass_clusterless_key)
+    if use_spyglass_clusterless_decoders is True:
+        active_key, active_decoder = spyglass_clusterless_key, spyglass_clusterless_decoder
+    elif use_clusterless_decoders is True:
+        active_key, active_decoder = clusterless_key, clusterless_decoder
+    elif use_clusterless_decoders is False:
+        active_key, active_decoder = standard_key, standard_decoder
+    elif standard_decoder is not None:
+        active_key, active_decoder = standard_key, standard_decoder
+    elif spyglass_clusterless_decoder is not None:
+        active_key, active_decoder = spyglass_clusterless_key, spyglass_clusterless_decoder
+    else:
+        active_key, active_decoder = clusterless_key, clusterless_decoder
+    if active_decoder is None:
+        context_suffix = f" for context '{context_name}'" if context_name is not None else ""
+        raise ValueError(f"Could not resolve {active_key}{context_suffix}; available standard={standard_decoder is not None}, clusterless={clusterless_decoder is not None}, spyglass_clusterless={spyglass_clusterless_decoder is not None}.")
+    return active_decoder
+
+
+def _bapun_session_supports_lin_pos_decoder_eval(curr_active_pipeline, maze_epoch_names: List[str], use_clusterless_decoders: Optional[bool] = None, use_spyglass_clusterless_decoders: Optional[bool] = None) -> bool:
+    """Return True when session has usable lin_pos and each maze has a resolved 1D decoder."""
+    pos_df = curr_active_pipeline.sess.position.to_dataframe()
+    if ('lin_pos' not in pos_df.columns) or (not pos_df['lin_pos'].notna().any()):
+        return False
+    for a_maze_name in maze_epoch_names:
+        computed_data = curr_active_pipeline.computation_results[a_maze_name].computed_data
+        try:
+            _resolve_bapun_position_decoder(computed_data, decoder_dim='1D', use_clusterless_decoders=use_clusterless_decoders, context_name=a_maze_name, use_spyglass_clusterless_decoders=use_spyglass_clusterless_decoders)
+        except ValueError:
+            return False
+    return True
+
+
+def _bapun_split_maze_train_test_decoder(curr_active_pipeline, maze_name: str, a_decoder: BasePositionDecoder, training_data_portion: float, laps_resolution_decoder: Optional[BasePositionDecoder] = None, train_test_full_lap: bool = False, laps_decoding_time_bin_size: Optional[float] = None, debug_print: bool = False):
+    """Split laps for one Bapun maze and retrain ``a_decoder`` on train epochs only."""
+    laps_resolution_decoder = a_decoder if laps_resolution_decoder is None else laps_resolution_decoder
+    a_prev_computation_epochs_df: pd.DataFrame = _resolve_bapun_train_test_split_laps_df(curr_active_pipeline=curr_active_pipeline, maze_name=maze_name, a_decoder=laps_resolution_decoder)
+    group_column_name, identity_cols = _bapun_train_test_split_group_params(a_prev_computation_epochs_df)
+    if debug_print:
+        print(f'a_maze_name: {maze_name}, n_laps: {len(a_prev_computation_epochs_df)}, group_column_name: {group_column_name}, identity_cols: {identity_cols}')
+    an_epoch_training_df, an_epoch_test_df = a_prev_computation_epochs_df.epochs.split_into_training_and_test(training_data_portion=training_data_portion, group_column_name=group_column_name, additional_epoch_identity_column_names=identity_cols, skip_get_non_overlapping=False, train_test_full_lap=train_test_full_lap, time_bin_size=laps_decoding_time_bin_size, debug_print=False)
+    return _single_compute_train_test_split_epochs_decoders(a_decoder=a_decoder, a_config=None, an_epoch_training_df=an_epoch_training_df, an_epoch_test_df=an_epoch_test_df, a_modern_name=maze_name, debug_print=debug_print)
+
+
+def _assemble_train_test_split_result(train_test_split_epochs_df_dict: Dict[str, pd.DataFrame], split_train_test_epoch_specific_pfND_Decoder_dict: Dict[str, BasePositionDecoder], training_data_portion: float, test_data_portion: float, split_train_test_epoch_specific_lin_pos_Decoder_dict: Optional[Dict[str, BasePositionDecoder]] = None) -> TrainTestSplitResult:
+    """Build TrainTestSplitResult from per-decoder train/test split artefacts."""
+    train_epoch_names: List[str] = [k for k in train_test_split_epochs_df_dict.keys() if k.endswith('_train')]
+    train_lap_specific_pf1D_Decoder_dict: Dict[str, BasePositionDecoder] = {k.split('_train', maxsplit=1)[0]: split_train_test_epoch_specific_pfND_Decoder_dict[k] for k in train_epoch_names}
+    train_lap_specific_lin_pos_Decoder_dict: Optional[Dict[str, BasePositionDecoder]] = None
+    if (split_train_test_epoch_specific_lin_pos_Decoder_dict is not None) and (len(split_train_test_epoch_specific_lin_pos_Decoder_dict) > 0):
+        train_lap_specific_lin_pos_Decoder_dict = {k.split('_train', maxsplit=1)[0]: split_train_test_epoch_specific_lin_pos_Decoder_dict[k] for k in train_epoch_names if k in split_train_test_epoch_specific_lin_pos_Decoder_dict}
+        if len(train_lap_specific_lin_pos_Decoder_dict) == 0:
+            train_lap_specific_lin_pos_Decoder_dict = None
+    test_epochs_dict: Dict[str, pd.DataFrame] = {k.split('_test', maxsplit=1)[0]: v for k, v in train_test_split_epochs_df_dict.items() if k.endswith('_test')}
+    train_epochs_dict: Dict[str, pd.DataFrame] = {k.split('_train', maxsplit=1)[0]: v for k, v in train_test_split_epochs_df_dict.items() if k.endswith('_train')}
+    train_test_split_result = TrainTestSplitResult(is_global=True, training_data_portion=training_data_portion, test_data_portion=test_data_portion, test_epochs_dict=test_epochs_dict, train_epochs_dict=train_epochs_dict, train_lap_specific_pf1D_Decoder_dict=train_lap_specific_pf1D_Decoder_dict)
+    if train_lap_specific_lin_pos_Decoder_dict is not None:
+        train_test_split_result.train_lap_specific_lin_pos_Decoder_dict = train_lap_specific_lin_pos_Decoder_dict
+    return train_test_split_result
+
+
+@function_attributes(short_name=None, tags=['split', 'train-test', 'bapun'], input_requires=[], output_provides=[], uses=['split_laps_training_and_test'], used_by=['_split_train_test_laps_data'], creation_date='2025-01-27 22:14', related_items=[])
+def compute_train_test_split_epochs_decoders(directional_laps_results: Optional[DirectionalLapsResult] = None, track_templates: Optional[TrackTemplates] = None,
+                                             curr_active_pipeline=None, maze_epoch_names: Optional[List[str]] = None,
+                                             training_data_portion: float=9.0/10.0, train_test_full_lap: bool = False, laps_decoding_time_bin_size: Optional[float] = None,
+                                             include_lin_pos_decoder: bool = True, use_clusterless_decoders: Optional[bool] = None, use_spyglass_clusterless_decoders: Optional[bool] = None,
+                                             debug_output_hdf5_file_path=None, debug_plot: bool = False, debug_print: bool = False) -> TrainTestSplitResult:
+    """Split lap epochs into train/test periods and rebuild decoders on training data only.
+
+    Supports two input modes:
+
+    **KDiba (directional track):** pass ``directional_laps_results`` and ``track_templates``.
+    Builds four 1D train-only decoders keyed by ``long_LR``, ``long_RL``, ``short_LR``, ``short_RL``.
+
+    **Bapun (OpenField / TwoMaze):** pass ``curr_active_pipeline`` (and optionally ``maze_epoch_names``).
+    Builds one train-only ``pf2D_Decoder`` per context maze, keyed by context name
+    (e.g. ``roam``/``sprinkle`` for OpenField, ``maze1``/``maze2`` for TwoMaze).
+    Laps are resolved from time-sliced ``sess.laps`` / ``filtered_sessions`` laps,
+    not session-level ``pf.epochs``.
+
+    Parameters
+    ----------
+    directional_laps_results : DirectionalLapsResult, optional
+        KDiba directional laps result (required for KDiba mode).
+    track_templates : TrackTemplates, optional
+        KDiba track templates with 1D decoders (required for KDiba mode).
+    curr_active_pipeline : optional
+        A fully-computed Bapun pipeline whose ``computation_results`` contain
+        ``pf2D_Decoder`` for each context in ``maze_epoch_names``.
+    maze_epoch_names : list[str], optional
+        Bapun context names to split. Defaults to
+        ``hardcoded_params.non_global_activity_session_names`` from session metadata.
+    training_data_portion : float
+        Fraction used for training (default 9/10). With ``train_test_full_lap=True``, this is a fraction of whole-lap count; with ``False``, a temporal fraction within each lap.
+    train_test_full_lap : bool
+        If True, hold out whole laps as test; if False (default), leave out a temporal fraction within each lap.
+    use_clusterless_decoders : bool, optional
+        ``None`` preserves backwards-compatible auto mode: use standard decoders when present,
+        falling back to clusterless decoders only when the standard decoder is missing.
+        ``True`` requires clusterless decoder keys; ``False`` requires standard decoder keys.
+    debug_print : bool
+        Print intermediate progress.
+
+    Returns
+    -------
+    TrainTestSplitResult
+        ``train_lap_specific_pf1D_Decoder_dict`` holds train-only decoders (1D for KDiba,
+        2D for Bapun). ``train_epochs_dict`` / ``test_epochs_dict`` are keyed by decoder name.
+
+    Usage — Bapun OpenField
+    -----------------------
+    .. code-block:: python
+
+        from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import compute_train_test_split_epochs_decoders
+        from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions import TrainTestLapsSplitting, get_proper_global_spikes_df
+
+        train_test_result = compute_train_test_split_epochs_decoders(
+            curr_active_pipeline=curr_active_pipeline,
+            maze_epoch_names=['roam', 'sprinkle'],
+            training_data_portion=9.0/10.0,
+            debug_print=True,
+        )
+
+        global_spikes_df = get_proper_global_spikes_df(curr_active_pipeline)
+        test_decode_results = TrainTestLapsSplitting.decode_using_new_decoders(
+            global_spikes_df,
+            train_test_result.train_lap_specific_pf1D_Decoder_dict,
+            train_test_result.test_epochs_dict,
+            laps_decoding_time_bin_size=0.5,
+        )
+
+    Usage — Bapun TwoMaze
+    ---------------------
+    .. code-block:: python
+
+        train_test_result = compute_train_test_split_epochs_decoders(
+            curr_active_pipeline=curr_active_pipeline,
+            maze_epoch_names=['maze1', 'maze2'],
+        )
+
+    Usage — KDiba directional
+    -------------------------
+    .. code-block:: python
+
+        from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import compute_train_test_split_epochs_decoders
+
+        train_test_result = compute_train_test_split_epochs_decoders(
+            directional_laps_results=directional_laps_results,
+            track_templates=track_templates,
+        )
     """
-    import nptyping as ND
-    from nptyping import NDArray
     from neuropy.core.epoch import Epoch, ensure_dataframe
     from neuropy.analyses.placefields import PfND
-    from pyphoplacecellanalysis.Analysis.Decoder.reconstruction import BasePositionDecoder
-    from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions import TrainTestLapsSplitting
 
-    ## INPUTS: training_data_portion, a_new_training_df, a_new_test_df
+    is_bapun_mode: bool = (curr_active_pipeline is not None)
+    is_kdiba_mode: bool = (directional_laps_results is not None) and (track_templates is not None)
+    if is_bapun_mode and is_kdiba_mode:
+        raise ValueError('Provide either curr_active_pipeline (Bapun mode) or directional_laps_results + track_templates (KDiba mode), not both.')
+    if not is_bapun_mode and not is_kdiba_mode:
+        raise ValueError('Must provide either curr_active_pipeline (Bapun mode) or directional_laps_results + track_templates (KDiba mode).')
 
-    ## INPUTS: directional_laps_results, track_templates, directional_laps_results, debug_plot=False
-    test_data_portion: float = 1.0 - training_data_portion # test data portion is 1/6 of the total duration
-
+    test_data_portion: float = 1.0 - training_data_portion
     if debug_print:
         print(f'training_data_portion: {training_data_portion}, test_data_portion: {test_data_portion}')
 
-
-    decoders_dict = deepcopy(track_templates.get_decoders_dict())
-
-
-    # Converting between decoder names and filtered epoch names:
-    # {'long':'maze1', 'short':'maze2'}
-    # {'LR':'odd', 'RL':'even'}
-    long_LR_name, short_LR_name, long_RL_name, short_RL_name = ['maze1_odd', 'maze2_odd', 'maze1_even', 'maze2_even']
-    decoder_name_to_session_context_name: Dict[str,str] = dict(zip(track_templates.get_decoder_names(), (long_LR_name, long_RL_name, short_LR_name, short_RL_name))) # {'long_LR': 'maze1_odd', 'long_RL': 'maze1_even', 'short_LR': 'maze2_odd', 'short_RL': 'maze2_even'}
-    # session_context_name_to_decoder_name: Dict[str,str] = dict(zip((long_LR_name, long_RL_name, short_LR_name, short_RL_name), track_templates.get_decoder_names())) # {'maze1_odd': 'long_LR', 'maze1_even': 'long_RL', 'maze2_odd': 'short_LR', 'maze2_even': 'short_RL'}
-    old_directional_names = list(directional_laps_results.directional_lap_specific_configs.keys()) #['maze1_odd', 'maze1_even', 'maze2_odd', 'maze2_even']
-    modern_names_list = list(decoders_dict.keys()) # ['long_LR', 'long_RL', 'short_LR', 'short_RL']
-    assert len(old_directional_names) == len(modern_names_list), f"old_directional_names: {old_directional_names} length is not equal to modern_names_list: {modern_names_list}"
-
-    # lap_dir_keys = ['LR', 'RL']
-    # maze_id_keys = ['long', 'short']
-    training_test_suffixes = ['_train', '_test'] ## used in loop
-
-    _written_HDF5_manifest_keys = []
-
-    train_test_split_epochs_df_dict: Dict[str, pd.DataFrame] = {} # analagoues to `directional_laps_results.split_directional_laps_dict`
+    train_test_split_epochs_df_dict: Dict[str, pd.DataFrame] = {}
     train_test_split_epoch_obj_dict: Dict[str, Epoch] = {}
-
-    ## Per-Period Outputs
     split_train_test_epoch_specific_configs = {}
-    split_train_test_epoch_specific_pfND_dict = {} # analagous to `all_directional_decoder_dict` (despite `all_directional_decoder_dict` having an incorrect name, it's actually pfs)
-    split_train_test_epoch_specific_pfND_Decoder_dict = {}
+    split_train_test_epoch_specific_pfND_dict: Dict[str, PfND] = {}
+    split_train_test_epoch_specific_pfND_Decoder_dict: Dict[str, BasePositionDecoder] = {}
+    split_train_test_epoch_specific_lin_pos_Decoder_dict: Dict[str, BasePositionDecoder] = {}
 
-    for a_modern_name in modern_names_list:
-        ## Loop through each decoder:
-        old_directional_lap_name: str = decoder_name_to_session_context_name[a_modern_name] # e.g. 'maze1_even'
+    if is_bapun_mode:
+        if maze_epoch_names is None:
+            maze_epoch_names = _resolve_maze_epoch_names_for_multi_context_eval(curr_active_pipeline=curr_active_pipeline, maze_epoch_names=None, minimum_contexts=1, debug_print=debug_print)
         if debug_print:
-            print(f'a_modern_name: {a_modern_name}, old_directional_lap_name: {old_directional_lap_name}')
-        a_1D_decoder: BasePositionDecoder = deepcopy(decoders_dict[a_modern_name])
+            print(f'Bapun mode: maze_epoch_names={maze_epoch_names}')
+        should_include_lin_pos_decoder: bool = include_lin_pos_decoder and _bapun_session_supports_lin_pos_decoder_eval(curr_active_pipeline=curr_active_pipeline, maze_epoch_names=maze_epoch_names, use_clusterless_decoders=use_clusterless_decoders, use_spyglass_clusterless_decoders=use_spyglass_clusterless_decoders)
+        if include_lin_pos_decoder and (not should_include_lin_pos_decoder) and debug_print:
+            print('Bapun mode: skipping lin_pos decoder train/test split (missing lin_pos and/or resolved 1D decoder on one or more mazes).')
+        for a_maze_name in maze_epoch_names:
+            computed_data = curr_active_pipeline.computation_results[a_maze_name].computed_data
+            pf2D_decoder = _resolve_bapun_position_decoder(computed_data, decoder_dim='2D', use_clusterless_decoders=use_clusterless_decoders, context_name=a_maze_name, use_spyglass_clusterless_decoders=use_spyglass_clusterless_decoders)
+            pf2D_decoder_for_laps: BasePositionDecoder = deepcopy(pf2D_decoder)
+            (a_training_test_split_epochs_df_dict, a_training_test_split_epochs_epoch_obj_dict), _, (an_epoch_period_description, a_config_copy, epoch_filtered_curr_pfND, a_sliced_pf2D_Decoder) = _bapun_split_maze_train_test_decoder(curr_active_pipeline=curr_active_pipeline, maze_name=a_maze_name, a_decoder=deepcopy(pf2D_decoder), training_data_portion=training_data_portion, laps_resolution_decoder=pf2D_decoder_for_laps, train_test_full_lap=train_test_full_lap, laps_decoding_time_bin_size=laps_decoding_time_bin_size, debug_print=debug_print)
+            train_test_split_epochs_df_dict.update(a_training_test_split_epochs_df_dict)
+            train_test_split_epoch_obj_dict.update(a_training_test_split_epochs_epoch_obj_dict)
+            split_train_test_epoch_specific_configs[an_epoch_period_description] = a_config_copy
+            split_train_test_epoch_specific_pfND_dict[an_epoch_period_description] = epoch_filtered_curr_pfND
+            split_train_test_epoch_specific_pfND_Decoder_dict[an_epoch_period_description] = a_sliced_pf2D_Decoder
+            if should_include_lin_pos_decoder:
+                pf1D_decoder = _resolve_bapun_position_decoder(computed_data, decoder_dim='1D', use_clusterless_decoders=use_clusterless_decoders, context_name=a_maze_name, use_spyglass_clusterless_decoders=use_spyglass_clusterless_decoders)
+                _, _, (_, _, _, a_sliced_pf1D_Decoder) = _bapun_split_maze_train_test_decoder(curr_active_pipeline=curr_active_pipeline, maze_name=a_maze_name, a_decoder=deepcopy(pf1D_decoder), training_data_portion=training_data_portion, laps_resolution_decoder=pf2D_decoder_for_laps, train_test_full_lap=train_test_full_lap, laps_decoding_time_bin_size=laps_decoding_time_bin_size, debug_print=debug_print)
+                split_train_test_epoch_specific_lin_pos_Decoder_dict[an_epoch_period_description] = a_sliced_pf1D_Decoder
 
-        # directional_laps_results # DirectionalLapsResult
-        a_config = deepcopy(directional_laps_results.directional_lap_specific_configs[old_directional_lap_name])
-        # type(a_config) # DynamicContainer
+    else:
+        decoders_dict = deepcopy(track_templates.get_decoders_dict())
+        long_LR_name, short_LR_name, long_RL_name, short_RL_name = ['maze1_odd', 'maze2_odd', 'maze1_even', 'maze2_even']
+        decoder_name_to_session_context_name: Dict[str, str] = dict(zip(track_templates.get_decoder_names(), (long_LR_name, long_RL_name, short_LR_name, short_RL_name)))
+        old_directional_names = list(directional_laps_results.directional_lap_specific_configs.keys())
+        modern_names_list = list(decoders_dict.keys())
+        assert len(old_directional_names) == len(modern_names_list), f"old_directional_names: {old_directional_names} length is not equal to modern_names_list: {modern_names_list}"
+        for a_modern_name in modern_names_list:
+            old_directional_lap_name: str = decoder_name_to_session_context_name[a_modern_name]
+            if debug_print:
+                print(f'a_modern_name: {a_modern_name}, old_directional_lap_name: {old_directional_lap_name}')
+            a_1D_decoder: BasePositionDecoder = deepcopy(decoders_dict[a_modern_name])
+            a_config = deepcopy(directional_laps_results.directional_lap_specific_configs[old_directional_lap_name])
+            a_prev_computation_epochs_df: pd.DataFrame = ensure_dataframe(deepcopy(a_config['pf_params'].computation_epochs))
+            an_epoch_training_df, an_epoch_test_df = a_prev_computation_epochs_df.epochs.split_into_training_and_test(training_data_portion=training_data_portion, group_column_name='lap_id', additional_epoch_identity_column_names=['label', 'lap_id', 'lap_dir'], skip_get_non_overlapping=False, train_test_full_lap=train_test_full_lap, time_bin_size=laps_decoding_time_bin_size, debug_print=False)
+            (a_training_test_split_epochs_df_dict, a_training_test_split_epochs_epoch_obj_dict), _, (an_epoch_period_description, a_config_copy, epoch_filtered_curr_pf1D, a_sliced_pf1D_Decoder) = _single_compute_train_test_split_epochs_decoders(a_decoder=a_1D_decoder, a_config=a_config, an_epoch_training_df=an_epoch_training_df, an_epoch_test_df=an_epoch_test_df, a_modern_name=a_modern_name, debug_print=debug_print)
+            train_test_split_epochs_df_dict.update(a_training_test_split_epochs_df_dict)
+            train_test_split_epoch_obj_dict.update(a_training_test_split_epochs_epoch_obj_dict)
+            split_train_test_epoch_specific_configs[an_epoch_period_description] = a_config_copy
+            split_train_test_epoch_specific_pfND_dict[an_epoch_period_description] = epoch_filtered_curr_pf1D
+            split_train_test_epoch_specific_pfND_Decoder_dict[an_epoch_period_description] = a_sliced_pf1D_Decoder
 
-        # type(a_config['pf_params'].computation_epochs) # Epoch
-        # a_config['pf_params'].computation_epochs
-        a_prev_computation_epochs_df: pd.DataFrame = ensure_dataframe(deepcopy(a_config['pf_params'].computation_epochs))
-        # ensure non-overlapping first:
-        an_epoch_training_df, an_epoch_test_df = a_prev_computation_epochs_df.epochs.split_into_training_and_test(training_data_portion=training_data_portion, group_column_name ='lap_id', additional_epoch_identity_column_names=['label', 'lap_id', 'lap_dir'], skip_get_non_overlapping=False, debug_print=False) # a_laps_training_df, a_laps_test_df both comeback good here.
-        
-
-        (a_training_test_split_epochs_df_dict, a_training_test_split_epochs_epoch_obj_dict), a_training_test_split_epochs_epoch_obj_dict, (an_epoch_period_description, a_config_copy, epoch_filtered_curr_pf1D, a_sliced_pf1D_Decoder) = _single_compute_train_test_split_epochs_decoders(a_decoder=a_1D_decoder, a_config=a_config,
-                                                                                                                                                                                                                                                                                            an_epoch_training_df=an_epoch_training_df, an_epoch_test_df=an_epoch_test_df,
-                                                                                                                                                                                                                                                                                             a_modern_name=a_modern_name, debug_print=debug_print)
-        train_test_split_epochs_df_dict.update(a_training_test_split_epochs_df_dict)
-        train_test_split_epoch_obj_dict.update(a_training_test_split_epochs_epoch_obj_dict)
-        
-        split_train_test_epoch_specific_configs[an_epoch_period_description] = a_config_copy
-        split_train_test_epoch_specific_pfND_dict[an_epoch_period_description] = epoch_filtered_curr_pf1D
-        split_train_test_epoch_specific_pfND_Decoder_dict[an_epoch_period_description] = a_sliced_pf1D_Decoder
-        
-
-
-    ## ENDFOR a_modern_name in modern_names_list
-        
     if debug_print:
-        print(list(split_train_test_epoch_specific_pfND_Decoder_dict.keys())) # ['long_LR_train', 'long_RL_train', 'short_LR_train', 'short_RL_train']
-
-    ## OUTPUTS: (train_test_split_laps_df_dict, train_test_split_laps_epoch_obj_dict), (split_train_test_lap_specific_pf1D_Decoder_dict, split_train_test_lap_specific_pf1D_dict, split_train_test_lap_specific_configs)
-
-    ## Get test epochs:
-    train_epoch_names: List[str] = [k for k in train_test_split_epochs_df_dict.keys() if k.endswith('_train')] # ['long_LR_train', 'long_RL_train', 'short_LR_train', 'short_RL_train']
-    test_epoch_names: List[str] = [k for k in train_test_split_epochs_df_dict.keys() if k.endswith('_test')] # ['long_LR_test', 'long_RL_test', 'short_LR_test', 'short_RL_test']
-
-    ## train_test_split_laps_df_dict['long_LR_test'] != train_test_split_laps_df_dict['long_LR_train'], which is correct
-    ## Only the decoders built with the training epochs make any sense:
-    train_lap_specific_pf1D_Decoder_dict: Dict[str, BasePositionDecoder] = {k.split('_train', maxsplit=1)[0]:split_train_test_epoch_specific_pfND_Decoder_dict[k] for k in train_epoch_names} # the `k.split('_train', maxsplit=1)[0]` part just gets the original key like 'long_LR'
-
-    # DF mode so they don't lose the associated info:
-    test_epochs_dict: Dict[str, pd.DataFrame] = {k.split('_test', maxsplit=1)[0]:v for k,v in train_test_split_epochs_df_dict.items() if k.endswith('_test')} # the `k.split('_test', maxsplit=1)[0]` part just gets the original key like 'long_LR'
-    train_epochs_dict: Dict[str, pd.DataFrame] = {k.split('_train', maxsplit=1)[0]:v for k,v in train_test_split_epochs_df_dict.items() if k.endswith('_train')} # the `k.split('_train', maxsplit=1)[0]` part just gets the original key like 'long_LR'
-
-    ## Now decode the test epochs using the new decoders:
-    # ## INPUTS: global_spikes_df, train_lap_specific_pf1D_Decoder_dict, test_epochs_dict, laps_decoding_time_bin_size
-    # global_spikes_df = get_proper_global_spikes_df(curr_active_pipeline)
-    # test_laps_decoder_results_dict = decode_using_new_decoders(global_spikes_df, train_lap_specific_pf1D_Decoder_dict, test_epochs_dict, laps_decoding_time_bin_size)
-    # test_laps_decoder_results_dict
-        
-    a_train_test_result: TrainTestSplitResult = TrainTestSplitResult(is_global=True, training_data_portion=training_data_portion, test_data_portion=test_data_portion,
-                            test_epochs_dict=test_epochs_dict, train_epochs_dict=train_epochs_dict,
-                            train_lap_specific_pf1D_Decoder_dict=train_lap_specific_pf1D_Decoder_dict)
-    return a_train_test_result
+        print(list(split_train_test_epoch_specific_pfND_Decoder_dict.keys()))
+        if len(split_train_test_epoch_specific_lin_pos_Decoder_dict) > 0:
+            print(f'lin_pos decoders: {list(split_train_test_epoch_specific_lin_pos_Decoder_dict.keys())}')
+    return _assemble_train_test_split_result(train_test_split_epochs_df_dict=train_test_split_epochs_df_dict, split_train_test_epoch_specific_pfND_Decoder_dict=split_train_test_epoch_specific_pfND_Decoder_dict, training_data_portion=training_data_portion, test_data_portion=test_data_portion, split_train_test_epoch_specific_lin_pos_Decoder_dict=split_train_test_epoch_specific_lin_pos_Decoder_dict if len(split_train_test_epoch_specific_lin_pos_Decoder_dict) > 0 else None)
 
 
 
@@ -11445,7 +20770,7 @@ def perform_split_save_dictlike_result(split_save_folder: Path, active_computed_
 from neuropy.utils.mixins.time_slicing import TimePointEventAccessor
 from neuropy.core.position import PositionAccessor
 from neuropy.core.flattened_spiketrains import SpikesAccessor
-from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions import DirectionalDecodersContinuouslyDecodedResult
+from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions import DirectionalDecodersContinuouslyDecodedResult, DecodingContinuousCacheKey, normalize_continuous_decoding_cache_lookup_key
 from pyphoplacecellanalysis.GUI.PyQtPlot.Widgets.SpikeRasterWidgets.Spike2DRaster import SynchronizedPlotMode
 from pyphoplacecellanalysis.Analysis.Decoder.reconstruction import DecodedFilterEpochsResult
 from pyphoplacecellanalysis.General.Pipeline.Stages.DisplayFunctions.DecoderPredictionError import plot_1D_most_likely_position_comparsions
@@ -11464,9 +20789,6 @@ def _perform_plot_multi_decoder_meas_pred_position_track(curr_active_pipeline, f
 
         ## Compute continuous first
         curr_active_pipeline.perform_specific_computation(computation_functions_name_includelist=['directional_decoders_decode_continuous'], computation_kwargs_list=[{'time_bin_size': 0.025}], enabled_filter_names=None, fail_on_exception=True, debug_print=False)
-        curr_active_pipeline.perform_specific_computation(computation_functions_name_includelist=['directional_decoders_decode_continuous'], computation_kwargs_list=[{'time_bin_size': 0.050}], enabled_filter_names=None, fail_on_exception=True, debug_print=False)
-        curr_active_pipeline.perform_specific_computation(computation_functions_name_includelist=['directional_decoders_decode_continuous'], computation_kwargs_list=[{'time_bin_size': 0.075}], enabled_filter_names=None, fail_on_exception=True, debug_print=False)
-        curr_active_pipeline.perform_specific_computation(computation_functions_name_includelist=['directional_decoders_decode_continuous'], computation_kwargs_list=[{'time_bin_size': 0.100}], enabled_filter_names=None, fail_on_exception=True, debug_print=False)
         curr_active_pipeline.perform_specific_computation(computation_functions_name_includelist=['directional_decoders_decode_continuous'], computation_kwargs_list=[{'time_bin_size': 0.250}], enabled_filter_names=None, fail_on_exception=True, debug_print=False)
 
         ## Build the new dock track:
@@ -11510,22 +20832,23 @@ def _perform_plot_multi_decoder_meas_pred_position_track(curr_active_pipeline, f
 
     directional_decoders_decode_result: DirectionalDecodersContinuouslyDecodedResult = curr_active_pipeline.global_computation_results.computed_data['DirectionalDecodersDecoded']
     # all_directional_pf1D_Decoder_dict: Dict[str, BasePositionDecoder] = directional_decoders_decode_result.pf1D_Decoder_dict
-    previously_decoded_keys: List[float] = list(directional_decoders_decode_result.continuously_decoded_result_cache_dict.keys()) # [0.03333]
+    previously_decoded_keys: List[DecodingContinuousCacheKey] = list(directional_decoders_decode_result.continuously_decoded_result_cache_dict.keys())
     if debug_print:
-        print(F'previously_decoded time_bin_sizes: {previously_decoded_keys}')
+        print(F'previously_decoded (W,H) keys: {previously_decoded_keys}')
 
     if desired_time_bin_size is None:
         time_bin_size: float = directional_decoders_decode_result.most_recent_decoding_time_bin_size
         continuously_decoded_dict: Dict[str, DecodedFilterEpochsResult] = directional_decoders_decode_result.most_recent_continuously_decoded_dict
     else:
-        if desired_time_bin_size not in previously_decoded_keys:
+        desired_ck: DecodingContinuousCacheKey = normalize_continuous_decoding_cache_lookup_key(desired_time_bin_size, None)
+        if desired_ck not in previously_decoded_keys:
             print(f'desired_time_bin_size: {desired_time_bin_size} is missing from previously decoded continuous cache. Must recompute.')
             curr_active_pipeline.perform_specific_computation(computation_functions_name_includelist=['directional_decoders_decode_continuous'], computation_kwargs_list=[{'time_bin_size': desired_time_bin_size}], enabled_filter_names=None, fail_on_exception=True, debug_print=False)
             directional_decoders_decode_result = curr_active_pipeline.global_computation_results.computed_data['DirectionalDecodersDecoded'] ## update the result
             print(f'\tcalculation complete.')
 
-        time_bin_size: float =  desired_time_bin_size
-        continuously_decoded_dict: Dict[str, DecodedFilterEpochsResult] = directional_decoders_decode_result.continuously_decoded_result_cache_dict[time_bin_size]
+        time_bin_size: float = float(desired_ck[0])
+        continuously_decoded_dict: Dict[str, DecodedFilterEpochsResult] = directional_decoders_decode_result.continuously_decoded_result_cache_dict[desired_ck]
 
 
     print(f'time_bin_size: {time_bin_size}')
@@ -11612,6 +20935,109 @@ def _perform_plot_multi_decoder_meas_pred_position_track(curr_active_pipeline, f
     return _out_artists
 
 
+@function_attributes(short_name=None, tags=['decoder', 'matplotlib', 'plot', 'posterior', 'groundtruth', 'continuous', '1D'], input_requires=[], output_provides=[], uses=['plot_1D_most_likely_position_comparsions'], used_by=[], creation_date='2026-11-23 13:45', related_items=['_perform_plot_multi_decoder_meas_pred_position_track'])
+def plot_gt_masked_continuous_1D_decoder_posteriors(curr_active_pipeline, desired_time_bin_size: Optional[float]=None, variable_name: str='lin_pos', enable_flat_line_drawing: bool=False, masked_bad_color: str='white', figsize: Optional[Tuple[float, float]]=None, debug_print: bool=False):
+    """ Builds a 4-row matplotlib figure (one row per track-template decoder: long_LR, long_RL, short_LR, short_RL) showing each decoder's continuous 1D position posterior MASKED to only the time bins where that decoder is the groundtruth-correct decoder, with the measured position (red) and the most-likely decoded position (grey) overlaid on every row.
+
+    variable_name: the measured position column drawn as the red reference line on every row (default 'lin_pos', the linearized track position). NOTE: the posterior heatmap and most-likely decoded line remain on each decoder's own position-bin axis.
+
+    Each row: that decoder's continuous `marginal_x.p_x_given_n` with columns where `truth_decoder_name != a_decoder_name` set to NaN (rendered as `masked_bad_color`), plus the raw most-likely decoded position line NaN-padded outside GT-active bins. Measured position is drawn on every row for the full session so behavior can be compared against the GT-active posterior. Non-lap / no-truth time bins stay fully masked on all rows.
+
+    Usage:
+        from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import plot_gt_masked_continuous_1D_decoder_posteriors
+
+        ## Compute continuous decoding first (if not already computed):
+        curr_active_pipeline.perform_specific_computation(computation_functions_name_includelist=['directional_decoders_decode_continuous'], computation_kwargs_list=[{'time_bin_size': 0.025}], enabled_filter_names=None, fail_on_exception=True, debug_print=False)
+
+        fig, axs, out_artists_dict = plot_gt_masked_continuous_1D_decoder_posteriors(curr_active_pipeline, desired_time_bin_size=0.025)
+        fig.show()
+
+    Returns: (fig, axs, _out_artists) where _out_artists is a dict keyed by decoder name containing the artists returned by `plot_1D_most_likely_position_comparsions` for that row.
+    """
+    from neuropy.utils.matplotlib_helpers import get_heatmap_cmap
+
+    ## get from parameters:
+    minimum_inclusion_fr_Hz: float = curr_active_pipeline.global_computation_results.computation_config.rank_order_shuffle_analysis.minimum_inclusion_fr_Hz
+    included_qclu_values: List[int] = curr_active_pipeline.global_computation_results.computation_config.rank_order_shuffle_analysis.included_qclu_values
+
+    directional_laps_results: DirectionalLapsResult = curr_active_pipeline.global_computation_results.computed_data['DirectionalLaps']
+    track_templates: TrackTemplates = directional_laps_results.get_templates(minimum_inclusion_fr_Hz=minimum_inclusion_fr_Hz, included_qclu_values=included_qclu_values)
+
+    ## Resolve the continuous decoding result (same cache-resolution path as `_perform_plot_multi_decoder_meas_pred_position_track`):
+    directional_decoders_decode_result: DirectionalDecodersContinuouslyDecodedResult = curr_active_pipeline.global_computation_results.computed_data['DirectionalDecodersDecoded']
+    previously_decoded_keys: List[DecodingContinuousCacheKey] = list(directional_decoders_decode_result.continuously_decoded_result_cache_dict.keys())
+    if debug_print:
+        print(f'previously_decoded (W,H) keys: {previously_decoded_keys}')
+
+    if desired_time_bin_size is None:
+        time_bin_size: float = directional_decoders_decode_result.most_recent_decoding_time_bin_size
+        continuously_decoded_dict: Dict[str, DecodedFilterEpochsResult] = directional_decoders_decode_result.most_recent_continuously_decoded_dict
+    else:
+        desired_ck: DecodingContinuousCacheKey = normalize_continuous_decoding_cache_lookup_key(desired_time_bin_size, None)
+        if desired_ck not in previously_decoded_keys:
+            print(f'desired_time_bin_size: {desired_time_bin_size} is missing from previously decoded continuous cache. Must recompute.')
+            curr_active_pipeline.perform_specific_computation(computation_functions_name_includelist=['directional_decoders_decode_continuous'], computation_kwargs_list=[{'time_bin_size': desired_time_bin_size}], enabled_filter_names=None, fail_on_exception=True, debug_print=False)
+            directional_decoders_decode_result = curr_active_pipeline.global_computation_results.computed_data['DirectionalDecodersDecoded'] ## update the result
+            print(f'\tcalculation complete.')
+
+        time_bin_size: float = float(desired_ck[0])
+        continuously_decoded_dict: Dict[str, DecodedFilterEpochsResult] = directional_decoders_decode_result.continuously_decoded_result_cache_dict[desired_ck]
+
+    ## END if desired_time_bin_size is None...
+
+    all_directional_continuously_decoded_dict: Dict[types.DecoderName, DecodedFilterEpochsResult] = {k:v for k, v in (continuously_decoded_dict or {}).items() if k in TrackTemplates.get_decoder_names()}
+    missing_decoder_names = [k for k in TrackTemplates.get_decoder_names() if k not in all_directional_continuously_decoded_dict]
+    assert len(missing_decoder_names) == 0, f"missing continuous decoding results for decoders: {missing_decoder_names}. Compute 'directional_decoders_decode_continuous' first."
+
+    ## Laps + groundtruth:
+    global_laps_obj: Laps = deepcopy(curr_active_pipeline.sess.laps)
+    t_start, t_delta, t_end = curr_active_pipeline.find_LongShortDelta_times()
+    laps_df = global_laps_obj.adding_true_decoder_identifier(t_start, t_delta, t_end) ## ensures ['maze_id', 'lap_dir', 'is_LR_dir', 'truth_decoder_name']
+    assert 'truth_decoder_name' in laps_df.columns, f"laps_df is missing 'truth_decoder_name' after adding_true_decoder_identifier: {laps_df.columns}"
+    ## Positions (measured, drawn on every row for the full session):
+    pos_df: pd.DataFrame = deepcopy(curr_active_pipeline.sess.position).to_dataframe()
+    assert variable_name in pos_df.columns, f"measured position df is missing the requested variable_name: '{variable_name}'. Available columns: {list(pos_df.columns)}"
+
+    decoder_color_dict: Dict[types.DecoderName, str] = DecoderIdentityColors.build_decoder_color_dict()
+    masked_cmap = get_heatmap_cmap(cmap='Oranges', bad_color=masked_bad_color, under_color='white', over_color='red') ## NaN-masked (non-GT) bins render as `masked_bad_color` instead of the default black
+
+    if figsize is None:
+        figsize = (18.0, 10.0)
+    fig, axs = plt.subplots(nrows=len(TrackTemplates.get_decoder_names()), ncols=1, figsize=figsize, sharex=True, sharey=False, constrained_layout=True, clear=True)
+    _out_artists = {}
+    for i, a_decoder_name in enumerate(TrackTemplates.get_decoder_names()):
+        an_ax = axs[i]
+        a_continuously_decoded_result = all_directional_continuously_decoded_dict[a_decoder_name]
+        assert len(a_continuously_decoded_result.p_x_given_n_list) == 1
+        time_window_centers = a_continuously_decoded_result.time_bin_containers[0].centers
+        a_marginal_x = a_continuously_decoded_result.marginal_x_list[0]
+        active_posterior = np.asarray(a_marginal_x['p_x_given_n'], dtype=float).copy() # (n_pos_bins, n_time_bins)
+        active_most_likely_positions_x = np.asarray(a_marginal_x['most_likely_positions_1D'], dtype=float).copy()
+        active_xbin = track_templates.get_decoders_dict()[a_decoder_name].xbin
+
+        ## Attach the groundtruth decoder identity to each time bin (same pattern as `_perform_plot_multi_decoder_meas_pred_position_track`):
+        bin_df = pd.DataFrame({'t': time_window_centers, 'x': active_most_likely_positions_x, 'label': np.arange(len(time_window_centers))}) # 'x' required by PositionAccessor; 'label' required by TimePointEventAccessor.add_maze_id_if_needed
+        bin_df = bin_df.position.adding_lap_info(laps_df=laps_df, inplace=False) ## ensures ['lap_dir', 'is_LR_dir']
+        bin_df = bin_df.time_point_event.adding_true_decoder_identifier(t_start=t_start, t_delta=t_delta, t_end=t_end) ## ensures ['maze_id', 'is_LR_dir', 'truth_decoder_name']
+        assert 'truth_decoder_name' in bin_df.columns, f"bin_df is missing 'truth_decoder_name' after adding_true_decoder_identifier: {bin_df.columns}"
+        is_gt_active = (bin_df['truth_decoder_name'].fillna('') == a_decoder_name).to_numpy() # non-lap / no-truth bins are inactive on all rows
+        if debug_print:
+            print(f'{a_decoder_name}: {np.sum(is_gt_active)}/{len(is_gt_active)} GT-active time bins')
+
+        ## Mask the posterior + most-likely positions outside the GT-active bins:
+        active_posterior[:, ~is_gt_active] = np.nan
+        active_most_likely_positions_x[~is_gt_active] = np.nan
+
+        _, _, _out_artists[a_decoder_name] = plot_1D_most_likely_position_comparsions(pos_df, time_window_centers=time_window_centers, xbin=active_xbin, posterior=active_posterior, active_most_likely_positions_1D=active_most_likely_positions_x,
+                                                        ax=an_ax, variable_name=variable_name, enable_flat_line_drawing=enable_flat_line_drawing, posterior_heatmap_imshow_kwargs={'cmap': masked_cmap}, debug_print=debug_print, return_created_artists=True)
+        an_ax.set_title(f'{a_decoder_name} (GT-active bins only) - {variable_name}', color=decoder_color_dict[a_decoder_name])
+    ## END for i, a_decoder_name in enumerate(TrackTemplates.get_decoder_names())...
+
+    axs[-1].set_xlabel('time [s]')
+    fig.suptitle(f'GT-masked continuous 1D decoder posteriors (time_bin_size: {time_bin_size})')
+    return fig, axs, _out_artists
+
+
 # ==================================================================================================================== #
 # 2024-12-31 - Decoder ID x Position                                                                                   #
 # ==================================================================================================================== #
@@ -11621,6 +21047,8 @@ from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiCo
 class EstimationCorrectnessPlots:
     """ Compares ground truth to the decoded positions during laps
 
+    from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import EstimationCorrectnessPlots
+    
     EstimationCorrectnessPlots.plot_estimation_correctness_vertical_stack(
         _out_subset_decode_dfs_dict, 'binned_x_meas', 'estimation_correctness_track_ID'
     )
@@ -11644,6 +21072,9 @@ class EstimationCorrectnessPlots:
 
         Usage:
             # Example usage
+
+            from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import EstimationCorrectnessPlots
+
             EstimationCorrectnessPlots.plot_estimation_correctness_with_raw_data(epochs_track_identity_marginal_df, 'binned_x_meas', 'estimation_correctness_track_ID')
 
 
@@ -12039,8 +21470,8 @@ def _plot_heuristic_evaluation_epochs(curr_active_pipeline, track_templates, fil
             'skip_plotting_most_likely_positions': True, 'skip_plotting_measured_positions': True,
             'enable_decoded_most_likely_position_curve': False,
             'enable_decoded_sequence_and_heuristics_curve': True, 'show_pre_merged_debug_sequences': True,
-                'enable_radon_transform_info': False, 'enable_weighted_correlation_info': True, 'enable_weighted_corr_data_provider_modify_axes_rect': False,
-            # 'enable_radon_transform_info': False, 'enable_weighted_correlation_info': False,
+                'enable_radon_transform_info': False, 'enable_overlay_labels_info': True, 'enable_overlay_labels_modify_axes_rect': False,
+            # 'enable_radon_transform_info': False, 'enable_overlay_labels_info': False,
             # 'disable_y_label': True,
             'isPaginatorControlWidgetBackedMode': True,
             'enable_update_window_title_on_page_change': False, 'build_internal_callbacks': True,
@@ -12110,12 +21541,15 @@ class SerializationHelper_CustomDecodingResults(SerializationHelperBaseClass):
     def save(cls, a_directional_decoders_epochs_decode_result: DecoderDecodedEpochsResult, long_pf2D, save_path, debug_print=False):
         """ Used for "2024-08-01 - Heuristic Analysis.ipynb"
         Usage:
+            from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import SerializationHelper_AllCustomDecodingResults, SerializationHelper_CustomDecodingResults
+            from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import HeuristicReplayScoring, HeuristicScoresTuple
+            from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions import DecoderDecodedEpochsResult
+
             directional_decoders_epochs_decode_result: DecoderDecodedEpochsResult = deepcopy(curr_active_pipeline.global_computation_results.computed_data['DirectionalDecodersEpochsEvaluations']) ## GENERAL
             a_decoded_filter_epochs_decoder_result_dict: Dict[str, DecodedFilterEpochsResult] = deepcopy(directional_decoders_epochs_decode_result.decoder_ripple_filter_epochs_decoder_result_dict)
             a_decoded_filter_epochs_decoder_result_dict, _out_new_scores = HeuristicReplayScoring.compute_all_heuristic_scores(track_templates=track_templates, a_decoded_filter_epochs_decoder_result_dict=a_decoded_filter_epochs_decoder_result_dict)
             save_path = curr_active_pipeline.get_output_path().joinpath(f"{DAY_DATE_TO_USE}_CustomDecodingResults.pkl").resolve()
-            save_path = save_CustomDecodingResults(a_directional_decoders_epochs_decode_result=directional_decoders_epochs_decode_result, long_pf2D=long_pf2D,
-                                                    save_path=save_path)
+            save_path = SerializationHelper_CustomDecodingResults.save(a_directional_decoders_epochs_decode_result=directional_decoders_epochs_decode_result, long_pf2D=long_pf2D, save_path=save_path)
             save_path
 
 
@@ -12144,6 +21578,11 @@ class SerializationHelper_CustomDecodingResults(SerializationHelperBaseClass):
     def load(cls, load_path: Path):
         """ Used for "2024-08-01 - Heuristic Analysis.ipynb"
         Usage:
+
+            from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import SerializationHelper_AllCustomDecodingResults, SerializationHelper_CustomDecodingResults
+            from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import HeuristicReplayScoring, HeuristicScoresTuple
+            from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions import DecoderDecodedEpochsResult
+
             directional_decoders_epochs_decode_result: DecoderDecodedEpochsResult = deepcopy(curr_active_pipeline.global_computation_results.computed_data['DirectionalDecodersEpochsEvaluations']) ## GENERAL
             a_decoded_filter_epochs_decoder_result_dict: Dict[str, DecodedFilterEpochsResult] = deepcopy(directional_decoders_epochs_decode_result.decoder_ripple_filter_epochs_decoder_result_dict)
             a_decoded_filter_epochs_decoder_result_dict, _out_new_scores = HeuristicReplayScoring.compute_all_heuristic_scores(track_templates=track_templates, a_decoded_filter_epochs_decoder_result_dict=a_decoded_filter_epochs_decoder_result_dict)
@@ -12198,9 +21637,13 @@ class SerializationHelper_AllCustomDecodingResults(SerializationHelperBaseClass)
     """
 
     from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import SerializationHelper_AllCustomDecodingResults, SerializationHelper_CustomDecodingResults
+    from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import HeuristicReplayScoring, HeuristicScoresTuple
+    from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions import DecoderDecodedEpochsResult
+
     load_path = Path("W:/Data/KDIBA/gor01/one/2006-6-09_1-22-43/output/2024-11-25_AllCustomDecodingResults.pkl")
-    track_templates, directional_decoders_epochs_decode_result, xbin, xbin_centers =  SerializationHelper_AllCustomDecodingResults.load(load_path=load_path)
+    track_templates, directional_decoders_epochs_decode_result, xbin, xbin_centers, extras = SerializationHelper_AllCustomDecodingResults.load(load_path=load_path)
     pos_bin_size = directional_decoders_epochs_decode_result.pos_bin_size
+    long_pf2D = extras.get('long_pf2D')
 
     """
     @function_attributes(short_name=None, tags=['save', 'export'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2024-11-25 12:58', related_items=[])
@@ -12209,6 +21652,24 @@ class SerializationHelper_AllCustomDecodingResults(SerializationHelperBaseClass)
                                     #    a_decoded_filter_epochs_decoder_result_dict: Dict[str, DecodedFilterEpochsResult],
                                     save_path: Path, **kwargs):
         """ Used for "2024-08-01 - Heuristic Analysis.ipynb"
+
+        from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import SerializationHelper_AllCustomDecodingResults, SerializationHelper_CustomDecodingResults
+        from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import HeuristicReplayScoring, HeuristicScoresTuple
+        from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions import DecoderDecodedEpochsResult
+
+        directional_decoders_epochs_decode_result: DecoderDecodedEpochsResult = deepcopy(curr_active_pipeline.global_computation_results.computed_data['DirectionalDecodersEpochsEvaluations']) ## GENERAL
+        a_decoded_filter_epochs_decoder_result_dict: Dict[str, DecodedFilterEpochsResult] = deepcopy(directional_decoders_epochs_decode_result.decoder_ripple_filter_epochs_decoder_result_dict)
+        a_decoded_filter_epochs_decoder_result_dict, _out_new_scores = HeuristicReplayScoring.compute_all_heuristic_scores(track_templates=track_templates, a_decoded_filter_epochs_decoder_result_dict=a_decoded_filter_epochs_decoder_result_dict)
+
+        ## INPUTS: a_decoded_filter_epochs_decoder_result_dict, _out_new_scores
+        save_path = curr_active_pipeline.get_output_path().joinpath(f"{DAY_DATE_TO_USE}_AllCustomDecodingResults.pkl").resolve()
+        save_path = SerializationHelper_AllCustomDecodingResults.save(track_templates=track_templates, a_directional_decoders_epochs_decode_result=directional_decoders_epochs_decode_result,
+                                                                    #   a_decoded_filter_epochs_decoder_result_dict=a_decoded_filter_epochs_decoder_result_dict, _out_new_scores=_out_new_scores,
+                                                                      long_pf2D=long_pf2D,
+                                                                      save_path=save_path,
+                                                                    )
+        save_path
+
 
         """
         from pyphoplacecellanalysis.General.Pipeline.Stages.Loading import saveData
@@ -12231,8 +21692,9 @@ class SerializationHelper_AllCustomDecodingResults(SerializationHelperBaseClass)
         """ Used for "2024-08-01 - Heuristic Analysis.ipynb"
         Usage:
             load_path = Path("W:/Data/KDIBA/gor01/one/2006-6-09_1-22-43/output/2024-11-25_AllCustomDecodingResults.pkl")
-            track_templates, directional_decoders_epochs_decode_result, xbin, xbin_centers =  SerializationHelper_AllCustomDecodingResults.load(load_path=load_path)
+            track_templates, directional_decoders_epochs_decode_result, xbin, xbin_centers, extras =  SerializationHelper_AllCustomDecodingResults.load(load_path=load_path)
             pos_bin_size = directional_decoders_epochs_decode_result.pos_bin_size
+            long_pf2D = extras.get('long_pf2D')
 
         """
         from pyphoplacecellanalysis.General.Pipeline.Stages.Loading import loadData
@@ -12247,9 +21709,10 @@ class SerializationHelper_AllCustomDecodingResults(SerializationHelperBaseClass)
         # ybin_centers = deepcopy(long_pf2D.ybin_centers)
         print(f"xbin_centers: {xbin_centers}")
 
-        loaded_dict = base_loaded_dict['directional_decoders_epochs_decode_result']
+        loaded_dict = base_loaded_dict.pop('directional_decoders_epochs_decode_result')
 
-        track_templates = base_loaded_dict['track_templates']
+        track_templates = base_loaded_dict.pop('track_templates')
+        extras = base_loaded_dict # remaining top-level keys are save() **kwargs
 
         ## UNPACK HERE:
         pos_bin_size: float = loaded_dict['pos_bin_size'] # 3.8632841399651463
@@ -12273,7 +21736,7 @@ class SerializationHelper_AllCustomDecodingResults(SerializationHelperBaseClass)
         directional_decoders_epochs_decode_result: DecoderDecodedEpochsResult = DecoderDecodedEpochsResult(**loaded_dict)
         # {'ripple_decoding_time_bin_size':ripple_decoding_time_bin_size, 'laps_decoding_time_bin_size':laps_decoding_time_bin_size, 'decoder_laps_filter_epochs_decoder_result_dict':decoder_laps_filter_epochs_decoder_result_dict, 'decoder_ripple_filter_epochs_decoder_result_dict':decoder_ripple_filter_epochs_decoder_result_dict, 'decoder_laps_radon_transform_df_dict':decoder_laps_radon_transform_df_dict, 'decoder_ripple_radon_transform_df_dict':decoder_ripple_radon_transform_df_dict}
 
-        return track_templates, directional_decoders_epochs_decode_result, xbin, xbin_centers
+        return track_templates, directional_decoders_epochs_decode_result, xbin, xbin_centers, extras
 
 # ==================================================================================================================== #
 # 2024-11-07 - PhoJonathan first-spike indicator lines                                                                 #
@@ -13721,8 +23184,10 @@ def _perform_build_individual_time_bin_decoded_posteriors_df(curr_active_pipelin
 
 # appearing_or_disappearing_aclus, appearing_stability_df, appearing_aclus, disappearing_stability_df, disappearing_aclus
 @function_attributes(short_name=None, tags=['performance'], input_requires=[], output_provides=[], uses=['_do_train_test_split_decode_and_evaluate'], used_by=[], creation_date='2024-10-08 00:00', related_items=[])
-def _perform_run_rigorous_decoder_performance_assessment(curr_active_pipeline, included_neuron_IDs, active_laps_decoding_time_bin_size: float = 0.25, force_recompute_directional_train_test_split_result: bool = False, debug_print=False):
+def _perform_run_rigorous_decoder_performance_assessment(curr_active_pipeline, included_neuron_IDs, active_laps_decoding_time_bin_size: float = 0.25, force_recompute_directional_train_test_split_result: bool = False, measured_pos_column_name: str = 'lin_pos', debug_print=False):
     """ runs for a specific subset of cells
+
+    measured_pos_column_name (str): measured 1D position column used for the primary ``abs_err_cm_median`` comparison metric (default ``'lin_pos'``).
     """
     # Inputs: all_directional_pf1D_Decoder, alt_directional_merged_decoders_result
     from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions import TrainTestSplitResult, TrainTestLapsSplitting, CustomDecodeEpochsResult, decoder_name, epoch_split_key, get_proper_global_spikes_df, DirectionalPseudo2DDecodersResult
@@ -13761,7 +23226,7 @@ def _perform_run_rigorous_decoder_performance_assessment(curr_active_pipeline, i
 
     complete_decoded_context_correctness_tuple, laps_marginals_df, all_directional_pf1D_Decoder, all_test_epochs_df, test_all_directional_decoder_result, all_directional_laps_filter_epochs_decoder_result, _out_separate_decoder_results = _do_train_test_split_decode_and_evaluate(curr_active_pipeline=curr_active_pipeline, active_laps_decoding_time_bin_size=active_laps_decoding_time_bin_size,
                                                                                                                                                                                                                                                   included_neuron_IDs=included_neuron_IDs,
-                                                                                                                                                                                                                                                  force_recompute_directional_train_test_split_result=force_recompute_directional_train_test_split_result, compute_separate_decoder_results=True, debug_print=debug_print)
+                                                                                                                                                                                                                                                  force_recompute_directional_train_test_split_result=force_recompute_directional_train_test_split_result, compute_separate_decoder_results=True, measured_pos_column_name=measured_pos_column_name, debug_print=debug_print)
     (is_decoded_track_correct, is_decoded_dir_correct, are_both_decoded_properties_correct), (percent_laps_track_identity_estimated_correctly, percent_laps_direction_estimated_correctly, percent_laps_estimated_correctly) = complete_decoded_context_correctness_tuple
     if debug_print:
         print(f"percent_laps_track_identity_estimated_correctly: {round(percent_laps_track_identity_estimated_correctly*100.0, ndigits=3)}%")
@@ -14688,4 +24153,573 @@ def plot_single_heatmap_set_with_points(directional_active_lap_pf_results_dicts,
 # ==================================================================================================================== #
 # Usability/Conveninece Helpers                                                                                        #
 # ==================================================================================================================== #
+
+
+@function_attributes(short_name='compare_historical_FAT_P_Short_across_exports', tags=['FAT', 'P_Short', 'historical', 'csv', 'drift', 'laps', 'diagnostic'], input_requires=[], output_provides=[], uses=['find_csv_files', 'find_most_recent_files'], used_by=[], creation_date='2026-09-02 09:30', related_items=[])
+def compare_historical_FAT_P_Short_across_exports(collected_outputs_directory: Optional[Union[Path, str]] = None, collected_outputs_directories: Optional[List[Union[Path, str]]] = None, all_parsed_csv_files_df: Optional[pd.DataFrame] = None, search_recursively: bool = True, cutoff_date: Optional[datetime] = None, data_context: Optional[IdentifyingContext] = None, atol: float = 1e-6, debug_print: bool = True) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """ Load all historical FAT CSVs and compare laps-only `P_Short` across consecutive same-settings exports.
+
+    Groups exports by (session, _comparable_custom_replay_name, decoding_time_bin_size_str), keeps groups with
+    >= 2 exports, filters each file to known_named_decoding_epochs_type == 'laps' (overridable via `data_context`),
+    partitions by content settings, aligns rows, and diffs only `P_Short`.
+
+    Supports multiple search folders (e.g. current collected_outputs plus archived history under `K:\\scratch\\pre-2026`).
+    Nested dated archive folders are searched recursively when `search_recursively=True`.
+    When `cutoff_date` is provided, only exports with `export_datetime >= cutoff_date` are included.
+    When `data_context` is provided, only matching rows/exports are compared, e.g.:
+        data_context=IdentifyingContext(epochs_name='laps', data_grain='per_time_bin', animal='gor01', qclu=[1, 2, 4, 6, 7, 8, 9])
+
+    Usage:
+        from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import compare_historical_FAT_P_Short_across_exports
+
+        pairwise_FAT_P_Short_compare_df, FAT_P_Short_break_candidates_df = compare_historical_FAT_P_Short_across_exports(
+            collected_outputs_directories=[collected_outputs_directory, r'K:\\scratch\\pre-2026'],
+            cutoff_date=cuttoff_date,
+            data_context=IdentifyingContext(epochs_name='laps', data_grain='per_time_bin'),
+            atol=1e-6, debug_print=True)
+        display(FAT_P_Short_break_candidates_df)
+        display(pairwise_FAT_P_Short_compare_df)
+
+    Returns
+    -------
+    pairwise_compare_df, break_candidates_df
+    """
+    import ast
+    from pyphocorehelpers.Filesystem.path_helpers import find_first_extant_path
+    from pyphoplacecellanalysis.SpecificResults.AcrossSessionResults import find_csv_files, find_most_recent_files
+
+    FILE_GROUP_COLS: List[str] = ['session', '_comparable_custom_replay_name', 'decoding_time_bin_size_str']
+    CONTENT_SETTINGS_COLS: List[str] = ['data_grain', 'trained_compute_epochs', 'masked_time_bin_fill_type', 'decoder_identifier']
+    CANDIDATE_ALIGN_COLS: List[str] = ['t_bin_center', 't', 'epoch_id', 'parent_epoch_id', 'lap_idx', 'epoch_idx', 'sub_epoch_time_bin_index', 'result_t_bin_idx']
+    # Map IdentifyingContext keys -> FAT / inventory column names
+    CONTEXT_KEY_TO_COLUMN: Dict[str, str] = {
+        'epochs_name': 'known_named_decoding_epochs_type',
+        'known_named_decoding_epochs_type': 'known_named_decoding_epochs_type',
+        'data_grain': 'data_grain',
+        'animal': 'animal',
+        'exper_name': 'exper_name',
+        'format_name': 'format_name',
+        'qclu': 'included_qclu_values',
+        'included_qclu_values': 'included_qclu_values',
+        'frateThresh': 'minimum_inclusion_fr_Hz',
+        'minimum_inclusion_fr_Hz': 'minimum_inclusion_fr_Hz',
+        'time_bin_size': 'time_bin_size',
+        'custom_replay_name': 'custom_replay_name',
+        'session': 'session_name',
+        'session_name': 'session_name',
+        'trained_compute_epochs': 'trained_compute_epochs',
+        'masked_time_bin_fill_type': 'masked_time_bin_fill_type',
+        'decoder_identifier': 'decoder_identifier',
+    }
+    IGNORE_CONTEXT_KEYS = {'title_prefix', 'dataframe_name', 'n_events', 'num_events', 'filter', 'display_dict', 'specific_purpose_display_dict'}
+    # Columns that can prune the file inventory before CSV loads
+    FILE_LEVEL_FILTER_COLS = {'session', 'session_name', 'custom_replay_name', 'time_bin_size', 'animal', 'exper_name', 'format_name', 'qclu', 'included_qclu_values', 'frateThresh', 'minimum_inclusion_fr_Hz'}
+
+    def _subfn_normalize_qclu_value(val: Any) -> Any:
+        if val is None or (isinstance(val, float) and np.isnan(val)):
+            return val
+        if isinstance(val, str):
+            try:
+                parsed = ast.literal_eval(val)
+                if isinstance(parsed, (list, tuple)):
+                    return str(list(parsed))
+            except Exception:
+                return val
+            return val
+        if isinstance(val, (list, tuple, set)):
+            return str(list(val))
+        return val
+
+
+    def _subfn_resolve_data_context_filters(a_data_context: Optional[IdentifyingContext]) -> Tuple[Dict[str, Any], Dict[str, Any], str]:
+        """ Returns (file_level_filters, content_filters, epochs_type) from an IdentifyingContext. """
+        content_filters: Dict[str, Any] = {}
+        file_level_filters: Dict[str, Any] = {}
+        epochs_type: str = 'laps'
+        if a_data_context is None:
+            content_filters['known_named_decoding_epochs_type'] = epochs_type
+            return file_level_filters, content_filters, epochs_type
+
+        context_dict = dict(a_data_context.to_dict())
+        for k, v in context_dict.items():
+            if k in IGNORE_CONTEXT_KEYS or v is None:
+                continue
+            col_name = CONTEXT_KEY_TO_COLUMN.get(k, k)
+            if col_name == 'included_qclu_values':
+                v = _subfn_normalize_qclu_value(v)
+            elif (col_name in ('minimum_inclusion_fr_Hz', 'time_bin_size')) and (not isinstance(v, (list, tuple, set))):
+                try:
+                    v = float(v)
+                except Exception:
+                    pass
+            content_filters[col_name] = v
+            if (k in FILE_LEVEL_FILTER_COLS) or (col_name in {'session_name', 'custom_replay_name', 'time_bin_size', 'animal', 'exper_name', 'format_name', 'included_qclu_values', 'minimum_inclusion_fr_Hz'}):
+                file_level_filters[col_name] = v
+        ## END for k, v in context_dict.items()...
+
+        if 'known_named_decoding_epochs_type' in content_filters:
+            epochs_type = content_filters['known_named_decoding_epochs_type']
+            if isinstance(epochs_type, (list, tuple, set)):
+                epochs_type = 'laps' if 'laps' in epochs_type else next(iter(epochs_type))
+        else:
+            content_filters['known_named_decoding_epochs_type'] = epochs_type
+        return file_level_filters, content_filters, str(epochs_type)
+
+
+    def _subfn_constrain_df(df: pd.DataFrame, constraining_kwargs: Dict[str, Any]) -> pd.DataFrame:
+        """ Filter df by column==value (or isin), without dropping constrained columns. """
+        out = df
+        for col_name, val in constraining_kwargs.items():
+            if col_name not in out.columns:
+                if debug_print:
+                    print(f'WARN: context filter column "{col_name}" missing from dataframe; skipping this constraint')
+                continue
+            series = out[col_name]
+            if col_name == 'included_qclu_values':
+                series = series.map(_subfn_normalize_qclu_value)
+                val = _subfn_normalize_qclu_value(val)
+            if col_name == 'session_name':
+                wanted_vals = list(val) if (isinstance(val, (list, tuple, set)) and (not isinstance(val, str))) else [val]
+                wanted_vals = [str(w) for w in wanted_vals]
+                out = out[series.astype(str).map(lambda s: any((s == w) or s.endswith(f'_{w}') or (w in s) for w in wanted_vals))]
+            elif isinstance(val, (list, tuple, set)) and (not isinstance(val, str)):
+                out = out[series.isin(list(val))]
+            else:
+                if (col_name in ('minimum_inclusion_fr_Hz', 'time_bin_size')) and pd.api.types.is_numeric_dtype(series):
+                    out = out[np.isclose(series.astype(float), float(val), equal_nan=False)]
+                else:
+                    out = out[series == val]
+        ## END for col_name, val in constraining_kwargs.items()...
+        return out
+
+
+    def _subfn_apply_file_level_filters(files_df: pd.DataFrame, file_filters: Dict[str, Any]) -> pd.DataFrame:
+        if len(file_filters) == 0:
+            return files_df
+        out = files_df.copy()
+        if any(k in file_filters for k in ('animal', 'exper_name', 'format_name')):
+            session_parts = out['session'].astype(str).str.split('_', n=3, expand=True)
+            if 'format_name' not in out.columns:
+                out['format_name'] = session_parts[0]
+            if 'animal' not in out.columns:
+                out['animal'] = session_parts[1]
+            if 'exper_name' not in out.columns:
+                out['exper_name'] = session_parts[2]
+        for col_name, val in file_filters.items():
+            if col_name == 'session_name':
+                def _session_matches(session_key: str, wanted) -> bool:
+                    wanted_vals = list(wanted) if (isinstance(wanted, (list, tuple, set)) and (not isinstance(wanted, str))) else [wanted]
+                    for w in wanted_vals:
+                        w = str(w)
+                        if (session_key == w) or session_key.endswith(f'_{w}') or (w in session_key):
+                            return True
+                    ## END for w in wanted_vals...
+                    return False
+                out = out[out['session'].astype(str).map(lambda s: _session_matches(s, val))]
+            elif col_name == 'custom_replay_name':
+                comparable_val = str(val).replace('_', '-')
+                out = out[out['_comparable_custom_replay_name'] == comparable_val]
+            elif col_name == 'time_bin_size':
+                out = out[out['decoding_time_bin_size_str'].astype(str) == str(val)]
+            elif col_name == 'included_qclu_values':
+                qclu_norm = _subfn_normalize_qclu_value(val)
+                needle = f"qclu_{qclu_norm}" if isinstance(qclu_norm, str) else f"qclu_{val}"
+                needle_comparable = needle.replace('_', '-')
+                out = out[out['custom_replay_name'].astype(str).str.contains(needle, regex=False) | out['_comparable_custom_replay_name'].astype(str).str.contains(needle_comparable, regex=False)]
+            elif col_name == 'minimum_inclusion_fr_Hz':
+                needle = f"frateThresh_{val}"
+                needle_comparable = str(needle).replace('_', '-')
+                out = out[out['custom_replay_name'].astype(str).str.contains(str(needle), regex=False) | out['_comparable_custom_replay_name'].astype(str).str.contains(needle_comparable, regex=False)]
+            elif col_name in out.columns:
+                if isinstance(val, (list, tuple, set)) and (not isinstance(val, str)):
+                    out = out[out[col_name].isin(list(val))]
+                else:
+                    out = out[out[col_name] == val]
+            else:
+                if debug_print:
+                    print(f'WARN: file-level filter column "{col_name}" unavailable; skipping')
+        ## END for col_name, val in file_filters.items()...
+        return out
+
+    def _subfn_resolve_align_cols(df_a: pd.DataFrame, df_b: pd.DataFrame) -> List[str]:
+        shared = [c for c in CANDIDATE_ALIGN_COLS if (c in df_a.columns) and (c in df_b.columns)]
+        # Prefer a single time key: t_bin_center over t
+        if ('t_bin_center' in shared) and ('t' in shared):
+            shared = [c for c in shared if c != 't']
+        # Drop align candidates that are entirely NA in either frame (e.g. lap_idx on per_time_bin rows)
+        usable = [c for c in shared if (df_a[c].notna().any() and df_b[c].notna().any())]
+        if 't_bin_center' in usable:
+            cols = ['t_bin_center']
+            for extra in ['epoch_id', 'parent_epoch_id']:
+                if extra in usable:
+                    cols.append(extra)
+                    break
+            return cols
+        if 't' in usable:
+            return ['t']
+        if 'lap_idx' in usable and 'sub_epoch_time_bin_index' in usable:
+            return ['lap_idx', 'sub_epoch_time_bin_index']
+        if 'epoch_idx' in usable and 'sub_epoch_time_bin_index' in usable:
+            return ['epoch_idx', 'sub_epoch_time_bin_index']
+        return usable
+
+
+    def _subfn_normalize_content_settings(df: pd.DataFrame, content_cols: List[str]) -> pd.DataFrame:
+        out = df.copy()
+        for c in content_cols:
+            out[c] = out[c].fillna('__NA__').astype(str)
+        ## END for c in content_cols...
+        return out
+
+
+    def _subfn_load_filtered_P_Short(path: Path) -> Optional[pd.DataFrame]:
+        try:
+            df = pd.read_csv(path, na_values=['', 'nan', 'np.nan', '<NA>'], low_memory=False)
+        except Exception as e:
+            if debug_print:
+                print(f'WARN: failed to read "{path}": {e}')
+            return None
+        if 'P_Short' not in df.columns:
+            if debug_print:
+                print(f'WARN: missing P_Short in "{path.name}"; skipping')
+            return None
+        if 'known_named_decoding_epochs_type' not in df.columns:
+            if debug_print:
+                print(f'WARN: missing known_named_decoding_epochs_type in "{path.name}"; skipping')
+            return None
+        filtered_df = _subfn_constrain_df(df, content_filters)
+        if filtered_df.empty:
+            return filtered_df
+        return filtered_df
+
+
+    def _subfn_compare_pair(df_a: pd.DataFrame, df_b: pd.DataFrame, content_settings: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        align_cols = _subfn_resolve_align_cols(df_a, df_b)
+        if len(align_cols) == 0:
+            return None
+        left = df_a[align_cols + ['P_Short']].copy()
+        right = df_b[align_cols + ['P_Short']].copy()
+        # Drop rows with NA align keys so merge is stable
+        left = left.dropna(subset=align_cols, how='any')
+        right = right.dropna(subset=align_cols, how='any')
+        # Deduplicate align keys (keep first) to avoid cartesian blowups from duplicated bins
+        left = left.drop_duplicates(subset=align_cols, keep='first')
+        right = right.drop_duplicates(subset=align_cols, keep='first')
+        if left.empty or right.empty:
+            return None
+        merged = left.merge(right, on=align_cols, how='inner', suffixes=('_a', '_b'))
+        n_aligned: int = len(merged)
+        if n_aligned == 0:
+            return {
+                **content_settings,
+                'align_cols': ','.join(align_cols),
+                'n_aligned': 0,
+                'n_left': len(left),
+                'n_right': len(right),
+                'mean_abs_diff': np.nan,
+                'max_abs_diff': np.nan,
+                'corr': np.nan,
+                'frac_changed': np.nan,
+                'is_changed': False,
+            }
+        abs_diff = (merged['P_Short_a'] - merged['P_Short_b']).abs()
+        if abs_diff.notna().sum() == 0:
+            mean_abs_diff = np.nan
+            max_abs_diff = np.nan
+            corr = np.nan
+            frac_changed = np.nan
+            is_changed = False
+        else:
+            mean_abs_diff = float(np.nanmean(abs_diff.to_numpy()))
+            max_abs_diff = float(np.nanmax(abs_diff.to_numpy()))
+            corr = float(merged['P_Short_a'].corr(merged['P_Short_b'])) if n_aligned >= 2 else np.nan
+            frac_changed = float(np.nanmean((abs_diff > atol).to_numpy()))
+            is_changed = bool(max_abs_diff > atol) if np.isfinite(max_abs_diff) else False
+        return {
+            **content_settings,
+            'align_cols': ','.join(align_cols),
+            'n_aligned': n_aligned,
+            'n_left': len(left),
+            'n_right': len(right),
+            'mean_abs_diff': mean_abs_diff,
+            'max_abs_diff': max_abs_diff,
+            'corr': corr,
+            'frac_changed': frac_changed,
+            'is_changed': is_changed,
+        }
+
+
+    # ==================================================================================================================================================================================================================================================================================== #
+    # BEGIN FUNCTION BODY                                                                                                                                                                                                                                                                  #
+    # ==================================================================================================================================================================================================================================================================================== #
+
+    file_level_filters, content_filters, epochs_type = _subfn_resolve_data_context_filters(data_context)
+    if debug_print and (data_context is not None):
+        print(f'data_context filters: file={file_level_filters}, content={content_filters}, epochs_type={epochs_type}')
+
+    search_dirs: List[Path] = []
+    if collected_outputs_directories is not None:
+        search_dirs.extend([Path(p) for p in collected_outputs_directories])
+    if collected_outputs_directory is not None:
+        search_dirs.append(Path(collected_outputs_directory))
+    # Deduplicate while preserving order
+    _seen_dirs = set()
+    unique_search_dirs: List[Path] = []
+    for a_dir in search_dirs:
+        a_resolved = a_dir.resolve() if a_dir.exists() else a_dir
+        a_key = str(a_resolved)
+        if a_key not in _seen_dirs:
+            _seen_dirs.add(a_key)
+            unique_search_dirs.append(a_dir)
+    ## END for a_dir in search_dirs...
+
+    search_dirs = unique_search_dirs
+
+    if all_parsed_csv_files_df is None:
+        if len(search_dirs) == 0:
+            known_collected_outputs_paths = [Path(v).resolve() for v in [r'K:/scratch/collected_outputs', r'K:/scratch/pre-2026', r'C:/Users/pho/repos/Spike3DWorkEnv/Spike3D/output/collected_outputs', '/home/halechr/FastData/collected_outputs/']]
+            extant_defaults = [p for p in known_collected_outputs_paths if p.exists()]
+            if len(extant_defaults) == 0:
+                collected_outputs_directory = find_first_extant_path(known_collected_outputs_paths)
+                search_dirs = [Path(collected_outputs_directory)]
+            else:
+                search_dirs = extant_defaults
+
+        assert len(search_dirs) > 0, 'No collected_outputs search directories provided/found'
+        csv_files: List[Path] = []
+        for a_dir in search_dirs:
+            assert a_dir.exists(), f'collected_outputs search directory does not exist: {a_dir}'
+            # Nested archive trees (e.g. K:/scratch/pre-2026/2025-06-11_GL/...) need recursive discovery
+            found_csvs = find_csv_files(a_dir, recurrsive=search_recursively)
+            if debug_print:
+                print(f'Discovered {len(found_csvs)} CSVs under "{a_dir}" (recursive={search_recursively})')
+            csv_files.extend(found_csvs)
+        ## END for a_dir in search_dirs...
+
+        # Deduplicate identical paths across folders
+        csv_files = list(dict.fromkeys([Path(p).resolve() for p in csv_files]))
+        if debug_print:
+            print(f'Total unique CSVs across {len(search_dirs)} search folders: {len(csv_files)}')
+        _sessions, _most_recent_df, all_parsed_csv_files_df = find_most_recent_files(found_session_export_paths=csv_files, cuttoff_date=None, should_print_unparsable_filenames=False)
+    elif len(search_dirs) > 0:
+        # Supplement an existing parsed inventory with additional search folders (e.g. pre-2026 archives)
+        csv_files = []
+        for a_dir in search_dirs:
+            assert a_dir.exists(), f'collected_outputs search directory does not exist: {a_dir}'
+            found_csvs = find_csv_files(a_dir, recurrsive=search_recursively)
+            if debug_print:
+                print(f'Supplementing with {len(found_csvs)} CSVs under "{a_dir}" (recursive={search_recursively})')
+            csv_files.extend(found_csvs)
+        ## END for a_dir in search_dirs...
+
+        csv_files = list(dict.fromkeys([Path(p).resolve() for p in csv_files]))
+        _sessions, _most_recent_df, supplemental_parsed_csv_files_df = find_most_recent_files(found_session_export_paths=csv_files, cuttoff_date=None, should_print_unparsable_filenames=False)
+        all_parsed_csv_files_df = pd.concat([deepcopy(all_parsed_csv_files_df), supplemental_parsed_csv_files_df], ignore_index=True)
+        all_parsed_csv_files_df = all_parsed_csv_files_df.drop_duplicates(subset=['path'], keep='first').reset_index(drop=True)
+
+    assert all_parsed_csv_files_df is not None and len(all_parsed_csv_files_df) > 0, 'all_parsed_csv_files_df is empty'
+    fat_files_df: pd.DataFrame = deepcopy(all_parsed_csv_files_df[all_parsed_csv_files_df['file_type'] == 'FAT']).copy()
+    if '_comparable_custom_replay_name' not in fat_files_df.columns:
+        fat_files_df['_comparable_custom_replay_name'] = fat_files_df['custom_replay_name'].astype(str).str.replace('_', '-', regex=False)
+    fat_files_df['export_datetime'] = pd.to_datetime(fat_files_df['export_datetime'])
+    # Prefer resolved path string for stable identity across folders
+    fat_files_df['path'] = fat_files_df['path'].map(lambda p: Path(p).resolve())
+    fat_files_df = fat_files_df.drop_duplicates(subset=['path'], keep='first')
+    if cutoff_date is not None:
+        cutoff_date = pd.Timestamp(cutoff_date)
+        n_before_cutoff: int = len(fat_files_df)
+        fat_files_df = fat_files_df[fat_files_df['export_datetime'] >= cutoff_date].copy()
+        if debug_print:
+            print(f'Applied cutoff_date={cutoff_date}: kept {len(fat_files_df)}/{n_before_cutoff} FAT exports')
+    n_before_context: int = len(fat_files_df)
+    fat_files_df = _subfn_apply_file_level_filters(fat_files_df, file_level_filters)
+    if debug_print and (len(file_level_filters) > 0):
+        print(f'Applied data_context file filters: kept {len(fat_files_df)}/{n_before_context} FAT exports')
+    fat_files_df = fat_files_df.sort_values(FILE_GROUP_COLS + ['export_datetime']).reset_index(drop=True)
+
+    if debug_print:
+        print(f'Found {len(fat_files_df)} historical FAT CSV exports')
+
+    group_sizes = fat_files_df.groupby(FILE_GROUP_COLS, dropna=False).size().reset_index(name='n_exports')
+    multi_export_groups = group_sizes[group_sizes['n_exports'] >= 2]
+    if debug_print:
+        print(f'Settings groups with >=2 exports: {len(multi_export_groups)} of {len(group_sizes)}')
+
+    pairwise_records: List[Dict[str, Any]] = []
+    if len(multi_export_groups) == 0:
+        pairwise_compare_df = pd.DataFrame(columns=FILE_GROUP_COLS + CONTENT_SETTINGS_COLS + ['export_datetime_a', 'export_datetime_b', 'path_a', 'path_b', 'n_aligned', 'mean_abs_diff', 'max_abs_diff', 'corr', 'frac_changed', 'is_changed'])
+        break_candidates_df = pairwise_compare_df.copy()
+        return fat_files_df, pairwise_compare_df, break_candidates_df
+
+    for group_key, group_df in fat_files_df.merge(multi_export_groups[FILE_GROUP_COLS], on=FILE_GROUP_COLS, how='inner').groupby(FILE_GROUP_COLS, dropna=False):
+        group_df = group_df.sort_values('export_datetime').reset_index(drop=True)
+        if isinstance(group_key, tuple):
+            group_key_dict = dict(zip(FILE_GROUP_COLS, group_key))
+        else:
+            group_key_dict = {FILE_GROUP_COLS[0]: group_key}
+
+        loaded_laps: List[Tuple[pd.Timestamp, Path, pd.DataFrame]] = []
+        for row in group_df.itertuples(index=False):
+            a_path = Path(row.path)
+            laps_df = _subfn_load_filtered_P_Short(a_path)
+            if laps_df is None or laps_df.empty:
+                if debug_print:
+                    print(f'  skip empty/invalid filtered FAT ({epochs_type}): {a_path.name}')
+                continue
+            loaded_laps.append((pd.Timestamp(row.export_datetime), a_path, laps_df))
+        ## END for row in group_df.itertuples(index=False)...
+
+        if len(loaded_laps) < 2:
+            continue
+
+        for i in range(len(loaded_laps) - 1):
+            export_datetime_a, path_a, df_a = loaded_laps[i]
+            export_datetime_b, path_b, df_b = loaded_laps[i + 1]
+
+            present_content_cols = [c for c in CONTENT_SETTINGS_COLS if (c in df_a.columns) and (c in df_b.columns)]
+            if len(present_content_cols) == 0:
+                # Compare whole laps frames if content settings columns missing
+                partitions_a = {'__all__': df_a}
+                partitions_b = {'__all__': df_b}
+                partition_keys = ['__all__']
+            else:
+                df_a_norm = _subfn_normalize_content_settings(df_a, present_content_cols)
+                df_b_norm = _subfn_normalize_content_settings(df_b, present_content_cols)
+                partitions_a = {k: g for k, g in df_a_norm.groupby(present_content_cols, dropna=False)}
+                partitions_b = {k: g for k, g in df_b_norm.groupby(present_content_cols, dropna=False)}
+                partition_keys = sorted(set(partitions_a.keys()) & set(partitions_b.keys()), key=lambda x: tuple(str(v) for v in (x if isinstance(x, tuple) else (x,))))
+
+            for part_key in partition_keys:
+                part_a = partitions_a.get(part_key)
+                part_b = partitions_b.get(part_key)
+                if part_a is None or part_b is None or part_a.empty or part_b.empty:
+                    continue
+                if part_key == '__all__':
+                    content_settings = {c: None for c in CONTENT_SETTINGS_COLS}
+                elif isinstance(part_key, tuple):
+                    content_settings = dict(zip(present_content_cols, part_key))
+                    for c in CONTENT_SETTINGS_COLS:
+                        content_settings.setdefault(c, None)
+                else:
+                    content_settings = {present_content_cols[0]: part_key}
+                    for c in CONTENT_SETTINGS_COLS:
+                        content_settings.setdefault(c, None)
+
+                compare_result = _subfn_compare_pair(part_a, part_b, content_settings=content_settings)
+                if compare_result is None:
+                    continue
+                pairwise_records.append({
+                    **group_key_dict,
+                    'export_datetime_a': export_datetime_a,
+                    'export_datetime_b': export_datetime_b,
+                    'path_a': str(path_a),
+                    'path_b': str(path_b),
+                    **compare_result,
+                })
+            ## END for part_key in partition_keys...
+        ## END for i in range(len(loaded_laps) - 1)...
+    ## END for group_key, group_df in fat_files_df.merge(...)...
+
+    if len(pairwise_records) == 0:
+        pairwise_compare_df = pd.DataFrame(columns=FILE_GROUP_COLS + CONTENT_SETTINGS_COLS + ['export_datetime_a', 'export_datetime_b', 'path_a', 'path_b', 'n_aligned', 'mean_abs_diff', 'max_abs_diff', 'corr', 'frac_changed', 'is_changed'])
+        break_candidates_df = pairwise_compare_df.copy()
+        if debug_print:
+            print('No comparable consecutive FAT export pairs found for laps P_Short')
+        return fat_files_df, pairwise_compare_df, break_candidates_df
+
+    pairwise_compare_df = pd.DataFrame(pairwise_records).sort_values(['export_datetime_b', 'max_abs_diff'], ascending=[True, False]).reset_index(drop=True)
+
+    # First changed pair per file-settings group (breakpoint window)
+    changed_df = pairwise_compare_df[pairwise_compare_df['is_changed'] == True].copy()
+    if len(changed_df) == 0:
+        break_candidates_df = pairwise_compare_df.iloc[0:0].copy()
+        if debug_print:
+            print('No P_Short changes detected above atol across consecutive same-settings FAT exports')
+    else:
+        break_candidates_df = (changed_df.sort_values('export_datetime_b')
+                               .groupby(FILE_GROUP_COLS + CONTENT_SETTINGS_COLS, dropna=False, as_index=False)
+                               .first()
+                               .sort_values('export_datetime_b')
+                               .reset_index(drop=True))
+        if debug_print:
+            print(f'Break candidates (first changed pair per settings): {len(break_candidates_df)}')
+            print(break_candidates_df[FILE_GROUP_COLS + ['export_datetime_a', 'export_datetime_b', 'max_abs_diff', 'frac_changed', 'data_grain']].to_string(index=False))
+
+    return fat_files_df, pairwise_compare_df, break_candidates_df
+
+
+
+@function_attributes(short_name=None, tags=['laps', 'groundtruth', 'decode', 'posterior', 'plot', 'lin_pos'], input_requires=["global_computation_results.computed_data['DirectionalDecodersDecoded']"], output_provides=[], uses=['add_laps_groundtruth_information_to_dataframe', 'get_proper_global_spikes_df'], used_by=[], creation_date='2026-11-23 14:20', related_items=[])
+def decode_and_plot_laps_with_groundtruth_decoder(curr_active_pipeline, decoding_time_bin_size: float = 0.025, n_cols: int = 10, subplot_size=(2.0, 1.6), cmap: str = 'viridis', debug_print: bool = False):
+    """ Decodes each lap using only its ground-truth correct 1D decoder (one of 'long_LR', 'long_RL', 'short_LR', 'short_RL', given by `true_decoder_index`), and plots one posterior subplot per lap with the measured 'lin_pos' overlaid in red.
+
+    Usage:
+        from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import decode_and_plot_laps_with_groundtruth_decoder
+
+        laps_df, laps_decoded_results_dict, fig, axs = decode_and_plot_laps_with_groundtruth_decoder(curr_active_pipeline, decoding_time_bin_size=0.025)
+
+    Returns:
+        laps_df: laps with ground-truth columns ['maze_id', 'is_LR_dir', 'true_decoder_index', 'true_decoder_name']
+        laps_decoded_results_dict: Dict[lap_id, (true_decoder_name, p_x_given_n (n_pos_bins, n_t_bins), (t_start, t_end), xbin)]
+    """
+    from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions import add_laps_groundtruth_information_to_dataframe, get_proper_global_spikes_df
+
+    decoder_names: Tuple[str, str, str, str] = ('long_LR', 'long_RL', 'short_LR', 'short_RL') # ordering matches `true_decoder_index = (maze_id * 2) + is_RL`
+    directional_decoders_decode_result = curr_active_pipeline.global_computation_results.computed_data['DirectionalDecodersDecoded']
+    pf1D_Decoder_dict: Dict[str, BasePositionDecoder] = directional_decoders_decode_result.pf1D_Decoder_dict
+
+    ## Ground truth for each lap:
+    laps_df: pd.DataFrame = ensure_dataframe(deepcopy(curr_active_pipeline.sess.laps))
+    laps_df = add_laps_groundtruth_information_to_dataframe(curr_active_pipeline=curr_active_pipeline, result_laps_epochs_df=laps_df)
+    laps_df['true_decoder_name'] = [decoder_names[int(i)] for i in laps_df['true_decoder_index'].to_numpy()]
+
+    global_spikes_df: pd.DataFrame = get_proper_global_spikes_df(curr_active_pipeline)
+    pos_df: pd.DataFrame = deepcopy(curr_active_pipeline.sess.position.to_dataframe())
+
+    ## Decode each lap with only its correct decoder:
+    laps_decoded_results_dict: Dict[int, Tuple] = {}
+    for a_decoder_name in decoder_names:
+        a_laps_df: pd.DataFrame = laps_df[laps_df['true_decoder_name'] == a_decoder_name].copy()
+        if len(a_laps_df) == 0:
+            continue
+        a_decoder: BasePositionDecoder = pf1D_Decoder_dict[a_decoder_name]
+        a_decoded_result: DecodedFilterEpochsResult = a_decoder.decode_specific_epochs(spikes_df=deepcopy(global_spikes_df), filter_epochs=a_laps_df, decoding_time_bin_size=decoding_time_bin_size, debug_print=False)
+        for a_lap_id, a_p_x_given_n, a_time_bin_container in zip(a_laps_df['lap_id'].to_numpy(), a_decoded_result.p_x_given_n_list, a_decoded_result.time_bin_containers):
+            a_time_bin_centers = np.asarray(a_time_bin_container.centers)
+            a_time_extent = (a_time_bin_centers[0] - (decoding_time_bin_size / 2.0), a_time_bin_centers[-1] + (decoding_time_bin_size / 2.0)) # from centers, since `.edges` can be inconsistent
+            laps_decoded_results_dict[int(a_lap_id)] = (a_decoder_name, a_p_x_given_n, a_time_extent, deepcopy(a_decoder.xbin))
+        ## END for a_lap_id, a_p_x_given_n, a_time_bin_container in zip(...)...
+
+        if debug_print:
+            print(f'{a_decoder_name}: decoded {len(a_laps_df)} laps')
+    ## END for a_decoder_name in decoder_names...
+
+    ## Plot one subplot per lap:
+    lap_ids = [int(v) for v in laps_df['lap_id'].to_numpy() if int(v) in laps_decoded_results_dict]
+    n_laps: int = len(lap_ids)
+    n_rows: int = int(np.ceil(n_laps / n_cols))
+    fig, axs = plt.subplots(nrows=n_rows, ncols=n_cols, figsize=(subplot_size[0] * n_cols, subplot_size[1] * n_rows), squeeze=False, num='laps_groundtruth_decoder_posteriors', clear=True)
+    laps_df_by_id = laps_df.set_index('lap_id', drop=False)
+    for i, a_lap_id in enumerate(lap_ids):
+        ax = axs.flat[i]
+        a_decoder_name, a_p_x_given_n, a_time_extent, a_xbin = laps_decoded_results_dict[a_lap_id]
+        a_lap = laps_df_by_id.loc[a_lap_id]
+        ax.imshow(a_p_x_given_n, aspect='auto', origin='lower', interpolation='nearest', cmap=cmap, extent=(a_time_extent[0], a_time_extent[1], a_xbin[0], a_xbin[-1]))
+        a_lap_pos_df = pos_df[(pos_df['t'] >= a_lap['start']) & (pos_df['t'] <= a_lap['stop'])]
+        ax.plot(a_lap_pos_df['t'].to_numpy(), a_lap_pos_df['lin_pos'].to_numpy(), color='#ff0000', alpha=0.7, linewidth=1.0)
+        ax.set_xlim(a_time_extent[0], a_time_extent[1])
+        ax.set_ylim(a_xbin[0], a_xbin[-1])
+        ax.set_title(f'lap {a_lap_id}: {a_decoder_name}', fontsize=7)
+        ax.set_xticks([])
+        ax.set_yticks([])
+    ## END for i, a_lap_id in enumerate(lap_ids)...
+
+    for ax in axs.flat[n_laps:]:
+        ax.set_visible(False)
+    ## END for ax in axs.flat[n_laps:]...
+
+    fig.suptitle(f'Laps decoded with ground-truth decoder (t_bin={decoding_time_bin_size}) - red: measured lin_pos')
+    fig.tight_layout()
+    return laps_df, laps_decoded_results_dict, fig, axs
+
 

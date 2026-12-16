@@ -208,6 +208,9 @@ class BinningInfo(HDF_SerializationMixin, AttrsBasedClassHelperMixin):
 class BinningContainer(HDF_SerializationMixin, AttrsBasedClassHelperMixin):
     """A container that allows accessing either bin_edges (self.edges) or bin_centers (self.centers) 
     Factored out of pyphocorehelpers.indexing_helpers.BinningContainer
+
+    slideby: Optional hop/step between consecutive window starts. None means standard edge-defined bins.
+        Non-None marks overlapping sliding windows (same as center_info.step when built via from_sliding_windows).
     
     #TODO 2024-08-07 16:12: - [ ] Observing inconsistent values:
         a_time_bin_container: neuropy.utils.mixins.binning_helpers.BinningContainer
@@ -235,7 +238,10 @@ class BinningContainer(HDF_SerializationMixin, AttrsBasedClassHelperMixin):
     
     edge_info: BinningInfo = serialized_field(is_computable=True, repr=True)
     center_info: BinningInfo = serialized_field(is_computable=False, repr=True)
-    
+    window_start_edges: Optional[NDArray] = serialized_field(default=None, repr=array_values_preview_repr, is_computable=True, metadata={'shape':('num_bins',)})
+    window_stop_edges: Optional[NDArray] = serialized_field(default=None, repr=array_values_preview_repr, is_computable=True, metadata={'shape':('num_bins',)})
+    slideby: Optional[float] = serialized_field(default=None, repr=True, is_computable=False)
+
     @property
     def num_bins(self) -> int:
         return self.center_info.num_bins
@@ -244,17 +250,26 @@ class BinningContainer(HDF_SerializationMixin, AttrsBasedClassHelperMixin):
     @property
     def left_edges(self) -> NDArray:
         """ the left edges of the bins. len(right_edges) == len(centers) """
+        if self.window_start_edges is not None:
+            return self.window_start_edges
         return self.centers - (self.center_info.step/2.0)
 
     @property
     def right_edges(self) -> NDArray:
         """ the right edges of the bins. len(right_edges) == len(centers) """
+        if self.window_stop_edges is not None:
+            return self.window_stop_edges
         return self.centers + (self.center_info.step/2.0)
 
-        
-    
 
-    def __init__(self, edges: Optional[NDArray]=None, centers: Optional[NDArray]=None, edge_info: Optional[BinningInfo]=None, center_info: Optional[BinningInfo]=None):
+    def get_sliding_window_intervals(self) -> Optional[Tuple[NDArray, NDArray]]:
+        """If built from sliding windows, returns (window_start_edges, window_stop_edges); else None."""
+        if self.window_start_edges is None:
+            return None
+        return (self.window_start_edges, self.window_stop_edges)
+
+    
+    def __init__(self, edges: Optional[NDArray]=None, centers: Optional[NDArray]=None, edge_info: Optional[BinningInfo]=None, center_info: Optional[BinningInfo]=None, window_start_edges: Optional[NDArray]=None, window_stop_edges: Optional[NDArray]=None, slideby: Optional[float]=None):
         super(BinningContainer, self).__init__()
         assert (edges is not None) or (centers is not None) # Require either centers or edges to be provided
         if edges is not None:
@@ -279,7 +294,38 @@ class BinningContainer(HDF_SerializationMixin, AttrsBasedClassHelperMixin):
             self.center_info = center_info
         else:
             self.center_info = BinningContainer.build_center_binning_info(self.centers, variable_extents=self.edge_info.variable_extents)
-            
+
+        self.window_start_edges = None if window_start_edges is None else np.asarray(window_start_edges)
+        self.window_stop_edges = None if window_stop_edges is None else np.asarray(window_stop_edges)
+        self.slideby = None if slideby is None else float(slideby)
+        if self.window_start_edges is not None:
+            assert self.window_stop_edges is not None, "window_stop_edges required when window_start_edges is set"
+            assert len(self.window_start_edges) == len(self.window_stop_edges) == len(self.centers), "sliding window edges must match centers length"
+
+
+    @classmethod
+    def from_sliding_windows(cls, window_start_edges: NDArray, window_stop_edges: NDArray, epoch_variable_extents: Tuple[float, float], window_width: float, hop: float) -> "BinningContainer":
+        """Build a binning container for overlapping temporal windows; per-window [start, stop) in parallel arrays."""
+        window_start_edges = np.asarray(window_start_edges)
+        window_stop_edges = np.asarray(window_stop_edges)
+        assert len(window_start_edges) == len(window_stop_edges)
+        centers = (window_start_edges + window_stop_edges) / 2.0
+        n = len(centers)
+        edges_summary = np.array([epoch_variable_extents[0], epoch_variable_extents[1]])
+        edge_info = BinningInfo(variable_extents=(float(epoch_variable_extents[0]), float(epoch_variable_extents[1])), step=float(window_width), num_bins=2)
+        center_info = BinningInfo(variable_extents=(float(epoch_variable_extents[0]), float(epoch_variable_extents[1])), step=float(hop), num_bins=n)
+        return cls(edges=edges_summary, centers=centers, edge_info=edge_info, center_info=center_info, window_start_edges=window_start_edges, window_stop_edges=window_stop_edges, slideby=float(hop))
+
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        if 'window_start_edges' not in self.__dict__:
+            self.window_start_edges = None
+        if 'window_stop_edges' not in self.__dict__:
+            self.window_stop_edges = None
+        if 'slideby' not in self.__dict__:
+            self.slideby = None
+
             
     @classmethod
     def build_edge_binning_info(cls, edges: NDArray) -> BinningInfo:
@@ -358,7 +404,8 @@ class BinningContainer(HDF_SerializationMixin, AttrsBasedClassHelperMixin):
         BinningContainer(edges=shape=(3,) - [42.65807735896669, 42.68307735896669, ..., 42.70807735896669],
             centers=shape=(2,) - [42.670577358966696, 42.69557735896669],
             edge_info=BinningInfo(variable_extents=(42.65807735896669, 42.690456222509965), step=0.025, num_bins=3, bin_indicies=shape=(3,)),
-            center_info=BinningInfo(variable_extents=(42.65807735896669, 42.690456222509965), step=0.024999999999991473, num_bins=2, bin_indicies=shape=(2,)))
+            center_info=BinningInfo(variable_extents=(42.65807735896669, 42.690456222509965), step=0.024999999999991473, num_bins=2, bin_indicies=shape=(2,)),
+            slideby=None)
         ```
 
         """
@@ -374,7 +421,8 @@ class BinningContainer(HDF_SerializationMixin, AttrsBasedClassHelperMixin):
                 f"    edges={edges_repr},\n"
                 f"    centers={centers_repr},\n"
                 f"    edge_info={edge_info_repr},\n"
-                f"    center_info={center_info_repr}\n"
+                f"    center_info={center_info_repr},\n"
+                f"    slideby={self.slideby!r}\n"
                 f")")
     
 
@@ -431,9 +479,10 @@ def compute_spanning_bins(variable_values, num_bins:int=None, bin_size:float=Non
     elif bin_size is not None:
         ## Binning with Fixed Bin Sizes:
         mode = 'bin_size'
-        xstep = bin_size
-        xbin = np.arange(curr_variable_extents[0], (curr_variable_extents[1] + xstep), xstep, )  # binning of x position
-        # the interval does not include this value, except in some cases where step is not an integer and floating point round-off affects the length of out.
+        xstep = float(bin_size)
+        span = float(curr_variable_extents[1]) - float(curr_variable_extents[0])
+        n_bins = max(1, int(np.ceil((span / xstep) - 1e-9))) if (span > 0.0) else 1    # 2026-11-25 - Worked around float64 rounding issue where epochs constructed from exact integer multiples of bin_size (e.g. single/multi-bin TrainTestSplit) overshoot by +1 ULP and produce a phantom extra bin
+        xbin = float(curr_variable_extents[0]) + (np.arange(n_bins + 1, dtype=float) * xstep)  # float-safe integer-multiple bin edges (no +1 ULP overshoot)
         xnum_bins = len(xbin)
         
     else:
@@ -647,7 +696,7 @@ class BinnedPositionsMixin(GridBinDebuggableMixin):
     
 
 
-def bin_pos_nD(x: NDArray, y: NDArray, num_bins=None, bin_size=None):
+def bin_pos_nD(x: NDArray, y: NDArray = None, num_bins=None, bin_size=None, z: NDArray = None):
         """ Spatially bins the provided x and y vectors into position bins based on either the specified num_bins or the specified bin_size
         Usage:
             ## Binning with Fixed Number of Bins:    
@@ -667,6 +716,7 @@ def bin_pos_nD(x: NDArray, y: NDArray, num_bins=None, bin_size=None):
         assert (num_bins is not None) or (bin_size is not None), 'You must specify either the num_bins XOR the bin_size.'
         
         bin_info_out_dict = dict()
+        ybin, zbin = None, None
         
         if num_bins is not None:
             ## Binning with Fixed Number of Bins:
@@ -679,7 +729,10 @@ def bin_pos_nD(x: NDArray, y: NDArray, num_bins=None, bin_size=None):
 
             if y is not None:
                 ynum_bins = num_bins[1]
-                ybin, ystep = np.linspace(np.nanmin(y), np.nanmax(y), num=ynum_bins, retstep=True)  # binning of y position       
+                ybin, ystep = np.linspace(np.nanmin(y), np.nanmax(y), num=ynum_bins, retstep=True)  # binning of y position
+            if z is not None:
+                znum_bins = num_bins[2] if len(num_bins) > 2 else num_bins[-1]
+                zbin, zstep = np.linspace(np.nanmin(z), np.nanmax(z), num=znum_bins, retstep=True)
                 
         elif bin_size is not None:
             ## Binning with Fixed Bin Sizes:
@@ -696,6 +749,10 @@ def bin_pos_nD(x: NDArray, y: NDArray, num_bins=None, bin_size=None):
                 ystep = bin_size[1]
                 ybin = np.arange(np.nanmin(y), (np.nanmax(y) + ystep), ystep)  # binning of y position
                 ynum_bins = len(ybin)
+            if z is not None:
+                zstep = bin_size[2] if len(bin_size) > 2 else bin_size[-1]
+                zbin = np.arange(np.nanmin(z), (np.nanmax(z) + zstep), zstep)
+                znum_bins = len(zbin)
                 
         # print('xbin: {}'.format(xbin))
         # print('ybin: {}'.format(ybin))
@@ -705,8 +762,14 @@ def bin_pos_nD(x: NDArray, y: NDArray, num_bins=None, bin_size=None):
             bin_info_out_dict['ystep'], bin_info_out_dict['ynum_bins'] = ystep, ynum_bins
         else:
             ybin = None
-            
-        return xbin, ybin, bin_info_out_dict # {'mode':mode, 'xstep':xstep, 'ystep':ystep, 'xnum_bins':xnum_bins, 'ynum_bins':ynum_bins}
+        if z is not None:
+            bin_info_out_dict['zstep'], bin_info_out_dict['znum_bins'] = zstep, znum_bins
+        else:
+            zbin = None
+
+        if z is not None:
+            return xbin, ybin, zbin, bin_info_out_dict
+        return xbin, ybin, bin_info_out_dict
 
 
 def safe_limit_num_grid_bin_values(fixed_grid_bin_bounds: Tuple[Tuple[float, float], Tuple[float, float]], desired_grid_bin_sizes: Tuple[float, float], max_allowed_num_bins: Optional[Tuple[int, int]]=None, debug_print:bool=True) -> Tuple[Tuple[float, float], Tuple[int, int]]:
@@ -864,6 +927,58 @@ def build_df_discretized_binned_position_columns(active_df, bin_values=(None, No
         updated_combined_bin_infos['ynum_bins'] = None
         
     return active_df, updated_bin_values, updated_combined_bin_infos
+
+
+class BinnedPositionComputingMixin:
+    """ 
+        from neuropy.utils.mixins.binning_helpers import BinnedPositionComputingMixin
+
+    """
+    @classmethod
+    def perform_add_binned_position_columns(cls, pos_df: pd.DataFrame, xbin_edges=None, ybin_edges=None, active_computation_config=None, debug_print:bool=False, **kwargs) -> pd.DataFrame:
+        """ adds a one or more binned position columns (depending on whether 2D position is available) - given the `xbin_edges` and (optionally `ybin_edges`) or a `active_computation_config` config provided 
+        
+        PURE: does not modify `pos_df`, returns a copy
+        
+        `active_computation_config` is not used/needed if the appropriate xbin_edges/ybin_edges are provided.
+        
+        Internally uses: `build_df_discretized_binned_position_columns`
+        
+        """
+        from neuropy.utils.mixins.binning_helpers import build_df_discretized_binned_position_columns # for perform_time_range_computation only
+        
+        pos_df = deepcopy(pos_df) ## does not modify pos_df
+        
+        if 'y' not in pos_df.columns:
+            # Assume 1D:
+            ndim = 1
+            pos_col_names = kwargs.pop('position_column_names', ('x',))
+            binned_col_names = kwargs.pop('binned_column_names', ('binned_x',))
+            bin_values = (xbin_edges,)
+        else:
+            # otherwise assume 2D:
+            ndim = 2
+            pos_col_names = kwargs.pop('position_column_names', ('x', 'y'))
+            binned_col_names = kwargs.pop('binned_column_names', ('binned_x', 'binned_y'))
+            bin_values = (xbin_edges, ybin_edges)
+
+        # bin the dataframe's x and y positions into bins, with binned_x and binned_y containing the index of the bin that the given position is contained within.
+        pos_df, out_bins, bin_info = build_df_discretized_binned_position_columns(pos_df, bin_values=bin_values, position_column_names=pos_col_names, binned_column_names=binned_col_names, active_computation_config=active_computation_config, force_recompute=kwargs.pop('force_recompute', False), debug_print=debug_print)
+
+        ## update metadata:
+        pos_df.metadata.metadata.update({'bin_info': bin_info, 'pos_binned_cols_dict': dict(zip(binned_col_names, out_bins))})
+        
+        return pos_df
+
+    
+    def adding_binned_position_columns(self, xbin_edges=None, ybin_edges=None, active_computation_config=None, debug_print:bool=False, **kwargs) -> pd.DataFrame:
+        """ adds a one or more binned position columns (depending on whether 2D position is available) - given the `xbin_edges` and (optionally `ybin_edges`) or a `active_computation_config` config provided 
+        `active_computation_config` is not used/needed if the appropriate xbin_edges/ybin_edges are provided.
+        Internally uses: `cls.perform_add_binned_position_columns(...)`
+        """
+        self.df = self.perform_add_binned_position_columns(pos_df=self.df, xbin_edges=xbin_edges, ybin_edges=ybin_edges, active_computation_config=active_computation_config, debug_print=debug_print, **kwargs)
+        return self.df
+
 
 
 ## Transition Matrix Computations

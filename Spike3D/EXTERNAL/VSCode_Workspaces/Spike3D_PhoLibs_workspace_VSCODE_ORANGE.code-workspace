@@ -15,6 +15,15 @@
         {
             "name": "neuropy",
             "path": "../../../NeuroPy/neuropy"
+        },
+        {
+            "path": "C:/Users/pho/repos/PhoGlobusHelpers"
+        },
+        {
+            "path": "E:/Dropbox (Personal)/Active/Kamran Diba Lab/Pho-Kamran-Meetings/Pho Diba Paper 2023"
+        },
+        {
+            "path": "C:/Users/pho/repos/matlab-to-neuropy-exporter"
         }
     ],
     "settings": {
@@ -395,8 +404,8 @@
     "jupyter-cell-tags.jupyterEnhancements.kernel.pythonPath": "H:\\TEMP\\Spike3DEnv_ExploreUpgrade\\Spike3DWorkEnv\\Spike3D\\.venv\\Scripts\\python.exe",
     "jupyter-cell-tags.jupyterEnhancements.outerBorder.enable": false,
     "jupyter-cell-tags.jupyterEnhancements.outerBorder.persist": false,
-    "jupyter-cell-tags.scrollbarDecorators.enabled": false,
     "jupyter-cell-tags.tagSortOrder": "creation-date",
+    "jupyter-cell-tags.features.scrollbarDecorators": false,
     },
     "tasks": {
         "version": "2.0.0",

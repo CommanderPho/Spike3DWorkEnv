@@ -5,7 +5,7 @@ from attrs import define, field, Factory, fields, filters, asdict, astuple
 import h5py
 import time
 import matplotlib.pyplot as plt
-from typing import Dict, List, Tuple, Optional, Callable, Union, Any
+from typing import Dict, List, Tuple, Sequence, Optional, Callable, Union, Any
 from typing_extensions import TypeAlias
 import nptyping as ND
 from nptyping import NDArray
@@ -16,6 +16,7 @@ import pandas as pd
 from scipy.ndimage import gaussian_filter, gaussian_filter1d, interpolation
 from neuropy.core.epoch import Epoch, ensure_dataframe
 from neuropy.core.neurons import Neurons
+from neuropy.core.neuron_identities import NeuronExtendedIdentity
 from neuropy.core.position import Position
 from neuropy.core.ratemap import Ratemap
 from neuropy.core.flattened_spiketrains import SpikesAccessor # allows placefields to be sliced by neuron ids
@@ -87,12 +88,16 @@ class PlacefieldComputationParameters(SimplePrintable, KeypathsAccessibleMixin, 
         self.speed_thresh = speed_thresh
         if not isinstance(grid_bin, (tuple, list)):
             grid_bin = (grid_bin, grid_bin) # make it into a 2 element tuple
+        elif len(grid_bin) == 1:
+            grid_bin = (grid_bin[0], grid_bin[0])
         self.grid_bin = grid_bin
-        if not isinstance(grid_bin_bounds, (tuple, list)):
+        if grid_bin_bounds is not None and not isinstance(grid_bin_bounds, (tuple, list)):
             grid_bin_bounds = (grid_bin_bounds, grid_bin_bounds) # make it into a 2 element tuple
         self.grid_bin_bounds = grid_bin_bounds
         if not isinstance(smooth, (tuple, list)):
             smooth = (smooth, smooth) # make it into a 2 element tuple
+        elif len(smooth) == 1:
+            smooth = (smooth, smooth)
         self.smooth = smooth
         self.frate_thresh = frate_thresh
         self.is_directional = is_directional
@@ -116,7 +121,7 @@ class PlacefieldComputationParameters(SimplePrintable, KeypathsAccessibleMixin, 
         It seems like even in 1D it's supposed to be returning a tuple (xmin, xmax), and not a float. 	
             
         """
-        if np.isscalar(self.grid_bin_bounds):
+        if self.grid_bin_bounds is None or np.isscalar(self.grid_bin_bounds):
             return self.grid_bin_bounds
         else:
             return self.grid_bin_bounds[0]
@@ -243,7 +248,9 @@ class PlacefieldComputationParameters(SimplePrintable, KeypathsAccessibleMixin, 
 
     
     @classmethod
-    def compute_grid_bin_bounds(cls, x, y):
+    def compute_grid_bin_bounds(cls, x, y, z=None):
+        if z is not None:
+            return compute_grid_bin_bounds(x, y, z)
         return compute_grid_bin_bounds(x, y)
 
 
@@ -271,6 +278,74 @@ def _normalized_occupancy(raw_occupancy, position_srate=None):
     normalized_occupancy = raw_occupancy / (np.nansum(raw_occupancy) + 1e-16) # the normalized occupancy determines the relative number of samples spent in each bin
 
     return seconds_occupancy, normalized_occupancy
+
+
+# @function_attributes(short_name=None, tags=['working', 'angular', 'head_dir_angle_binned'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2025-02-21 00:48', related_items=[])
+def compute_3d_angular_occupancy_map(df: pd.DataFrame, n_x_bins: int, n_y_bins: int, n_dir_bins: int = 8) -> Tuple[NDArray, Dict]:
+    """Creates a 3D (binned_x, binned_y, binned_angle) occupancy map with fixed dimensions regardless of observed data
+    
+    Args:
+        df (pd.DataFrame): DataFrame with binned columns
+        n_x_bins (int): Number of x position bins
+        n_y_bins (int): Number of y position bins
+        n_dir_bins (int): Number of head direction bins
+        
+    Usage:
+        from neuropy.analyses.placefields import compute_3d_angular_occupancy_map
+        # 1. Compute the 3D occupancy map
+        
+
+        ## INPUTS: global_pf2D
+
+        xbin_edges = global_pf2D.xbin
+        ybin_edges = global_pf2D.ybin
+        # Create evenly spaced bin edges from 0 to 360
+        n_dir_bins: int = 8
+        angle_dir_bin_edges = np.linspace(0, 360, n_dir_bins + 1)
+
+        n_xbins: int = len(xbin_edges) - 1
+        n_ybins: int = len(ybin_edges) - 1
+        n_dir_bins: int = len(angle_dir_bin_edges) - 1
+
+        print(f'n_xbins: {n_xbins}, n_ybins: {n_ybins}, n_dir_bins: {n_dir_bins}')
+
+        # Use pd.cut with the explicit bin edges
+        global_pos_df['head_dir_angle_binned'] = pd.cut(global_pos_df['approx_head_dir_degrees'], bins=angle_dir_bin_edges, labels=False, include_lowest=True)
+        global_pos_df = global_pos_df.position.adding_binned_position_columns(xbin_edges=xbin_edges, ybin_edges=ybin_edges)
+        global_pos_df = global_pos_df.dropna(axis='index', subset=['binned_x', 'binned_y', 'head_dir_angle_binned'])
+        global_pos_df
+
+        
+        # occupancy_map, bin_counts = compute_3d_angular_occupancy_map(global_pos_df)
+
+        occupancy_map, bin_counts = compute_3d_angular_occupancy_map(global_pos_df, n_x_bins=n_xbins, n_y_bins=n_ybins, n_dir_bins=n_dir_bins)
+
+        # Print the shape and counts
+        print(f"Occupancy map shape: {occupancy_map.shape}")
+        print(f"Unique bins per dimension: {bin_counts}")
+
+    History:
+        2026-06-19 12:32pm - from `compute_3d_occupancy_map` -> `compute_3d_angular_occupancy_map`
+
+
+    """
+    # Create all possible combinations
+    x_bins = range(n_x_bins)
+    y_bins = range(n_y_bins)
+    dir_bins = range(n_dir_bins)
+    
+    # Use crosstab with specific bins to force output size
+    occupancy_map = pd.crosstab(
+        index=[df['binned_x'], df['binned_y']], 
+        columns=df['head_dir_angle_binned'],
+        dropna=False  # Keep all combinations
+    ).reindex(
+        index=pd.MultiIndex.from_product([x_bins, y_bins]),
+        columns=dir_bins,
+        fill_value=0  # Fill missing combinations with 0
+    ).values.reshape(n_x_bins, n_y_bins, n_dir_bins)
+    
+    return occupancy_map, {'x': n_x_bins, 'y': n_y_bins, 'dir': n_dir_bins}
 
 
 
@@ -471,6 +546,11 @@ class PfnDMixin(SimplePrintable):
         return fig_use
 
 
+
+
+# ==================================================================================================================================================================================================================================================================================== #
+# Dimension (1D, 2D position) specific overrides                                                                                                                                                                                                                                       #
+# ==================================================================================================================================================================================================================================================================================== #
 class Pf1D(PfnConfigMixin, PfnDMixin):
 
     @staticmethod
@@ -707,7 +787,64 @@ class MissingGridBinBoundsError(Exception):
     # this can be done by either binning (lumping close position points together based on a standardized grid), neighborhooding, or continuous smearing.
 
 from neuropy.utils.mixins.time_slicing import TimeColumnAliasesProtocol
-        
+
+
+def _qclu_values_aligned_to_neuron_ids(neuron_ids: NDArray, neuron_extended_ids=None, spikes_df: Optional[pd.DataFrame] = None) -> NDArray:
+    """ One qclu value per ratemap neuron, in `neuron_ids` order.
+
+    Uses `neuron_extended_ids` when its aclus already match `neuron_ids`. Otherwise maps `spikes_df['qclu']` by aclu.
+    """
+    neuron_ids = np.asarray(neuron_ids)
+    if (neuron_extended_ids is not None) and (len(neuron_extended_ids) == len(neuron_ids)):
+        extended_aclus = np.asarray([getattr(an_identity, 'aclu', getattr(an_identity, 'id', np.nan)) for an_identity in neuron_extended_ids])
+        if np.array_equal(extended_aclus, neuron_ids):
+            extended_qclu = [getattr(an_identity, 'qclu', np.nan) for an_identity in neuron_extended_ids]
+            return pd.to_numeric(pd.Series(extended_qclu), errors='coerce').to_numpy(dtype=float)
+
+    if spikes_df is None:
+        raise ValueError("qclu filter requires neuron_extended_ids aligned to neuron_ids, or a spikes_df with a 'qclu' column")
+    if 'qclu' not in spikes_df.columns:
+        raise ValueError(f"spikes_df is missing the 'qclu' column. columns: {list(spikes_df.columns)}")
+    if 'aclu' not in spikes_df.columns:
+        raise ValueError(f"spikes_df is missing the 'aclu' column. columns: {list(spikes_df.columns)}")
+
+    pair_df = spikes_df.loc[:, ['aclu', 'qclu']].copy()
+    pair_df['qclu_numeric'] = pd.to_numeric(pair_df['qclu'], errors='coerce')
+    distinct_qclu_counts = pair_df.groupby('aclu', sort=False)['qclu_numeric'].nunique(dropna=False)
+    conflicting_aclus = distinct_qclu_counts[distinct_qclu_counts > 1].index.to_numpy()
+    if len(conflicting_aclus) > 0:
+        raise ValueError(f"aclus have more than one distinct qclu: {conflicting_aclus.tolist()}")
+    qclu_by_aclu = pair_df.groupby('aclu', sort=False)['qclu_numeric'].first()
+    qclu_lookup = {an_aclu: a_qclu for an_aclu, a_qclu in zip(qclu_by_aclu.index.to_numpy(), qclu_by_aclu.to_numpy())}
+    aligned_qclu = np.array([qclu_lookup.get(an_aclu, np.nan) for an_aclu in neuron_ids], dtype=float)
+    return aligned_qclu
+
+
+def filter_neuron_ids_by_frate_and_qclu(neuron_ids, peak_frate_Hz, minimum_inclusion_fr_Hz: Optional[float] = None, included_qclu_values: Optional[List] = None, neuron_extended_ids=None, spikes_df: Optional[pd.DataFrame] = None) -> NDArray:
+    """ Keeps ratemap neuron_ids whose unsmoothed peak firing rate and qclu pass the inclusion cuts. Returned ids stay in ratemap order.
+
+    `minimum_inclusion_fr_Hz` of None or <= 0 leaves the rate cut off.
+    When `included_qclu_values` is set, NaN qclu and the -1 missing-qclu sentinel are excluded.
+    qclu [6, 7] are the double-field clusters callers typically exclude.
+    """
+    neuron_ids = np.asarray(neuron_ids)
+    peak_frate_Hz = np.asarray(peak_frate_Hz, dtype=float)
+    if neuron_ids.ndim > 1:
+        neuron_ids = neuron_ids.reshape(-1)
+    if peak_frate_Hz.ndim > 1:
+        peak_frate_Hz = peak_frate_Hz.reshape(-1)
+    if peak_frate_Hz.shape[0] != neuron_ids.shape[0]:
+        raise ValueError(f"peak_frate_Hz length {peak_frate_Hz.shape[0]} != neuron_ids length {neuron_ids.shape[0]}")
+
+    keep = np.ones(neuron_ids.shape[0], dtype=bool)
+    if (minimum_inclusion_fr_Hz is not None) and (minimum_inclusion_fr_Hz > 0.0):
+        keep &= np.isfinite(peak_frate_Hz) & (peak_frate_Hz >= minimum_inclusion_fr_Hz)
+    if included_qclu_values is not None:
+        qclu = _qclu_values_aligned_to_neuron_ids(neuron_ids, neuron_extended_ids=neuron_extended_ids, spikes_df=spikes_df)
+        keep &= np.isfinite(qclu) & np.isin(qclu, included_qclu_values) # drop [6, 7], which are said to have double fields - 80 remain
+    return neuron_ids[keep]
+
+
 @define(slots=False)
 class PfND(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLocationRepresentingMixin, PeakLocationRepresentingMixin, NeuronUnitSlicableObjectProtocol, BinnedPositionsMixin, PfnConfigMixin, PfnDMixin, PfnDPlottingMixin):
     """Represents a collection of placefields over binned,  N-dimensional space. 
@@ -806,8 +943,8 @@ class PfND(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLocationRepresent
 
         target_time_variable_name: str = deepcopy(spk_df.spikes.time_variable_name)
         if target_time_variable_name not in spk_df.columns:    
-            # t_col_name: str = TimeColumnAliasesProtocol.find_first_extant_suitable_columns_name(spk_df, col_connonical_name=target_time_variable_name, required_columns_synonym_dict={target_time_variable_name:{'t','t_seconds',"t_rel_seconds"}}, should_raise_exception_on_fail=False)
-            spk_df = TimeColumnAliasesProtocol.renaming_synonym_columns_if_needed(spk_df, required_columns_synonym_dict={target_time_variable_name:{'t','t_seconds',"t_rel_seconds"}}) #.drop_duplicates(column='t_rel_seconds', inplace=False)
+            # t_col_name: str = TimeColumnAliasesProtocol.find_first_extant_suitable_columns_name(spk_df, col_connonical_name=target_time_variable_name, required_columns_synonym_dict={target_time_variable_name:["t_rel_seconds", 't_seconds', 't']}, should_raise_exception_on_fail=False)
+            spk_df = TimeColumnAliasesProtocol.renaming_synonym_columns_if_needed(spk_df, required_columns_synonym_dict={target_time_variable_name:["t_rel_seconds", 't_seconds', 't']}) #.drop_duplicates(column='t_rel_seconds', inplace=False)
             assert target_time_variable_name in spk_df.columns, f"target t col name ('{target_time_variable_name}') still not in list(spk_df.columns): {list(spk_df.columns)}"
 
         # filtering: _________________________________________________________________________________________________________ #
@@ -823,9 +960,10 @@ class PfND(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLocationRepresent
 
         # drop positions with either X or Y NA values:
 
-        if (self.ndim > 1):
+        if (self.ndim >= 3):
+            pos_non_NA_column_labels = ['x', 'y', 'z']
+        elif (self.ndim > 1):
             pos_non_NA_column_labels = ['x','y']
-            #TODO 2025-09-19 06:08: - [ ] Needs 3D ('z') added?
         else:
             pos_non_NA_column_labels = ['x']
 
@@ -845,7 +983,7 @@ class PfND(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLocationRepresent
         if use_modern_speed_threshold_filtering_preserving_occupancy:
             # 2023-11-14 - Modern Occupancy-safe speed filtering:
             epochs_df = deepcopy(epochs.to_dataframe())
-            speed_filtered_epochs_df = PfND.filtered_by_speed(epochs_df, position_df=self._filtered_pos_df, speed_thresh=self.config.speed_thresh, speed_column_override_name=speed_column_name, debug_print=False)
+            speed_filtered_epochs_df = PfND.filtered_by_speed(epochs_df, position_df=self._filtered_pos_df, minimum_speed_thresh=self.config.speed_thresh, speed_column_override_name=speed_column_name, debug_print=False)
             if speed_filtered_epochs_df is not None:
                 # filter the spikes_df:
                 self._filtered_spikes_df = spk_df.spikes.time_sliced(speed_filtered_epochs_df.epochs.starts, speed_filtered_epochs_df.epochs.stops)
@@ -888,7 +1026,20 @@ class PfND(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLocationRepresent
         # Uses `self.config.grid_bin_bounds` and `self.config.grid_bin` if it exists to determine proper self.xbin, self,ybin, self.bin_info
         
         # 2022-12-09 - We want to be able to have both long/short track placefields have the same bins.
-        if (self.ndim > 1):
+        if (self.ndim == 3):
+            if self.config.grid_bin_bounds is None:
+                raise NotImplementedError(f'thrown by Pho Hale on 2025-02-12 to ensure the correct grid_bin_bounds is always retrieved and used.')
+            else:
+                if len(self.config.grid_bin_bounds) < 3 or any(a_bound is None for a_bound in self.config.grid_bin_bounds[:3]):
+                    print(f'WARN: computing pf3D with incomplete grid_bin_bounds: {self.config.grid_bin_bounds}. Recomputing from positions.')
+                    grid_bin_bounds = PlacefieldComputationParameters.compute_grid_bin_bounds(self.filtered_pos_df.x.to_numpy(), self.filtered_pos_df.y.to_numpy(), self.filtered_pos_df.z.to_numpy())
+                else:
+                    if debug_print:
+                        print(f'using self.config.grid_bin_bounds: {self.config.grid_bin_bounds}')
+                    grid_bin_bounds = self.config.grid_bin_bounds
+            x_range, y_range, z_range = grid_bin_bounds[:3]
+            self.xbin, self.ybin, self.zbin, self.bin_info = PfND._bin_pos_nD(x_range, y_range, z=z_range, bin_size=self.config.grid_bin)
+        elif (self.ndim > 1):
             if self.config.grid_bin_bounds is None:
                 raise NotImplementedError(f'thrown by Pho Hale on 2025-02-12 to ensure the correct grid_bin_bounds is always retrieved and used.')
                 # grid_bin_bounds = PlacefieldComputationParameters.compute_grid_bin_bounds(self.filtered_pos_df.x.to_numpy(), self.filtered_pos_df.y.to_numpy())
@@ -931,12 +1082,15 @@ class PfND(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLocationRepresent
             x_range = grid_bin_bounds_1D
             self.xbin, self.ybin, self.bin_info = PfND._bin_pos_nD(x_range, None, bin_size=self.config.grid_bin) # bin_size mode
 
-        ## Adds the 'binned_x' (and if 2D 'binned_y') columns to the position dataframe:
+        ## Adds the 'binned_x' (and if 2D 'binned_y', if 3D 'binned_z') columns to the position dataframe:
         if 'binned_x' not in self._filtered_pos_df.columns:
-            self._filtered_pos_df, _, _, _ = PfND.build_position_df_discretized_binned_positions(self._filtered_pos_df, self.config, xbin_values=self.xbin, ybin_values=self.ybin, debug_print=False)
+            if self.ndim == 3:
+                self._filtered_pos_df, _, _, _, _ = PfND.build_position_df_discretized_binned_positions(self._filtered_pos_df, self.config, xbin_values=self.xbin, ybin_values=self.ybin, zbin_values=self.zbin, debug_print=False)
+            else:
+                self._filtered_pos_df, _, _, _ = PfND.build_position_df_discretized_binned_positions(self._filtered_pos_df, self.config, xbin_values=self.xbin, ybin_values=self.ybin, debug_print=False)
 
 
-    def compute(self):
+    def compute(self, exact_neuron_ids: Optional[NDArray] = None, exact_neuron_extended_ids: Optional[Sequence] = None):
         """ actually compute the placefields after self.setup(...) is complete.
 
 
@@ -960,7 +1114,14 @@ class PfND(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLocationRepresent
             smooth_occupancy_map = (0.0, 0.0)
         else:
             smooth_occupancy_map = self.config.smooth
-        if (self.ndim > 1):
+        if self.ndim == 3:
+            smooth_3d = tuple(smooth_occupancy_map)
+            if len(smooth_3d) < 3:
+                smooth_3d = (smooth_3d + (smooth_3d[-1],))[:3]
+            pos_xyz = np.column_stack([self.x, self.y, self.filtered_pos_df.z.to_numpy()])
+            bins = [self.xbin, self.ybin, self.zbin]
+            occupancy, unsmoothed_occupancy, _edges = PlacefieldND._compute_occupancy(pos_xyz, bins, self.position_srate, smooth_3d)
+        elif (self.ndim > 1):
             occupancy, unsmoothed_occupancy, xedges, yedges = Pf2D._compute_occupancy(self.x, self.y, self.xbin, self.ybin, self.position_srate, smooth_occupancy_map)
         else:
             occupancy, unsmoothed_occupancy, xedges = Pf1D._compute_occupancy(self.x, self.xbin, self.position_srate, smooth_occupancy_map[0])
@@ -968,24 +1129,41 @@ class PfND(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLocationRepresent
         # Output lists, for compatibility with Pf1D and Pf2D:
         spk_pos, spk_t, spikes_maps, tuning_maps, unsmoothed_tuning_maps = [], [], [], [], []
 
-        # Once filtering and binning is done, apply the grouping:
-        # Group by the aclu (cluster indicator) column
-        cell_grouped_spikes_df = self.filtered_spikes_df.groupby(['aclu'])
-        cell_spikes_dfs = [cell_grouped_spikes_df.get_group(a_neuron_id) for a_neuron_id in self.filtered_spikes_df.spikes.neuron_ids] # a list of dataframes for each neuron_id
+        if exact_neuron_ids is not None:
+            target_neuron_ids = np.atleast_1d(np.asarray(exact_neuron_ids))
+            if (self._filtered_spikes_df is not None) and ('aclu' in self._filtered_spikes_df.columns):
+                self._filtered_spikes_df = self._filtered_spikes_df[np.isin(self._filtered_spikes_df['aclu'].to_numpy(), target_neuron_ids)]
+            time_col_name: str = self.filtered_spikes_df.spikes.time_variable_name
+            grouped_by_aclu = {a_nid: grp for a_nid, grp in self.filtered_spikes_df.groupby('aclu')} if (len(self.filtered_spikes_df) > 0) else {}
+            cell_spike_times_list = [grouped_by_aclu[a_neuron_id][time_col_name].to_numpy() if (a_neuron_id in grouped_by_aclu) else np.empty((0,), dtype=float) for a_neuron_id in target_neuron_ids]
+        else:
+            # Once filtering and binning is done, apply the grouping:
+            # Group by the aclu (cluster indicator) column
+            cell_grouped_spikes_df = self.filtered_spikes_df.groupby(['aclu'])
+            cell_spikes_dfs = [cell_grouped_spikes_df.get_group(a_neuron_id) for a_neuron_id in self.filtered_spikes_df.spikes.neuron_ids] # a list of dataframes for each neuron_id
+            cell_spike_times_list = [cell_df[self.filtered_spikes_df.spikes.time_variable_name].to_numpy() for cell_df in cell_spikes_dfs]
 
         # NOTE: regardless of whether should_smooth_final_tuning_map is true or not, we must pass in the actual smooth value to the _compute_tuning_map(...) function so it can choose to filter its firing map or not. Only if should_smooth_final_tuning_map is enabled will the final product be smoothed.
 
         # re-interpolate given the updated spks
-        for cell_df in cell_spikes_dfs:
+        for cell_spike_times in cell_spike_times_list:
             # cell_spike_times = cell_df[spikes_df.spikes.time_variable_name].to_numpy()
-            cell_spike_times = cell_df[self.filtered_spikes_df.spikes.time_variable_name].to_numpy()
-            spk_x = np.interp(cell_spike_times, self.t, self.x) # TODO: shouldn't we already have interpolated spike times for all spikes in the dataframe?
+            spk_x = np.interp(cell_spike_times, self.t, self.x) if ((len(cell_spike_times) > 0) and (len(self.t) > 0)) else np.empty((0,), dtype=float) # TODO: shouldn't we already have interpolated spike times for all spikes in the dataframe?
 
             # update the dataframe 'x','speed' and 'y' properties:
             # cell_df.loc[:, 'x'] = spk_x
             # cell_df.loc[:, 'speed'] = spk_spd
-            if (self.ndim > 1):
-                spk_y = np.interp(cell_spike_times, self.t, self.y) # TODO: shouldn't we already have interpolated spike times for all spikes in the dataframe?
+            if self.ndim == 3:
+                spk_y = np.interp(cell_spike_times, self.t, self.y) if ((len(cell_spike_times) > 0) and (len(self.t) > 0)) else np.empty((0,), dtype=float)
+                spk_z = np.interp(cell_spike_times, self.t, self.z) if ((len(cell_spike_times) > 0) and (len(self.t) > 0)) else np.empty((0,), dtype=float)
+                spk_pos.append([spk_x, spk_y, spk_z])
+                spikes_xyz = np.column_stack([spk_x, spk_y, spk_z])
+                smooth_3d = tuple(self.config.smooth)
+                if len(smooth_3d) < 3:
+                    smooth_3d = (smooth_3d + (smooth_3d[-1],))[:3]
+                curr_cell_tuning_map, curr_cell_never_smoothed_tuning_map, curr_cell_spikes_map, curr_cell_unsmoothed_spikes_map = PlacefieldND._compute_tuning_map(spikes_xyz, [self.xbin, self.ybin, self.zbin], occupancy, smooth_3d, should_also_return_intermediate_spikes_map=self._save_intermediate_spikes_maps)
+            elif (self.ndim > 1):
+                spk_y = np.interp(cell_spike_times, self.t, self.y) if ((len(cell_spike_times) > 0) and (len(self.t) > 0)) else np.empty((0,), dtype=float) # TODO: shouldn't we already have interpolated spike times for all spikes in the dataframe?
                 # cell_df.loc[:, 'y'] = spk_y
                 spk_pos.append([spk_x, spk_y])
                 curr_cell_tuning_map, curr_cell_never_smoothed_tuning_map, curr_cell_spikes_map, curr_cell_unsmoothed_spikes_map = Pf2D._compute_tuning_map(spk_x, spk_y, self.xbin, self.ybin, occupancy, self.config.smooth, should_also_return_intermediate_spikes_map=self._save_intermediate_spikes_maps)
@@ -999,20 +1177,54 @@ class PfND(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLocationRepresent
             tuning_maps.append(curr_cell_tuning_map)
             unsmoothed_tuning_maps.append(curr_cell_never_smoothed_tuning_map)
             spikes_maps.append(curr_cell_spikes_map)
+        ## END for cell_spike_times in cell_spike_times_list...
 
+        if exact_neuron_ids is not None:
+            self._included_thresh_neurons_indx = np.arange(len(target_neuron_ids), dtype=int)
+            self._peak_frate_filter_function = lambda list_to_filter: list_to_filter
+            if len(target_neuron_ids) > 0:
+                filtered_tuning_maps = np.asarray(tuning_maps)
+                filtered_unsmoothed_tuning_maps = np.asarray(unsmoothed_tuning_maps)
+                filtered_spikes_maps = spikes_maps.copy()
+            else:
+                filtered_tuning_maps = np.empty((0, *occupancy.shape), dtype=float)
+                filtered_unsmoothed_tuning_maps = np.empty((0, *occupancy.shape), dtype=float)
+                filtered_spikes_maps = np.empty((0, *occupancy.shape), dtype=float)
+            filtered_neuron_ids = target_neuron_ids.copy()
+            fallback_ext_map = {}
+            if (self.spikes_df is not None) and ('aclu' in self.spikes_df.columns) and (len(self.spikes_df) > 0):
+                for a_nid, an_ext in zip(self.spikes_df.spikes.neuron_ids, self.spikes_df.spikes.neuron_probe_tuple_ids):
+                    fallback_ext_map[a_nid] = an_ext
+                ## END for a_nid, an_ext in zip(self.spikes_df.spikes.neuron_ids, self.spikes_df.spikes.neuron_probe_tuple_ids)...
 
-        # ---- cells with peak frate abouve thresh
-        self._included_thresh_neurons_indx, self._peak_frate_filter_function = PfND._build_peak_frate_filter(tuning_maps, self.config.frate_thresh)
+            if len(self.filtered_spikes_df) > 0:
+                for a_nid, an_ext in zip(self.filtered_spikes_df.spikes.neuron_ids, self.filtered_spikes_df.spikes.neuron_probe_tuple_ids):
+                    fallback_ext_map[a_nid] = an_ext
+                ## END for a_nid, an_ext in zip(self.filtered_spikes_df.spikes.neuron_ids, self.filtered_spikes_df.spikes.neuron_probe_tuple_ids)...
 
-        # there is only one tuning_map per neuron that means the thresh_neurons_indx:
-        filtered_tuning_maps = np.asarray(self._peak_frate_filter_function(tuning_maps.copy()))
-        filtered_unsmoothed_tuning_maps = np.asarray(self._peak_frate_filter_function(unsmoothed_tuning_maps.copy()))
+            if (exact_neuron_extended_ids is not None) and (len(exact_neuron_extended_ids) == len(target_neuron_ids)):
+                filtered_tuple_neuron_ids = [an_ext if (an_ext is not None) else fallback_ext_map.get(a_nid, NeuronExtendedIdentity(-1, -1, int(a_nid), qclu=-1)) for a_nid, an_ext in zip(target_neuron_ids, exact_neuron_extended_ids)]
+            else:
+                filtered_tuple_neuron_ids = [fallback_ext_map.get(a_nid, NeuronExtendedIdentity(-1, -1, int(a_nid), qclu=-1)) for a_nid in target_neuron_ids]
+        else:
+            # ---- cells with peak frate abouve thresh
+            self._included_thresh_neurons_indx, self._peak_frate_filter_function = PfND._build_peak_frate_filter(tuning_maps, self.config.frate_thresh)
 
-        filtered_spikes_maps = self._peak_frate_filter_function(spikes_maps.copy())
-        filtered_neuron_ids = self._peak_frate_filter_function(self.filtered_spikes_df.spikes.neuron_ids) 
-        filtered_tuple_neuron_ids = self._peak_frate_filter_function(self.filtered_spikes_df.spikes.neuron_probe_tuple_ids) # the (shank, probe) tuples corresponding to neuron_ids
+            # there is only one tuning_map per neuron that means the thresh_neurons_indx:
+            filtered_tuning_maps_list = self._peak_frate_filter_function(tuning_maps.copy())
+            filtered_unsmoothed_tuning_maps_list = self._peak_frate_filter_function(unsmoothed_tuning_maps.copy())
+            if len(filtered_tuning_maps_list) > 0:
+                filtered_tuning_maps = np.asarray(filtered_tuning_maps_list)
+                filtered_unsmoothed_tuning_maps = np.asarray(filtered_unsmoothed_tuning_maps_list)
+            else:
+                filtered_tuning_maps = np.empty((0, *occupancy.shape), dtype=float)
+                filtered_unsmoothed_tuning_maps = np.empty((0, *occupancy.shape), dtype=float)
 
-        self._ratemap = Ratemap(filtered_tuning_maps, unsmoothed_tuning_maps=filtered_unsmoothed_tuning_maps, spikes_maps=filtered_spikes_maps, xbin=self.xbin, ybin=self.ybin, neuron_ids=filtered_neuron_ids, occupancy=occupancy, neuron_extended_ids=filtered_tuple_neuron_ids)
+            filtered_spikes_maps = self._peak_frate_filter_function(spikes_maps.copy())
+            filtered_neuron_ids = self._peak_frate_filter_function(self.filtered_spikes_df.spikes.neuron_ids) 
+            filtered_tuple_neuron_ids = self._peak_frate_filter_function(self.filtered_spikes_df.spikes.neuron_probe_tuple_ids) # the (shank, probe) tuples corresponding to neuron_ids
+
+        self._ratemap = Ratemap(filtered_tuning_maps, unsmoothed_tuning_maps=filtered_unsmoothed_tuning_maps, spikes_maps=filtered_spikes_maps, xbin=self.xbin, ybin=self.ybin, zbin=(self.zbin if self.ndim == 3 else None), neuron_ids=filtered_neuron_ids, occupancy=occupancy, neuron_extended_ids=filtered_tuple_neuron_ids)
         self.ratemap_spiketrains = self._peak_frate_filter_function(spk_t)
         self.ratemap_spiketrains_pos = self._peak_frate_filter_function(spk_pos)
 
@@ -1046,6 +1258,16 @@ class PfND(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLocationRepresent
             return self.filtered_pos_df.y.to_numpy()
         else:
             return None
+
+
+    @property
+    def z(self) -> Optional[NDArray]:
+        """The position z property."""
+        if (self.ndim >= 3):
+            return self.filtered_pos_df.z.to_numpy()
+        else:
+            return None
+
     @property
     def speed(self) -> NDArray:
         """The position timestamps property."""
@@ -1061,6 +1283,11 @@ class PfND(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLocationRepresent
     @property
     def ybin_centers(self):
         return self.ybin[:-1] + np.diff(self.ybin) / 2
+
+
+    @property
+    def zbin_centers(self):
+        return self.zbin[:-1] + np.diff(self.zbin) / 2
 
     @property
     def filtered_spikes_df(self):
@@ -1196,7 +1423,9 @@ class PfND(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLocationRepresent
     @property
     def _position_variable_names(self):
         """The names of the position variables as determined by self.ndim."""
-        if (self.ndim > 1):
+        if (self.ndim >= 3):
+            return ['x', 'y', 'z']
+        elif (self.ndim > 1):
             return ['x', 'y']
         else:
             return ['x']
@@ -1206,10 +1435,14 @@ class PfND(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLocationRepresent
         """The neuron INDEXES, NOT IDs (not 'aclu' values) that were included after filtering by frate and etc. """
         return self._included_thresh_neurons_indx ## TODO: these are basically wrong, we should use self.ratemap.neuron_IDs instead!
 
+
     @property
     def included_neuron_IDs(self):
         """The neuron IDs ('aclu' values) that were included after filtering by frate and etc. """
-        return self._filtered_spikes_df.spikes.neuron_ids[self.included_neuron_IDXs] ## TODO: these are basically wrong, we should use self.ratemap.neuron_IDs instead!
+        _ratemap = getattr(self, '_ratemap', None)
+        if (_ratemap is not None) and (getattr(_ratemap, 'neuron_ids', None) is not None):
+            return np.asarray(_ratemap.neuron_ids)
+        return self._filtered_spikes_df.spikes.neuron_ids[self.included_neuron_IDXs] ## fallback for pre-compute PfND or PfND_TimeDependent (where _ratemap is None)
 
     
         
@@ -1227,12 +1460,25 @@ class PfND(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLocationRepresent
         return copy_pf
 
 
-    def replacing_computation_epochs(self, epochs: Union[Epoch, pd.DataFrame]) -> "PfND":
+    def replacing_computation_epochs(self, epochs: Union[Epoch, pd.DataFrame], preserve_source_neuron_IDs: bool = False, _source_neuron_ids: Optional[NDArray] = None) -> "PfND":
         """Implementors return a copy of themselves with their computation epochs replaced by the provided ones. The existing epochs are unrelated and do not need to be related to the new ones.
+            preserve_source_neuron_IDs: when False (default), refilters neuron_ids on the new epochs via self.config.frate_thresh like an initial computation. When True, preserves the exact source neuron_IDs (membership and order).
         """
         new_epochs_obj: Epoch = Epoch(ensure_dataframe(deepcopy(epochs)).epochs.get_valid_df()).get_non_overlapping()
         copy_epoch_replaced_pf1D = deepcopy(self)
-        return PfND(spikes_df=copy_epoch_replaced_pf1D.spikes_df, position=copy_epoch_replaced_pf1D.position, epochs=new_epochs_obj, config=deepcopy(copy_epoch_replaced_pf1D.config), compute_on_init=True)
+        if not preserve_source_neuron_IDs:
+            return PfND(spikes_df=copy_epoch_replaced_pf1D.spikes_df, position=copy_epoch_replaced_pf1D.position, epochs=new_epochs_obj, config=deepcopy(copy_epoch_replaced_pf1D.config), compute_on_init=True)
+        target_ids = np.atleast_1d(np.asarray(_source_neuron_ids)) if (_source_neuron_ids is not None) else np.atleast_1d(np.asarray(copy_epoch_replaced_pf1D.ratemap.neuron_ids))
+        source_ext_map = {}
+        if (getattr(copy_epoch_replaced_pf1D, '_ratemap', None) is not None) and (getattr(copy_epoch_replaced_pf1D.ratemap, 'neuron_extended_ids', None) is not None):
+            for src_nid, src_ext in zip(copy_epoch_replaced_pf1D.ratemap.neuron_ids, copy_epoch_replaced_pf1D.ratemap.neuron_extended_ids):
+                source_ext_map[src_nid] = src_ext
+            ## END for src_nid, src_ext in zip(copy_epoch_replaced_pf1D.ratemap.neuron_ids, copy_epoch_replaced_pf1D.ratemap.neuron_extended_ids)...
+
+        target_ext_ids = [source_ext_map.get(a_nid, None) for a_nid in target_ids]
+        rebuilt_pf = PfND(spikes_df=copy_epoch_replaced_pf1D.spikes_df, position=copy_epoch_replaced_pf1D.position, epochs=new_epochs_obj, config=deepcopy(copy_epoch_replaced_pf1D.config), setup_on_init=True, compute_on_init=False)
+        rebuilt_pf.compute(exact_neuron_ids=target_ids, exact_neuron_extended_ids=target_ext_ids)
+        return rebuilt_pf
 
 
     
@@ -1298,15 +1544,18 @@ class PfND(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLocationRepresent
 
 
     @classmethod
-    def filtered_by_speed(cls, epochs_df: pd.DataFrame, position_df: pd.DataFrame, speed_thresh: Optional[float], speed_column_override_name:Optional[str]=None, debug_print:bool=False):
-        """ Filters the position_df by speed and epoch_df correctly, so we can get actual occupancy.
-        2023-11-14 - 
-        
-        
-        speed_thresh = a_decoder.config.speed_thresh # 10.0
+    def filtered_by_speed(cls, epochs_df: pd.DataFrame, position_df: pd.DataFrame, minimum_speed_thresh: Optional[float], speed_column_override_name:Optional[str]=None, debug_print:bool=False):
+        """ Keep contiguous runs of in-epoch position samples at or above `minimum_speed_thresh` so occupancy matches the running-speed cut.
+        2023-11-14 -
+
+        Returns one [start, stop] interval per contiguous run of passing samples inside each input epoch.
+        `minimum_speed_thresh is None` skips the speed cut (every in-epoch sample passes).
+        `minimum_speed_thresh == 0` keeps every non-negative sample (speed is non-negative).
+
+        minimum_speed_thresh = a_decoder.config.speed_thresh # 10.0
         position_df = a_decoder.position.to_dataframe()
-        
-        
+
+
         """
         from neuropy.utils.mixins.time_slicing import add_epochs_id_identity
 
@@ -1316,32 +1565,47 @@ class PfND(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLocationRepresent
 
         epoch_id_string: str = f'decoder_epoch_id'
         position_df = add_epochs_id_identity(position_df, epochs_df, epoch_id_key_name=epoch_id_string, epoch_label_column_name=None, no_interval_fill_value=-1, override_time_variable_name='t')
-        # drop the -1 indicies because they are below the speed:
-        position_df = position_df[position_df[epoch_id_string] != -1] # Drop all non-included spikes
+        # drop the -1 indicies because they fall outside the provided epochs:
+        position_df = position_df[position_df[epoch_id_string] != -1] # Drop samples that are not inside any input epoch
                 
         if debug_print:
             n_pre_filtered_samples = len(position_df)
             print(f'n_pre_filtered_samples: {n_pre_filtered_samples}')
 
-        if speed_thresh is not None:
+        if minimum_speed_thresh is not None:
             if speed_column_override_name is None:
                 speed_column_name = 'speed'
             else:
                 speed_column_name = speed_column_override_name
-            position_df = position_df[position_df[speed_column_name] < speed_thresh] # filter the samples by speed_thresh
         else:
-            pass # position_df is just itself
-        # Performed 3 aggregations grouped on column: 'decoder_epoch_id'
-        speed_filtered_epochs_df = position_df.groupby(['decoder_epoch_id']).agg(t_first=('t', 'first'), t_last=('t', 'last'), t_count=('t', 'count')).reset_index()
-        # Rename column 't_first' to 'start'
-        speed_filtered_epochs_df = speed_filtered_epochs_df.rename(columns={'t_first': 'start'})
-        # Rename column 't_last' to 'stop'
-        speed_filtered_epochs_df = speed_filtered_epochs_df.rename(columns={'t_last': 'stop'})
-        # Rename column 'decoder_epoch_id' to 'label'
-        speed_filtered_epochs_df = speed_filtered_epochs_df.rename(columns={'decoder_epoch_id': 'label'})
-        # Rename column 't_count' to 'n_samples'
-        speed_filtered_epochs_df = speed_filtered_epochs_df.rename(columns={'t_count': 'n_samples'})
-        speed_filtered_epochs_df['duration'] = speed_filtered_epochs_df['stop'] - speed_filtered_epochs_df['start']
+            speed_column_name = None # no speed cut; every in-epoch sample is a passing sample
+
+        # One [start, stop] per contiguous run of samples at or above minimum_speed_thresh, inside each input epoch.
+        # start/stop are the first and last passing sample times, so gaps below the threshold are not filled back in.
+        run_rows = []
+        grouped_position_df = position_df.groupby(epoch_id_string, sort=False)
+        for epoch_id, epoch_pos_df in grouped_position_df:
+            epoch_pos_df = epoch_pos_df.sort_values('t')
+            if speed_column_name is None:
+                is_passing = np.ones(len(epoch_pos_df), dtype=bool)
+            else:
+                is_passing = np.asarray(epoch_pos_df[speed_column_name]) >= minimum_speed_thresh # minimum running speed; minimum_speed_thresh == 0 keeps every non-negative sample
+            if not np.any(is_passing):
+                continue
+            sample_times = epoch_pos_df['t'].to_numpy()
+            padded_passing = np.concatenate(([False], np.asarray(is_passing, dtype=bool), [False]))
+            passing_edges = np.diff(padded_passing.astype(np.int8))
+            run_start_indicies = np.flatnonzero(passing_edges == 1)
+            run_stop_indicies = np.flatnonzero(passing_edges == -1) - 1 # last passing sample, not the first failing sample
+            for run_start_index, run_stop_index in zip(run_start_indicies, run_stop_indicies):
+                run_start_t = float(sample_times[run_start_index])
+                run_stop_t = float(sample_times[run_stop_index])
+                run_rows.append({'start': run_start_t, 'stop': run_stop_t, 'label': epoch_id, 'n_samples': int(run_stop_index - run_start_index + 1), 'duration': (run_stop_t - run_start_t)})
+            ## END for run_start_index, run_stop_index in zip(run_start_indicies, run_stop_indicies)....
+
+        ## END for epoch_id, epoch_pos_df in grouped_position_df....
+
+        speed_filtered_epochs_df = pd.DataFrame(run_rows, columns=['start', 'stop', 'label', 'duration', 'n_samples'])
         
         if debug_print:    
             post_filtering_duration = speed_filtered_epochs_df.duration.sum()
@@ -1431,7 +1695,7 @@ class PfND(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLocationRepresent
         return included_thresh_neurons_indx, filter_function
 
     @staticmethod
-    def _bin_pos_nD(x: np.ndarray, y: np.ndarray, num_bins=None, bin_size=None):
+    def _bin_pos_nD(x: np.ndarray, y: np.ndarray = None, z: np.ndarray = None, num_bins=None, bin_size=None):
         """ Spatially bins the provided x and y vectors into position bins based on either the specified num_bins or the specified bin_size
         Usage:
             ## Binning with Fixed Number of Bins:
@@ -1443,44 +1707,61 @@ class PfND(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLocationRepresent
 
         TODO: 2022-04-22 - Note that I discovered that the bins generated here might cause an error when used with Pandas .cut function, which does not include the left (most minimum) values by default. This would cause the minimumal values not to be included.
         """
+        if z is not None:
+            return bin_pos_nD(x, y, num_bins=num_bins, bin_size=bin_size, z=z)
         return bin_pos_nD(x, y, num_bins=num_bins, bin_size=bin_size)
 
 
     ## Binned Position Columns:
     @staticmethod
-    def build_position_df_discretized_binned_positions(active_pos_df, active_computation_config, xbin_values=None, ybin_values=None, debug_print=False):
+    def build_position_df_discretized_binned_positions(active_pos_df, active_computation_config, xbin_values=None, ybin_values=None, zbin_values=None, debug_print=False):
         """ Adds the 'binned_x' and 'binned_y' columns to the position dataframe
 
         Assumes either 1D or 2D positions dependent on whether the 'y' column exists in active_pos_df.columns.
         Wraps the build_df_discretized_binned_position_columns and appropriately unwraps the result for compatibility with previous implementations.
 
         """
-        # If xbin_values is not None and ybin_values is None, assume 1D
-        # if xbin_values is not None and ybin_values is None:
-        if 'y' not in active_pos_df.columns:
-            # Assume 1D:
+        if zbin_values is not None:
+            ndim = 3
+            pos_col_names = ('x', 'y', 'z')
+            binned_col_names = ('binned_x', 'binned_y', 'binned_z')
+            bin_values = (xbin_values, ybin_values, zbin_values)
+        elif 'y' not in active_pos_df.columns:
             ndim = 1
             pos_col_names = ('x',)
             binned_col_names = ('binned_x',)
             bin_values = (xbin_values,)
         else:
-            # otherwise assume 2D:
             ndim = 2
             pos_col_names = ('x', 'y')
             binned_col_names = ('binned_x', 'binned_y')
             bin_values = (xbin_values, ybin_values)
 
-        # bin the dataframe's x and y positions into bins, with binned_x and binned_y containing the index of the bin that the given position is contained within.
         active_pos_df, out_bins, bin_info = build_df_discretized_binned_position_columns(active_pos_df, bin_values=bin_values, position_column_names=pos_col_names, binned_column_names=binned_col_names, active_computation_config=active_computation_config, force_recompute=False, debug_print=debug_print)
 
         if ndim == 1:
-            # Assume 1D:
             xbin = out_bins[0]
-            ybin = None
-        else:
+            ybin, zbin = None, None
+        elif ndim == 2:
             (xbin, ybin) = out_bins
+            zbin = None
+        else:
+            (xbin, ybin, zbin) = out_bins
 
+        if ndim == 3:
+            return active_pos_df, xbin, ybin, zbin, bin_info
         return active_pos_df, xbin, ybin, bin_info
+
+    def computing_3d_occupancy_map(self, n_x_bins=50, n_y_bins=50, n_dir_bins=8):
+        """Creates a 3D occupancy map with fixed dimensions regardless of observed data
+        """        
+        # head_dir_angle_binned is already created by adding_approx_head_dir_columns()
+        # assert self.filtered_pos_df
+        assert (self.ybin is not None) and (len(self.ybin) > 0), f"must be at least 2 spatial dimensions but has no y-bins."
+
+        angular_occupancy_map, bin_counts = compute_3d_angular_occupancy_map(pos_df=self.filtered_pos_df, n_x_bins=len(self.xbin)-1, n_y_bins=len(self.ybin)-1, n_dir_bins=8)
+        return angular_occupancy_map, bin_counts
+
 
     @classmethod
     def _drop_extra_position_info(cls, pf):
@@ -1493,7 +1774,9 @@ class PfND(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLocationRepresent
         pf._filtered_pos_df.dropna(axis=0, how='any', subset=[*pf._position_variable_names], inplace=True) # dropped NaN values
         
         if 'binned_x' in pf._filtered_pos_df:
-            if (pf.position.ndim > 1):
+            if (pf.position.ndim >= 3):
+                pf._filtered_pos_df.dropna(axis=0, how='any', subset=['binned_x', 'binned_y', 'binned_z'], inplace=True)
+            elif (pf.position.ndim > 1):
                 pf._filtered_pos_df.dropna(axis=0, how='any', subset=['binned_x', 'binned_y'], inplace=True) # dropped NaN values
             else:
                 pf._filtered_pos_df.dropna(axis=0, how='any', subset=['binned_x'], inplace=True) # dropped NaN values
@@ -1924,26 +2207,14 @@ class PfND(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLocationRepresent
             
         """
         # original_neuron_ids_list = [a_decoder.ratemap.neuron_ids for a_decoder in (long_LR_decoder, long_RL_decoder, short_LR_decoder, short_RL_decoder)]
-        original_neuron_ids_dict = {a_decoder_name:deepcopy(a_decoder.ratemap.neuron_ids) for a_decoder_name, a_decoder in pf_dict.items()}
-        if (minimum_inclusion_fr_Hz is not None) and (minimum_inclusion_fr_Hz > 0.0):
-            modified_neuron_ids_dict = {a_decoder_name:np.array(a_decoder.ratemap.neuron_ids)[a_decoder.ratemap.tuning_curve_unsmoothed_peak_firing_rates >= minimum_inclusion_fr_Hz] for a_decoder_name, a_decoder in pf_dict.items()}
-        else:            
-            modified_neuron_ids_dict = {a_decoder_name:deepcopy(a_decoder_neuron_ids) for a_decoder_name, a_decoder_neuron_ids in original_neuron_ids_dict.items()}
-        
-        if included_qclu_values is not None:
-            # filter by included_qclu_values
-            for a_decoder_name, a_decoder in pf_dict.items():
-                # a_decoder.spikes_df
-                neuron_identities: pd.DataFrame = deepcopy(a_decoder.filtered_spikes_df).spikes.extract_unique_neuron_identities()
-                # filtered_neuron_identities: pd.DataFrame = neuron_identities[neuron_identities.neuron_type == NeuronType.PYRAMIDAL]
-                filtered_neuron_identities: pd.DataFrame = deepcopy(neuron_identities)
-                filtered_neuron_identities = filtered_neuron_identities[['aclu', 'shank', 'cluster', 'qclu']]
-                # filtered_neuron_identities = filtered_neuron_identities[np.isin(filtered_neuron_identities.aclu, original_neuron_ids_dict[a_decoder_name])]
-                filtered_neuron_identities = filtered_neuron_identities[np.isin(filtered_neuron_identities.aclu, modified_neuron_ids_dict[a_decoder_name])] # require to match to decoders
-                filtered_neuron_identities = filtered_neuron_identities[np.isin(filtered_neuron_identities.qclu, included_qclu_values)] # drop [6, 7], which are said to have double fields - 80 remain
-                final_included_aclus = filtered_neuron_identities['aclu'].to_numpy()
-                modified_neuron_ids_dict[a_decoder_name] = deepcopy(final_included_aclus) #.tolist()
-                
+        modified_neuron_ids_dict = {}
+        for a_decoder_name, a_decoder in pf_dict.items():
+            # a_decoder.spikes_df
+            a_ratemap = a_decoder.ratemap
+            # drop [6, 7], which are said to have double fields - 80 remain
+            modified_neuron_ids_dict[a_decoder_name] = filter_neuron_ids_by_frate_and_qclu(neuron_ids=a_ratemap.neuron_ids, peak_frate_Hz=a_ratemap.tuning_curve_unsmoothed_peak_firing_rates, minimum_inclusion_fr_Hz=minimum_inclusion_fr_Hz, included_qclu_values=included_qclu_values, neuron_extended_ids=getattr(a_ratemap, 'neuron_extended_ids', None), spikes_df=a_decoder.filtered_spikes_df)
+        ## END for a_decoder_name, a_decoder in pf_dict.items()....
+
         return modified_neuron_ids_dict
                                                                 
             
@@ -2003,7 +2274,15 @@ def perform_compute_placefields(active_session_spikes_df, active_pos, computatio
             except Exception as e:
                 linearization_method = 'isomap' ## fallback to isomap
                 raise e
-            active_pos.compute_linearized_position(method=linearization_method)
+            try:
+                active_pos.compute_linearized_position(method=linearization_method)
+            except Exception as lin_err:
+                # e.g. method == 'shapely' but `all_session_mazes` was not wired in for this filtered epoch; fall back to isomap so placefields still compute (avoids leaving a None computation result that crashes downstream).
+                if linearization_method != 'isomap':
+                    print(f'WARNING: compute_linearized_position(method={linearization_method!r}) failed with error: {lin_err}. Falling back to method="isomap".')
+                    active_pos.compute_linearized_position(method='isomap')
+                else:
+                    raise
                     
 
         active_epoch_placefields1D = PfND.from_config_values(spikes_df, position=deepcopy(active_pos.linear_pos_obj), epochs=included_epochs,
@@ -2032,6 +2311,21 @@ def perform_compute_placefields(active_session_spikes_df, active_pos, computatio
 
     return active_epoch_placefields1D, active_epoch_placefields2D
 
+
+def perform_compute_placefields_3d(active_session_spikes_df, active_pos, computation_config: PlacefieldComputationParameters, active_epoch_placefields3D=None, included_epochs=None, should_force_recompute_placefields=True, progress_logger=None):
+    """Compute volumetric (x,y,z) placefields only; skips 1D linearization and 2D projection."""
+    if progress_logger is None:
+        progress_logger = lambda x, end='\n': print(x, end=end)
+    if (active_epoch_placefields3D is None) or should_force_recompute_placefields:
+        progress_logger('Recomputing active_epoch_placefields3D...', end=' ')
+        spikes_df = deepcopy(active_session_spikes_df).spikes.sliced_by_neuron_type('PYRAMIDAL')
+        active_epoch_placefields3D = PfND.from_config_values(spikes_df, position=deepcopy(active_pos), epochs=included_epochs, speed_thresh=computation_config.speed_thresh, frate_thresh=computation_config.frate_thresh, grid_bin=computation_config.grid_bin, grid_bin_bounds=computation_config.grid_bin_bounds, smooth=computation_config.smooth)
+        progress_logger('\t done.')
+    else:
+        progress_logger('active_epoch_placefields3D already exists, reusing it.')
+    return active_epoch_placefields3D
+
+
 def compute_placefields_masked_by_epochs(sess, active_config, included_epochs=None, should_display_2D_plots=False):
     """ Wrapps perform_compute_placefields to make the call simpler """
     active_session = deepcopy(sess)
@@ -2042,6 +2336,7 @@ def compute_placefields_masked_by_epochs(sess, active_config, included_epochs=No
     # active_session, active_config, good_placefield_neuronIDs = process_by_good_placefields(active_session, active_config, active_epoch_placefields)
     # debug_print_spike_counts(active_session)
     return active_epoch_placefields1D, active_epoch_placefields2D
+
 
 def compute_placefields_as_needed(active_session, computation_config:PlacefieldComputationParameters=None, general_config=None, active_placefields1D = None, active_placefields2D = None, included_epochs=None, should_force_recompute_placefields=True, should_display_2D_plots=False):
     from neuropy.plotting.placemaps import plot_all_placefields
@@ -2056,4 +2351,6 @@ def compute_placefields_as_needed(active_session, computation_config:PlacefieldC
     else:
         print('skipping 2D placefield plots')
     return active_placefields1D, active_placefields2D
+
+
 

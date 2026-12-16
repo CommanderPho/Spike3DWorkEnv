@@ -332,8 +332,8 @@ class CustomMatplotlibWidget(CrosshairsTracingMixin, ToastShowingWidgetMixin, Pl
                 # Check if the event is spontaneous to identify the first time the widget is shown
                 # self.on_first_show()
 
-        if self.isVisible():
-            # IMPORTANT: It seems that the title must not be updated until after ui.mw.show() is called or else it crashes the Jupyter kernel! This is why we check for the first show and make sure that the window is visible
+        if self.isVisible() and self.isWindow() and getattr(self.params, 'window_title', None):
+            # Only set top-level window title when this widget IS the top-level window (never overwrite parent Spike3DRasterWindowWidget title!)
             self.window().setWindowTitle(self.params.window_title)
     
         # Call the base class implementation
@@ -725,13 +725,12 @@ class CustomMatplotlibWidget(CrosshairsTracingMixin, ToastShowingWidgetMixin, Pl
         from PIL import Image
         
         debug_print = kwargs.pop('debug_print', False)
-        
-        # # Output the image to bytes
-        # output = io.BytesIO()
-        # image.convert('RGB').save(output, img_format)
-        # data = output.getvalue()
-        # output.close()
-        
+        apply_chunk_xlim = kwargs.pop('apply_chunk_xlim', True)
+
+        if apply_chunk_xlim and (start is not None) and (end is not None):
+            for curr_ax in self.axes:
+                curr_ax.set_xlim(start, end)
+
         canvas = self.ui.canvas
         canvas.draw()  # Ensure the canvas has been drawn once before copying the figure        
         buf = io.BytesIO()

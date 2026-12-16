@@ -4,8 +4,9 @@ from IPython import get_ipython
 from IPython.display import display
 import numpy as np
 import pandas as pd
+import argparse
 
-from pyphocorehelpers.print_helpers import render_scrollable_colored_table_from_dataframe
+from pyphocorehelpers.print_helpers import render_scrollable_colored_table_from_dataframe, print_keys_if_possible, dict_view_as_list, get_dict_view_types
 
 # ==================================================================================================================== #
 # 2024-08-20 Refactored to new `"pho-jupyter-preview-widget"` library                                                  #
@@ -71,3 +72,81 @@ class CustomFormatterMagics(Magics):
         if _bak_formatter is not None:
             ip.display_formatter.formatters['text/html'].for_type(pd.DataFrame, _bak_formatter)
         
+
+    @line_magic
+    def keys(self, line):
+        """ prints the passed object's keys hieararchically using `print_keys_if_possible`. Takes an optional -d for --depth passed as `max_depth=depth`
+
+        Usage:
+
+        Example 1:
+            %keys trial_by_trial_window.plots_data
+
+        Example 2 (custom `max_depth` from `--depth`):
+            %keys trial_by_trial_window.plots_data --depth 2
+
+        Example 3 (custom `max_depth` from `-d`):
+            %keys trial_by_trial_window.plots_data -d 2
+
+        """
+        parser = argparse.ArgumentParser()
+        parser.add_argument("name")
+        parser.add_argument("--depth", "-d", type=int, default=2)
+
+        args = parser.parse_args(line.split())
+
+        # obj = eval(args.name) ## this does not work because it's being evaluated in the wrong namespace.
+        obj = eval(args.name, self.shell.user_ns, self.shell.user_ns) ## evaluate in the calling namespace
+
+        print_keys_if_possible(args.name, obj, max_depth=args.depth)
+
+
+    # @line_magic
+    # def keys(line):
+    #     """ prints the keys """
+    #     name = line.strip()
+    #     obj = eval(name)
+    #     print_keys_if_possible(name, obj, max_depth=2)
+
+
+def format_dict_view_as_list(obj, p, cycle):
+    """IPython pretty-printer: render dict_keys/dict_values/dict_items like a regular list."""
+    if cycle:
+        p.text('[...]')
+        return
+    p.pretty(dict_view_as_list(obj))
+
+
+def register_dict_view_list_repr(ip=None, include_keys: bool = True, include_values: bool = True, include_items: bool = True):
+    """Register IPython printers so dict.keys()/values()/items() views render like regular lists.
+
+    After registration, Jupyter cell output of ``figures_out_dict.keys()`` is
+    ``['Figure 4', 'Figure S9']`` instead of ``dict_keys(['Figure 4', 'Figure S9'])``.
+
+    ``print()`` / builtin ``repr()`` are unchanged (those still show ``dict_keys(...)``).
+
+    Usage:
+        from pyphocorehelpers.ipython_helpers import register_dict_view_list_repr
+
+        ip = get_ipython()
+        ip = register_dict_view_list_repr(ip)
+
+        figures_out_dict.keys()  # ['Figure 4', 'Figure S9']
+
+    """
+    from IPython.lib import pretty as ipython_pretty
+    from pyphocorehelpers.pretty import for_type as pho_pretty_for_type
+
+    if ip is None:
+        ip = get_ipython()
+    if ip is None:
+        raise RuntimeError("Not running in an IPython environment; cannot register dict-view printers.")
+
+    text_formatter = ip.display_formatter.formatters['text/plain']
+    for view_type in get_dict_view_types(include_keys=include_keys, include_values=include_values, include_items=include_items):
+        text_formatter.for_type(view_type, format_dict_view_as_list)
+        ipython_pretty.for_type(view_type, format_dict_view_as_list)
+        pho_pretty_for_type(view_type, format_dict_view_as_list)
+    ## END for view_type in get_dict_view_types(include_keys=include_keys, include_values=include_values, include_items=include_items)...
+
+    return ip
